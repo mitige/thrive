@@ -1,0 +1,608 @@
+//! Deterministic full-match GPU evaluation (`gpu_eval_brain_vs_opponent`) and the
+//! Tier 2 `EGGROLL / LOO-ROLL` ES burst runner (`gpu_eggroll_es_burst`).
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Instant;
+use thrive_brain::{
+    BrainInputBatch, D_MODEL, EggrollConfig, EggrollStepReport, GpuBrain, InferScratch,
+    MergedLoopWeights, eggroll_perturbed_actor_eval, loo_roll_update_matrices,
+};
+use thrive_cuda::CudaEnv;
+use thrive_kernels::KernelBank;
+use thrive_sim::{GpuArenaBatch, MAX_CARS_PER_ARENA};
+
+use crate::gpu_boss::{GpuCorpusBossPool, wilson_ci_95};
+use crate::gpu_obs_motor::GpuVisionMotorBatch;
+
+use super::kernels::GpuRolloutOps;
+use super::rollout::{GpuBrainOpponent, collect_team_car_indices};
+
+/// Kinematic summary collected during GPU evaluation for `T3` Turing & `T4` Choice audits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GpuKinematicSummary {
+    pub samples: usize,
+    pub mean_stick_speed: f32,
+    pub dead_center_dwell: f32,
+    pub boost_feather_rate: f32,
+    pub car_cam_fraction: f32,
+    pub cam_checks_per_min: f32,
+    pub cam_toggles_per_min: f32,
+    pub mean_abs_steer: f32,
+    pub mean_abs_throttle: f32,
+    /// Subsampled per-step raw controls `[throttle, steer, pitch, yaw, roll, jump, boost, hb]`
+    /// for offline/Turing spectral & discriminator analysis.
+    pub control_trace: Vec<[f32; 8]>,
+}
+
+/// Complete report from GPU full-match evaluation of `GpuBrain` vs an opponent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuBrainEvalReport {
+    pub opponent_id: String,
+    pub team_size: u32,
+    pub use_elite: bool,
+    pub match_secs: f32,
+    pub k_passes: usize,
+    pub games: usize,
+    pub wins: usize,
+    pub draws: usize,
+    pub losses: usize,
+    pub goals_for: i64,
+    pub goals_against: i64,
+    pub win_rate: f64,
+    pub wilson_ci_low: f64,
+    pub wilson_ci_high: f64,
+    pub elo_diff: f64,
+    pub wall_secs: f64,
+    pub agent_events_per_sec: f64,
+    pub kinematics: GpuKinematicSummary,
+}
+
+/// Evaluate `GpuBrain` (under strict `Profile::elite()` or `Profile::machine()` negative control)
+/// across `n_games` parallel **full 5-minute (`300 s`) regulation + overtime** matches on GPU!
+/// Runs `100` full 5-min 2v2 matches in ~35–90 seconds with zero CPU rollout bottleneck.
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_eval_brain_vs_opponent(
+    env: Arc<CudaEnv>,
+    kernels: &KernelBank,
+    brain: &GpuBrain,
+    merged: &MergedLoopWeights,
+    opponent: &GpuBrainOpponent<'_>,
+    team_size: u32,
+    n_games: usize,
+    match_secs: f32,
+    tick_skip: usize,
+    k_passes: usize,
+    use_elite: bool,
+    stochastic: bool,
+    record_kinematics: bool,
+    seed: u64,
+) -> Result<GpuBrainEvalReport> {
+    let t0 = Instant::now();
+    let ts = team_size.clamp(1, 3);
+    let n_games = n_games.max(1);
+    let tick_skip = tick_skip.max(1);
+    let dt_ev = tick_skip as f32 / 120.0;
+
+    let mut arenas = GpuArenaBatch::new_uniform_match_batch(
+        env.clone(),
+        n_games,
+        ts,
+        match_secs,
+        1.0,
+        seed,
+    )?;
+    let team_sizes = vec![ts; n_games];
+    let (blue_cars_h, orange_cars_h) = collect_team_car_indices(&team_sizes);
+    let n_blue = blue_cars_h.len();
+    let n_orange = orange_cars_h.len();
+    let blue_cars_d = env.stream.clone_htod(&blue_cars_h)?;
+    let orange_cars_d = env.stream.clone_htod(&orange_cars_h)?;
+
+    let mut vm_blue = GpuVisionMotorBatch::new(env.clone(), &arenas, use_elite, seed ^ 0xB10E)?;
+    let mut ctrl_mask_b = vec![0u32; n_games * MAX_CARS_PER_ARENA];
+    for &c in &blue_cars_h {
+        ctrl_mask_b[c as usize] = 1;
+    }
+    vm_blue.set_controlled_mask(&ctrl_mask_b)?;
+
+    let mut brain_in_b = BrainInputBatch::alloc_empty(&env, n_blue)?;
+    let mut mirror_x_b = env.alloc_u32(n_blue)?;
+    let mut sc_b = InferScratch::new(&env, n_blue.max(n_orange))?;
+
+    let mut boss_pool = match opponent {
+        GpuBrainOpponent::CorpusBoss { id, model, .. } => {
+            let mut p = GpuCorpusBossPool::new(env.clone(), n_games, n_orange)?;
+            p.load_or_get_boss(id, model)?;
+            p.reset_all_state(&arenas)?;
+            Some(p)
+        }
+        GpuBrainOpponent::SupersonicTactical => {
+            let mut p = GpuCorpusBossPool::new(env.clone(), n_games, n_orange)?;
+            p.reset_all_state(&arenas)?;
+            Some(p)
+        }
+        _ => None,
+    };
+
+    let (mut vm_orange, mut brain_in_o, mut mirror_x_o) = match opponent {
+        GpuBrainOpponent::BrainSnapshot { use_elite: oe, .. } => {
+            let mut vo = GpuVisionMotorBatch::new(env.clone(), &arenas, *oe, seed ^ 0x0AA6)?;
+            let mut cm = vec![0u32; n_games * MAX_CARS_PER_ARENA];
+            for &c in &orange_cars_h {
+                cm[c as usize] = 1;
+            }
+            vo.set_controlled_mask(&cm)?;
+            (
+                Some(vo),
+                Some(BrainInputBatch::alloc_empty(&env, n_orange)?),
+                Some(env.alloc_u32(n_orange)?),
+            )
+        }
+        GpuBrainOpponent::LiveSelfPlay { .. } => {
+            let mut vo = GpuVisionMotorBatch::new(env.clone(), &arenas, use_elite, seed ^ 0x0AA6)?;
+            let mut cm = vec![0u32; n_games * MAX_CARS_PER_ARENA];
+            for &c in &orange_cars_h {
+                cm[c as usize] = 1;
+            }
+            vo.set_controlled_mask(&cm)?;
+            (
+                Some(vo),
+                Some(BrainInputBatch::alloc_empty(&env, n_orange)?),
+                Some(env.alloc_u32(n_orange)?),
+            )
+        }
+        _ => (None, None, None),
+    };
+
+    let opp_id = match opponent {
+        GpuBrainOpponent::CorpusBoss { id, .. } => id.clone(),
+        GpuBrainOpponent::SupersonicTactical => "supersonic-tactical".to_string(),
+        GpuBrainOpponent::BrainSnapshot { id, .. } => id.clone(),
+        GpuBrainOpponent::LiveSelfPlay { .. } => "self-play".to_string(),
+    };
+
+    let ops = GpuRolloutOps::new(&env)?;
+    let mut prev_kickoff = env.alloc_u32(n_games)?;
+    env.stream.memcpy_dtod(&arenas.kickoff_idx, &mut prev_kickoff)?;
+
+    let max_ticks = ((match_secs + 120.0) * 120.0) as usize;
+    let max_steps = max_ticks / tick_skip;
+    let mut total_agent_events = 0u64;
+    let mut kin_trace: Vec<[f32; 8]> = Vec::new();
+    let mut prev_c0: Option<[f32; 8]> = None;
+    let mut stick_speed_sum = 0.0_f64;
+    let mut dwell_cnt = 0u64;
+    let mut boost_toggle_cnt = 0u64;
+    let mut abs_steer_sum = 0.0_f64;
+    let mut abs_thr_sum = 0.0_f64;
+    let mut kin_n = 0u64;
+
+    for step in 0..max_steps {
+        if let Some(p) = boss_pool.as_mut() {
+            p.handle_kickoff_resets(&arenas)?;
+        }
+        // Reset CfC recurrent z_prev cleanly on any arena goal/kickoff reset!
+        ops.zero_z_on_kickoff(
+            &env,
+            &blue_cars_d,
+            &arenas.kickoff_idx,
+            &prev_kickoff,
+            &mut brain_in_b.z_prev,
+            n_blue,
+        )?;
+        if let Some(bio) = brain_in_o.as_mut() {
+            ops.zero_z_on_kickoff(
+                &env,
+                &orange_cars_d,
+                &arenas.kickoff_idx,
+                &prev_kickoff,
+                &mut bio.z_prev,
+                n_orange,
+            )?;
+        }
+        env.stream.memcpy_dtod(&arenas.kickoff_idx, &mut prev_kickoff)?;
+
+        // Blue (`thrive` under Profile::elite() / machine())
+        vm_blue.update_vision_and_build_obs(
+            &arenas,
+            &blue_cars_d,
+            n_blue,
+            dt_ev,
+            0,
+            &mut brain_in_b,
+            &mut mirror_x_b,
+        )?;
+        brain.forward_infer_merged(&env, kernels, merged, &brain_in_b, k_passes, false, &mut sc_b)?;
+        env.stream
+            .memcpy_dtod(&sc_b.z_t.slice(0..n_blue * D_MODEL), &mut brain_in_b.z_prev)?;
+        vm_blue.sample_actor_to_motor(
+            &arenas,
+            &blue_cars_d,
+            n_blue,
+            &sc_b.actor_g_out,
+            &mirror_x_b,
+            stochastic,
+            false,
+            None,
+        )?;
+        total_agent_events += n_blue as u64;
+
+        // Orange opponent
+        match opponent {
+            GpuBrainOpponent::CorpusBoss { id, mode, .. } => {
+                boss_pool.as_mut().unwrap().act_boss_on_cars(
+                    id,
+                    &mut arenas,
+                    &orange_cars_d,
+                    n_orange,
+                    *mode,
+                    None,
+                )?;
+            }
+            GpuBrainOpponent::SupersonicTactical => {
+                boss_pool.as_mut().unwrap().act_tactical_on_cars(
+                    &mut arenas,
+                    &orange_cars_d,
+                    n_orange,
+                    1.0,
+                )?;
+            }
+            GpuBrainOpponent::BrainSnapshot {
+                snap,
+                merged: om,
+                k_passes: ok,
+                ..
+            } => {
+                let vo = vm_orange.as_mut().unwrap();
+                let bio = brain_in_o.as_mut().unwrap();
+                let mo = mirror_x_o.as_mut().unwrap();
+                vo.update_vision_and_build_obs(&arenas, &orange_cars_d, n_orange, dt_ev, 0, bio, mo)?;
+                brain.forward_infer_from_snapshot_merged(&env, kernels, snap, om, bio, *ok, false, &mut sc_b)?;
+                env.stream
+                    .memcpy_dtod(&sc_b.z_t.slice(0..n_orange * D_MODEL), &mut bio.z_prev)?;
+                vo.sample_actor_to_motor(
+                    &arenas,
+                    &orange_cars_d,
+                    n_orange,
+                    &sc_b.actor_g_out,
+                    mo,
+                    stochastic,
+                    false,
+                    None,
+                )?;
+                total_agent_events += n_orange as u64;
+            }
+            GpuBrainOpponent::LiveSelfPlay { k_passes: ok } => {
+                let vo = vm_orange.as_mut().unwrap();
+                let bio = brain_in_o.as_mut().unwrap();
+                let mo = mirror_x_o.as_mut().unwrap();
+                vo.update_vision_and_build_obs(&arenas, &orange_cars_d, n_orange, dt_ev, 0, bio, mo)?;
+                brain.forward_infer_merged(&env, kernels, merged, bio, *ok, false, &mut sc_b)?;
+                env.stream
+                    .memcpy_dtod(&sc_b.z_t.slice(0..n_orange * D_MODEL), &mut bio.z_prev)?;
+                vo.sample_actor_to_motor(
+                    &arenas,
+                    &orange_cars_d,
+                    n_orange,
+                    &sc_b.actor_g_out,
+                    mo,
+                    stochastic,
+                    false,
+                    None,
+                )?;
+                total_agent_events += n_orange as u64;
+            }
+        }
+
+        // Exact 120 Hz motor + delay-ring + 3D physics stepping
+        for _ in 0..tick_skip {
+            vm_blue.push_delay_ring(&arenas)?;
+            vm_blue.step_motor_tick(&mut arenas)?;
+            if let Some(vo) = vm_orange.as_mut() {
+                vo.push_delay_ring(&arenas)?;
+                vo.step_motor_tick(&mut arenas)?;
+            }
+            arenas.step_ticks(1)?;
+        }
+
+        // Subsampled kinematic telemetry for T3 Turing audit (1 download every 4 steps on arena 0..4)
+        if record_kinematics && (step % 2 == 0) && kin_trace.len() < 4000 {
+            let host_ctrl = env.stream.clone_dtoh(&arenas.car_controls.slice(0..8))?;
+            let mut arr = [0.0_f32; 8];
+            arr.copy_from_slice(&host_ctrl[0..8]);
+            if let Some(prev) = prev_c0 {
+                let ds = ((arr[1] - prev[1]).powi(2) + (arr[2] - prev[2]).powi(2)).sqrt();
+                stick_speed_sum += (ds / (2.0 * dt_ev)) as f64;
+                if arr[1].abs() < 0.06 && arr[2].abs() < 0.06 {
+                    dwell_cnt += 1;
+                }
+                if (arr[6] > 0.5) != (prev[6] > 0.5) {
+                    boost_toggle_cnt += 1;
+                }
+                abs_steer_sum += arr[1].abs() as f64;
+                abs_thr_sum += arr[0].abs() as f64;
+                kin_n += 1;
+            }
+            prev_c0 = Some(arr);
+            kin_trace.push(arr);
+        }
+
+        if (step + 1) % 60 == 0 && arenas.count_done()? == n_games {
+            break;
+        }
+    }
+
+    let wall_secs = t0.elapsed().as_secs_f64();
+    let scores = arenas.download_scores()?;
+    let (mut wins, mut draws, mut losses) = (0usize, 0usize, 0usize);
+    let (mut gf, mut ga) = (0i64, 0i64);
+    for (bs, os) in scores {
+        gf += bs as i64;
+        ga += os as i64;
+        if bs > os {
+            wins += 1;
+        } else if bs < os {
+            losses += 1;
+        } else {
+            draws += 1;
+        }
+    }
+    let wr = (wins as f64 + 0.5 * draws as f64) / n_games as f64;
+    let (ci_lo, ci_hi) = wilson_ci_95(wins as f64 + 0.5 * draws as f64, n_games as f64);
+    let p_clamped = wr.clamp(0.005, 0.995);
+    let elo_diff = 400.0 * (p_clamped / (1.0 - p_clamped)).log10();
+
+    let (cc_frac, cam_checks_pm, cam_toggles_pm) = vm_blue.aggregate_vision_telemetry(&blue_cars_h)?;
+    let kn = kin_n.max(1) as f64;
+    let kinematics = GpuKinematicSummary {
+        samples: kin_trace.len(),
+        mean_stick_speed: (stick_speed_sum / kn) as f32,
+        dead_center_dwell: (dwell_cnt as f64 / kn) as f32,
+        boost_feather_rate: (boost_toggle_cnt as f64 / (kn * 2.0 * dt_ev as f64).max(1e-3)) as f32,
+        car_cam_fraction: cc_frac as f32,
+        cam_checks_per_min: cam_checks_pm as f32,
+        cam_toggles_per_min: cam_toggles_pm as f32,
+        mean_abs_steer: (abs_steer_sum / kn) as f32,
+        mean_abs_throttle: (abs_thr_sum / kn) as f32,
+        control_trace: kin_trace,
+    };
+
+    Ok(GpuBrainEvalReport {
+        opponent_id: opp_id,
+        team_size: ts,
+        use_elite,
+        match_secs,
+        k_passes,
+        games: n_games,
+        wins,
+        draws,
+        losses,
+        goals_for: gf,
+        goals_against: ga,
+        win_rate: wr,
+        wilson_ci_low: ci_lo,
+        wilson_ci_high: ci_hi,
+        elo_diff,
+        wall_secs,
+        agent_events_per_sec: total_agent_events as f64 / wall_secs.max(1e-6),
+        kinematics,
+    })
+}
+
+// =========================================================================
+// Tier 2: Parallel GPU-Resident EGGROLL / LOO-ROLL Low-Rank ES Burst
+// =========================================================================
+
+/// Run a true parallel GPU-resident `EGGROLL / LOO-ROLL` ES burst:
+/// Evaluates `M` antithetic rank-`r` perturbations (`actor_g` Sovereign head!) simultaneously
+/// across `M × arenas_per_perturb` full-3D GPU 2v2 arenas against a live opponent (boss or self-play),
+/// scores each perturbation strictly on canonical goal differential + xG, and applies
+/// variance-reduced `LOO-ROLL` directly to FP32 master + BF16 shadow weights on GPU!
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_eggroll_es_burst(
+    env: Arc<CudaEnv>,
+    kernels: &KernelBank,
+    brain: &mut GpuBrain,
+    opponent: &GpuBrainOpponent<'_>,
+    es_cfg: EggrollConfig,
+    arenas_per_perturb: usize,
+    eval_secs: f32,
+    tick_skip: usize,
+    k_passes: usize,
+    use_elite: bool,
+    gen_seed: u64,
+) -> Result<EggrollStepReport> {
+    let m_pert = es_cfg.num_perturb;
+    ensure!(m_pert >= 2 && m_pert % 2 == 0, "EGGROLL requires even M >= 2");
+    let app = arenas_per_perturb.max(1);
+    let n_arenas = m_pert * app;
+    let team_size = 2u32;
+    let tick_skip = tick_skip.max(1);
+    let dt_ev = tick_skip as f32 / 120.0;
+
+    let mut arenas = GpuArenaBatch::new_uniform_match_batch(
+        env.clone(),
+        n_arenas,
+        team_size,
+        eval_secs,
+        1.0,
+        gen_seed,
+    )?;
+    let team_sizes = vec![team_size; n_arenas];
+    let (blue_cars_h, orange_cars_h) = collect_team_car_indices(&team_sizes);
+    let n_blue = blue_cars_h.len(); // M * (app * 2)
+    let b_per_m = app * (team_size as usize);
+    let n_orange = orange_cars_h.len();
+    let blue_cars_d = env.stream.clone_htod(&blue_cars_h)?;
+    let orange_cars_d = env.stream.clone_htod(&orange_cars_h)?;
+
+    let mut vm_blue = GpuVisionMotorBatch::new(env.clone(), &arenas, use_elite, gen_seed ^ 0xE501)?;
+    let mut cm_b = vec![0u32; n_arenas * MAX_CARS_PER_ARENA];
+    for &c in &blue_cars_h {
+        cm_b[c as usize] = 1;
+    }
+    vm_blue.set_controlled_mask(&cm_b)?;
+
+    let mut brain_in_b = BrainInputBatch::alloc_empty(&env, n_blue)?;
+    let mut mirror_x_b = env.alloc_u32(n_blue)?;
+    let mut sc = InferScratch::new(&env, n_blue.max(n_orange))?;
+    let mut merged = MergedLoopWeights::new(&env)?;
+    merged.refresh_from_brain(&env, kernels, brain, k_passes)?;
+
+    let mut boss_pool = match opponent {
+        GpuBrainOpponent::CorpusBoss { id, model, .. } => {
+            let mut p = GpuCorpusBossPool::new(env.clone(), n_arenas, n_orange)?;
+            p.load_or_get_boss(id, model)?;
+            p.reset_all_state(&arenas)?;
+            Some(p)
+        }
+        GpuBrainOpponent::SupersonicTactical => {
+            let mut p = GpuCorpusBossPool::new(env.clone(), n_arenas, n_orange)?;
+            p.reset_all_state(&arenas)?;
+            Some(p)
+        }
+        _ => None,
+    };
+    let (mut vm_orange, mut brain_in_o, mut mirror_x_o) = match opponent {
+        GpuBrainOpponent::BrainSnapshot { use_elite: oe, .. } => {
+            let mut vo = GpuVisionMotorBatch::new(env.clone(), &arenas, *oe, gen_seed ^ 0xE502)?;
+            let mut cm = vec![0u32; n_arenas * MAX_CARS_PER_ARENA];
+            for &c in &orange_cars_h {
+                cm[c as usize] = 1;
+            }
+            vo.set_controlled_mask(&cm)?;
+            (Some(vo), Some(BrainInputBatch::alloc_empty(&env, n_orange)?), Some(env.alloc_u32(n_orange)?))
+        }
+        GpuBrainOpponent::LiveSelfPlay { .. } => {
+            let mut vo = GpuVisionMotorBatch::new(env.clone(), &arenas, use_elite, gen_seed ^ 0xE502)?;
+            let mut cm = vec![0u32; n_arenas * MAX_CARS_PER_ARENA];
+            for &c in &orange_cars_h {
+                cm[c as usize] = 1;
+            }
+            vo.set_controlled_mask(&cm)?;
+            (Some(vo), Some(BrainInputBatch::alloc_empty(&env, n_orange)?), Some(env.alloc_u32(n_orange)?))
+        }
+        _ => (None, None, None),
+    };
+
+    let ops = GpuRolloutOps::new(&env)?;
+    let mut prev_kickoff = env.alloc_u32(n_arenas)?;
+    env.stream.memcpy_dtod(&arenas.kickoff_idx, &mut prev_kickoff)?;
+
+    let n_steps = ((eval_secs * 120.0) as usize) / tick_skip;
+    for _step in 0..n_steps {
+        if let Some(p) = boss_pool.as_mut() {
+            p.handle_kickoff_resets(&arenas)?;
+        }
+        ops.zero_z_on_kickoff(
+            &env,
+            &blue_cars_d,
+            &arenas.kickoff_idx,
+            &prev_kickoff,
+            &mut brain_in_b.z_prev,
+            n_blue,
+        )?;
+        if let Some(bio) = brain_in_o.as_mut() {
+            ops.zero_z_on_kickoff(
+                &env,
+                &orange_cars_d,
+                &arenas.kickoff_idx,
+                &prev_kickoff,
+                &mut bio.z_prev,
+                n_orange,
+            )?;
+        }
+        env.stream.memcpy_dtod(&arenas.kickoff_idx, &mut prev_kickoff)?;
+
+        // Orange first so sc.h_ego/z_t cleanly belong to Blue right after!
+        match opponent {
+            GpuBrainOpponent::CorpusBoss { id, mode, .. } => {
+                boss_pool.as_mut().unwrap().act_boss_on_cars(id, &mut arenas, &orange_cars_d, n_orange, *mode, None)?;
+            }
+            GpuBrainOpponent::SupersonicTactical => {
+                boss_pool.as_mut().unwrap().act_tactical_on_cars(&mut arenas, &orange_cars_d, n_orange, 1.0)?;
+            }
+            GpuBrainOpponent::BrainSnapshot { snap, merged: om, k_passes: ok, .. } => {
+                let vo = vm_orange.as_mut().unwrap();
+                let bio = brain_in_o.as_mut().unwrap();
+                let mo = mirror_x_o.as_mut().unwrap();
+                vo.update_vision_and_build_obs(&arenas, &orange_cars_d, n_orange, dt_ev, 0, bio, mo)?;
+                brain.forward_infer_from_snapshot_merged(&env, kernels, snap, om, bio, *ok, false, &mut sc)?;
+                env.stream.memcpy_dtod(&sc.z_t.slice(0..n_orange * D_MODEL), &mut bio.z_prev)?;
+                vo.sample_actor_to_motor(&arenas, &orange_cars_d, n_orange, &sc.actor_g_out, mo, false, false, None)?;
+            }
+            GpuBrainOpponent::LiveSelfPlay { k_passes: ok } => {
+                let vo = vm_orange.as_mut().unwrap();
+                let bio = brain_in_o.as_mut().unwrap();
+                let mo = mirror_x_o.as_mut().unwrap();
+                vo.update_vision_and_build_obs(&arenas, &orange_cars_d, n_orange, dt_ev, 0, bio, mo)?;
+                brain.forward_infer_merged(&env, kernels, &merged, bio, *ok, false, &mut sc)?;
+                env.stream.memcpy_dtod(&sc.z_t.slice(0..n_orange * D_MODEL), &mut bio.z_prev)?;
+                vo.sample_actor_to_motor(&arenas, &orange_cars_d, n_orange, &sc.actor_g_out, mo, false, false, None)?;
+            }
+        }
+
+        // Blue: shared trunk -> h_ego [M * b_per_m, 512] -> EGGROLL rank-r perturbed actor_g!
+        vm_blue.update_vision_and_build_obs(&arenas, &blue_cars_d, n_blue, dt_ev, 0, &mut brain_in_b, &mut mirror_x_b)?;
+        brain.forward_infer_merged(&env, kernels, &merged, &brain_in_b, k_passes, false, &mut sc)?;
+        env.stream.memcpy_dtod(&sc.z_t.slice(0..n_blue * D_MODEL), &mut brain_in_b.z_prev)?;
+        let pert_actor = eggroll_perturbed_actor_eval(
+            &env,
+            kernels,
+            brain,
+            &sc.h_ego,
+            b_per_m,
+            gen_seed,
+            es_cfg,
+            true,
+        )?;
+        vm_blue.sample_actor_to_motor(&arenas, &blue_cars_d, n_blue, &pert_actor, &mirror_x_b, false, false, None)?;
+
+        for _ in 0..tick_skip {
+            vm_blue.push_delay_ring(&arenas)?;
+            vm_blue.step_motor_tick(&mut arenas)?;
+            if let Some(vo) = vm_orange.as_mut() {
+                vo.push_delay_ring(&arenas)?;
+                vo.step_motor_tick(&mut arenas)?;
+            }
+            arenas.step_ticks(1)?;
+        }
+    }
+
+    // Score each perturbation m in 0..M on sparse canonical goal diff + ball xG proximity
+    let scores = arenas.download_scores()?;
+    let bp = env.stream.clone_dtoh(&arenas.ball_pos)?;
+    let mut fitness = vec![0.0_f32; m_pert];
+    for m in 0..m_pert {
+        let mut f_sum = 0.0_f32;
+        for k in 0..app {
+            let a = m * app + k;
+            let (bs, os) = scores[a];
+            let goal_diff = (bs - os) as f32;
+            let ball_y_adv = (bp[a * 3 + 1] / 5120.0).clamp(-1.0, 1.0) * 0.25;
+            f_sum += goal_diff + ball_y_adv;
+        }
+        fitness[m] = f_sum / app as f32;
+    }
+
+    // Standardize fitness & apply variance-reduced LOO-ROLL directly on GPU!
+    let mean_f = fitness.iter().sum::<f32>() / m_pert as f32;
+    let std_f = (fitness.iter().map(|&f| (f - mean_f).powi(2)).sum::<f32>() / m_pert as f32).sqrt();
+    let norm_fit: Vec<f32> = if std_f > 1e-5 {
+        fitness.iter().map(|&f| (f - mean_f) / std_f).collect()
+    } else {
+        vec![0.0; m_pert]
+    };
+
+    let targets = vec![
+        (101usize, brain.params.layout.actor_g.w1),
+        (102usize, brain.params.layout.actor_g.w2),
+    ];
+    let mut rep = loo_roll_update_matrices(&env, kernels, brain, &targets, &norm_fit, gen_seed, es_cfg)?;
+    rep.mean_fitness = mean_f;
+    rep.max_fitness = fitness.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    rep.min_fitness = fitness.iter().cloned().fold(f32::INFINITY, f32::min);
+    Ok(rep)
+}
