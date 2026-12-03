@@ -1,6 +1,6 @@
 //! Pure-Rust legacy observation builders (`109, 167, 225, 237, 329, 399, 405, 483`) running
 //! natively on `thrive_sim::EventSimWorld` with exact coordinate reflections between right-handed
-//! `thrive-sim` (`+X = Blue right`) and left-handed Rocket League / RLGym (`+X = Blue left`).
+//! `thrive-sim` (`+X = Blue right`) and left-handed Rocket League / `RLGym` (`+X = Blue left`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ pub const OBS_DIM_399: usize = 399;
 pub const OBS_DIM_405: usize = 405;
 pub const OBS_DIM_483: usize = 483;
 
-/// Exact RLBot / RocketSim `CommonValues::BOOST_LOCATIONS` (34 pads, left-handed RL coordinates).
+/// Exact `RLBot` / `RocketSim` `CommonValues::BOOST_LOCATIONS` (34 pads, left-handed RL coordinates).
 pub const RL_BOOST_LOCATIONS: [[f32; 3]; 34] = [
     [0.0, -4240.0, 70.0],
     [-1792.0, -4184.0, 70.0],

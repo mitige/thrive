@@ -997,7 +997,7 @@ pub fn max_observation_diff(a: &CanonicalObservation, b: &CanonicalObservation) 
     max_d
 }
 
-/// Helper to create an asymmetric test CarState with full 3D orientation & timers.
+/// Helper to create an asymmetric test `CarState` with full 3D orientation & timers.
 pub fn sample_test_car(id: u32, team: Team, pos: Vec3, vel: Vec3, rot: Mat3, ang: Vec3, boost: f32) -> CarState {
     let mut c = CarState::new(id, team, thrive_sim::HitboxPreset::Octane);
     c.pos = pos;

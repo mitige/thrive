@@ -236,8 +236,7 @@ pub fn run_graduate_cmd(
 
     // Gate 4: Anti-Exploitability — train 3 fresh 2v2 League Exploiters FROM SCRATCH against frozen final checkpoint!
     println!(
-        "\n--- Gate 4: Anti-Exploitability (3 fresh 2v2 Exploiters trained {} iters from scratch vs frozen thrive) ---",
-        exploiter_iters
+        "\n--- Gate 4: Anti-Exploitability (3 fresh 2v2 Exploiters trained {exploiter_iters} iters from scratch vs frozen thrive) ---"
     );
     let frozen_snap = brain.params.snapshot_trainable(&env)?;
     let mut frozen_ml = MergedLoopWeights::new(&env)?;

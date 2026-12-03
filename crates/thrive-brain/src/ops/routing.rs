@@ -1,4 +1,4 @@
-//! Token/CfC routing kernels: pooling & concat, CfC split/merge, masked broadcast, token masks,
+//! Token/CfC routing kernels: pooling & concat, `CfC` split/merge, masked broadcast, token masks,
 //! ego-latent extraction and world-model input concat/slice (forward + backward).
 
 use anyhow::Result;

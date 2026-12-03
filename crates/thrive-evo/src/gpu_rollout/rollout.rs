@@ -248,7 +248,7 @@ impl GpuRolloutBuffer {
     }
 
     /// Normalize `adv_h` and `adv_g` strictly WITHIN each opponent slice `(b_start..b_end)`
-    /// so mixed-strength arenas (e.g. SelfPlay vs stronger boss) NEVER poison each other's advantage sign!
+    /// so mixed-strength arenas (e.g. `SelfPlay` vs stronger boss) NEVER poison each other's advantage sign!
     pub fn normalize_adv_per_slice(
         &mut self,
         env: &CudaEnv,

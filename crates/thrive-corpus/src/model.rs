@@ -55,9 +55,9 @@ impl ActivationKind {
 pub struct BotDecision {
     pub action_idx: usize,
     pub raw_output: Vec<f32>,
-    /// 8-float action row in native RLBot convention (stored as `prev_action` for next obs).
+    /// 8-float action row in native `RLBot` convention (stored as `prev_action` for next obs).
     pub rl_action_row: [f32; 8],
-    /// Smooth continuous-equalized (or native continuous) action row in RLBot convention.
+    /// Smooth continuous-equalized (or native continuous) action row in `RLBot` convention.
     pub rl_continuous_row: [f32; 8],
     /// Decoded `thrive-sim` `CarControls` (`pitch_thrive = -pitch_rl`).
     pub controls: CarControls,
@@ -699,7 +699,7 @@ fn forward_ln_act_1d(block: &LinearLnActBlock, input: &[f32], output: &mut [f32]
     }
 }
 
-/// Pre-LN Cross-Attention + FFN RefinementBlock from `GGL-ContinuousV2 + Attention` (`NyxContinuos/test`).
+/// Pre-LN Cross-Attention + FFN `RefinementBlock` from `GGL-ContinuousV2 + Attention` (`NyxContinuos/test`).
 #[derive(Clone)]
 pub struct AttentionRefinementBlock {
     pub ff_dim: usize,
@@ -717,7 +717,7 @@ pub struct AttentionRefinementBlock {
     pub norm_ff_b: Vec<f32>,  // [dim]
 }
 
-/// Pre-LN ThinkBlock (`dim -> think_dim -> dim` residual MLP).
+/// Pre-LN `ThinkBlock` (`dim -> think_dim -> dim` residual MLP).
 #[derive(Clone)]
 pub struct AttentionThinkBlock {
     pub think_dim: usize,

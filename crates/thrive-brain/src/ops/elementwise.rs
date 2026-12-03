@@ -1,4 +1,4 @@
-//! Elementwise & reduction kernels: bias add/grad, SiLU, zero/add/scale in place,
+//! Elementwise & reduction kernels: bias add/grad, `SiLU`, zero/add/scale in place,
 //! deterministic L2 norm, shrink-perturb, and the HL-Gauss critic loss head.
 
 use anyhow::Result;

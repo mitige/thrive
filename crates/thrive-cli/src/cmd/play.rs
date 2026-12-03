@@ -1,4 +1,4 @@
-//! `thrive play`: offline `-rlbot` RLBot v5 & LAN `despair` playability.
+//! `thrive play`: offline `-rlbot` `RLBot` v5 & LAN `despair` playability.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use std::io::{Read, Write};

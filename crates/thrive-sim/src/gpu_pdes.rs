@@ -28,7 +28,7 @@ pub struct GpuSimBenchStats {
     pub ballistic_step_reduction: f64,
 }
 
-/// GPU-resident SoA PDES simulation engine holding `n_arenas` concurrent 2v2 matches (`< 200 MiB`).
+/// GPU-resident `SoA` PDES simulation engine holding `n_arenas` concurrent 2v2 matches (`< 200 MiB`).
 pub struct GpuSimBatch {
     pub env: Arc<CudaEnv>,
     pub n_arenas: usize,

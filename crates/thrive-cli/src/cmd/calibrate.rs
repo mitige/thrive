@@ -24,8 +24,7 @@ pub(crate) fn run_calibrate_corpus(
     let croot = corpus_root();
     let discovery = discover_corpus(&croot)?;
     println!(
-        "=== R08 GPU Corpus Activation Calibration (100 games each @ {:.0}s) & Full {:.0}s 2v2 Elo Ladder ===",
-        cal_secs_per_game, ladder_secs_per_game
+        "=== R08 GPU Corpus Activation Calibration (100 games each @ {cal_secs_per_game:.0}s) & Full {ladder_secs_per_game:.0}s 2v2 Elo Ladder ==="
     );
 
     // 1. 100-game GPU ReLU vs LeakyReLU(0.01) calibration for every major unverified boss
@@ -274,12 +273,9 @@ pub(crate) fn run_calibrate_corpus(
         ));
     }
     md.push_str(&format!(
-        "\n## 2. Full {:.0}-Second Regulation + OT 2v2 Bradley-Terry Elo Anchor Ladder (`{} total 2v2 games`, `{} competitors`, all at verified peak activations)\n\n\
+        "\n## 2. Full {ladder_secs_per_game:.0}-Second Regulation + OT 2v2 Bradley-Terry Elo Anchor Ladder (`{total_ladder_games} total 2v2 games`, `{n} competitors`, all at verified peak activations)\n\n\
         | Rank | Bot ID | Activation | Elo | W-D-L | Goals F:A | Win Rate |\n\
-        |---:|---|---|---:|---|---|---:|\n",
-        ladder_secs_per_game,
-        total_ladder_games,
-        n
+        |---:|---|---|---:|---|---|---:|\n"
     ));
     for (rank, &idx) in order.iter().enumerate() {
         let g = (w_tot[idx] + d_tot[idx] + l_tot[idx]).max(1) as f64;

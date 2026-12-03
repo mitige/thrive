@@ -504,7 +504,7 @@ impl KernelBank {
     // 2. CfC & Looped Core Kernels
     // =========================================================================
 
-    /// Closed-Form Continuous-Time (CfC) step forward.
+    /// Closed-Form Continuous-Time (`CfC`) step forward.
     #[allow(clippy::too_many_arguments)]
     pub fn cfc_step_fwd<
         T: DevicePtr<f32>,
@@ -560,7 +560,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// Closed-Form Continuous-Time (CfC) analytic backward wrt `(raw_tau, f_gate, g1, g2)`.
+    /// Closed-Form Continuous-Time (`CfC`) analytic backward wrt `(raw_tau, f_gate, g1, g2)`.
     #[allow(clippy::too_many_arguments)]
     pub fn cfc_step_bwd<
         DZ: DevicePtr<f32>,
@@ -1151,7 +1151,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// RMSNorm forward (FP32).
+    /// `RMSNorm` forward (FP32).
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_fwd<
         X: DevicePtr<f32>,
@@ -1198,7 +1198,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// RMSNorm backward (FP32, deterministic column reduction, accumulates into `dw`).
+    /// `RMSNorm` backward (FP32, deterministic column reduction, accumulates into `dw`).
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_bwd<
         DY: DevicePtr<f32>,
@@ -1269,7 +1269,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// RMSNorm forward (BF16 activations, FP32 weights & `inv_rms`).
+    /// `RMSNorm` forward (BF16 activations, FP32 weights & `inv_rms`).
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_fwd_bf16<
         X: DevicePtr<bf16>,
@@ -1316,7 +1316,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// RMSNorm backward (BF16 activations, FP32 weights & `dw` accumulator).
+    /// `RMSNorm` backward (BF16 activations, FP32 weights & `dw` accumulator).
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_bwd_bf16<
         DY: DevicePtr<bf16>,
@@ -1387,7 +1387,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// SwiGLU forward (FP32): `y = silu(u) * v`.
+    /// `SwiGLU` forward (FP32): `y = silu(u) * v`.
     pub fn swiglu_fwd<U: DevicePtr<f32>, V: DevicePtr<f32>, Y: DevicePtrMut<f32>>(
         &self,
         env: &CudaEnv,
@@ -1421,7 +1421,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// SwiGLU backward (FP32).
+    /// `SwiGLU` backward (FP32).
     #[allow(clippy::too_many_arguments)]
     pub fn swiglu_bwd<
         DY: DevicePtr<f32>,
@@ -1468,7 +1468,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// SwiGLU forward (BF16).
+    /// `SwiGLU` forward (BF16).
     pub fn swiglu_fwd_bf16<U: DevicePtr<bf16>, V: DevicePtr<bf16>, Y: DevicePtrMut<bf16>>(
         &self,
         env: &CudaEnv,
@@ -1502,7 +1502,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// SwiGLU backward (BF16).
+    /// `SwiGLU` backward (BF16).
     #[allow(clippy::too_many_arguments)]
     pub fn swiglu_bwd_bf16<
         DY: DevicePtr<bf16>,
@@ -2408,7 +2408,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// Single-pass fused AdamW updating FP32 master weights + optional BF16 shadow simultaneously,
+    /// Single-pass fused `AdamW` updating FP32 master weights + optional BF16 shadow simultaneously,
     /// with deterministic NaN/Inf detection into optional `nonfinite_flag[0]`.
     #[allow(clippy::too_many_arguments)]
     pub fn adamw_fused_bf16_shadow<
@@ -2476,7 +2476,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// Single-pass fused AdamW on arbitrary `DevicePtrMut` slice views (enables split-LR trunk/actor/critic steps!).
+    /// Single-pass fused `AdamW` on arbitrary `DevicePtrMut` slice views (enables split-LR trunk/actor/critic steps!).
     #[allow(clippy::too_many_arguments)]
     pub fn adamw_fused_bf16_shadow_view<
         P: DevicePtrMut<f32>,
@@ -2544,7 +2544,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// Zero AdamW `m` and `v` state buffers in one pass (mandatory `reset_optimizer_state()` before Dusk!).
+    /// Zero `AdamW` `m` and `v` state buffers in one pass (mandatory `reset_optimizer_state()` before Dusk!).
     pub fn zero_optimizer_state<M: DevicePtrMut<f32>, V: DevicePtrMut<f32>>(
         &self,
         env: &CudaEnv,
@@ -2720,7 +2720,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// Strictly read-only Difference-of-Means (DoM) obfuscation audit probe (FP32, zero gradient path).
+    /// Strictly read-only Difference-of-Means (`DoM`) obfuscation audit probe (FP32, zero gradient path).
     #[allow(clippy::too_many_arguments)]
     pub fn dom_audit_probe_readonly<
         H: DevicePtr<f32>,
@@ -2779,7 +2779,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// Strictly read-only Difference-of-Means (DoM) audit probe (BF16 `h_e` input, zero gradient path).
+    /// Strictly read-only Difference-of-Means (`DoM`) audit probe (BF16 `h_e` input, zero gradient path).
     #[allow(clippy::too_many_arguments)]
     pub fn dom_audit_probe_readonly_bf16<
         H: DevicePtr<bf16>,

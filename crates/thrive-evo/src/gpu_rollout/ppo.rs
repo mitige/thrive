@@ -1,4 +1,4 @@
-//! CT-PPO + RePPO configuration/report types, exploiter styles, and the fused
+//! CT-PPO + `RePPO` configuration/report types, exploiter styles, and the fused
 //! `GpuRlWorkspace::collect_and_update` rollout + minibatch update step.
 
 use anyhow::{Result, ensure};
@@ -143,7 +143,7 @@ pub struct GpuPpoStepReport {
 impl GpuRlWorkspace {
     /// Collect one full GPU-resident rollout (`rollout_steps × B_agents`) against a mixed slice
     /// of opponents (self-play, historical snapshots, calibrated corpus bosses, AND League Exploiters!)
-    /// and execute `ppo_epochs` of GPU `CT-PPO + RePPO + CAPS + HL-Gauss + World Model` + fused AdamW!
+    /// and execute `ppo_epochs` of GPU `CT-PPO + RePPO + CAPS + HL-Gauss + World Model` + fused `AdamW`!
     #[allow(clippy::too_many_arguments)]
     pub fn collect_and_update(
         &mut self,

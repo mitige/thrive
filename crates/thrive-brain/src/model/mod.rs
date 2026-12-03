@@ -1,4 +1,4 @@
-//! `GpuBrain`: Full `6.21M`-param Entity-Set Looped Transformer + CfC + Cerebellar World Model
+//! `GpuBrain`: Full `6.21M`-param Entity-Set Looped Transformer + `CfC` + Cerebellar World Model
 //! + Dual Actors (`pi_H`, `pi_G`) + Dual Distributional Critics (`V_proxy`, `V_canon`) + Veto/Ponder
 //! with SM 8.6 BF16 Tensor-Core forward/backward, strict FP32 path for `KS-4` FD gradcheck,
 //! exact full BPTT across all `K = 1..12` passes, Geiping distributed-`K`, and EVC adaptive early exit.
@@ -126,7 +126,7 @@ pub fn sample_distributed_k(k_mean: f32, k_min: usize, k_max: usize, rng: &mut S
     (k.saturating_sub(1)).clamp(k_min.max(1), k_max.min(K_MAX))
 }
 
-/// Host/GPU-uploaded batch of canonical observations + CfC recurrent state + continuous `dt_e`.
+/// Host/GPU-uploaded batch of canonical observations + `CfC` recurrent state + continuous `dt_e`.
 pub struct BrainInputBatch {
     pub batch_size: usize,
     pub x_in: CudaSlice<f32>,         // [B * 32 * 68]
@@ -153,7 +153,7 @@ impl BrainInputBatch {
         })
     }
 
-    /// Pack a slice of [`CanonicalObservation`]s, previous CfC hidden states `[B][256]`, and
+    /// Pack a slice of [`CanonicalObservation`]s, previous `CfC` hidden states `[B][256]`, and
     /// irregular event gaps `dt_e [B]` directly onto the GPU.
     pub fn from_observations(
         env: &CudaEnv,
@@ -195,7 +195,7 @@ impl BrainInputBatch {
     }
 }
 
-/// Cached activations for one 4-norm Sandwich GQA + SwiGLU Transformer block (full BPTT).
+/// Cached activations for one 4-norm Sandwich GQA + `SwiGLU` Transformer block (full BPTT).
 pub struct BlockCache {
     pub x_in: CudaSlice<f32>,
     pub x_norm1: CudaSlice<f32>,
@@ -237,7 +237,7 @@ pub struct LoopPassCache {
     pub gate_logit: CudaSlice<f32>,
 }
 
-/// Cached activations for one 2-layer SiLU MLP head.
+/// Cached activations for one 2-layer `SiLU` MLP head.
 pub struct MlpCache {
     pub hid_pre: CudaSlice<f32>,
     pub hid: CudaSlice<f32>,

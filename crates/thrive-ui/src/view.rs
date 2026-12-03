@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Pure monochrome lowercase OKLab Rune UI view (`view_for(&ThriveUiState) -> El`).
+//! Pure monochrome lowercase `OKLab` Rune UI view (`view_for(&ThriveUiState) -> El`).
 //!
 //! Zero CUDA, zero filesystem, zero network, and zero physics I/O.
 //! Strictly enforces every MAGI law (`magi_0003_f2d65c`) and `spec/06-sober-rune-ui.md`:
-//! - Strict zero-chroma OKLab grayscale (`a = 0.0, b = 0.0`) in dark & light themes.
+//! - Strict zero-chroma `OKLab` grayscale (`a = 0.0, b = 0.0`) in dark & light themes.
 //! - Full lowercase everywhere (`lc`), zero middle-dot (`·`) separators.
 //! - Zero hero sections, zero status footers (bottom-left `dock-bar` renders ONLY
 //!   when >= 1 panel is minimized), zero double titles, zero eyebrows, zero panel meta.
@@ -149,7 +149,7 @@ fn format_rate(v: f64) -> String {
     } else if v >= 1_000.0 {
         format!("{:.1}k", v / 1_000.0)
     } else {
-        format!("{:.0}", v)
+        format!("{v:.0}")
     }
 }
 
@@ -719,7 +719,7 @@ fn panel_mind(m: &MindTelemetry, inner_w: f32, t: MonoTheme) -> El {
                 .child(text(axis).w(62.0).font(FONT_MICRO).color(t.ink_secondary))
                 .child(signed_meter_bar(drive_bar_w, val, t))
                 .child(
-                    text(lc(&format!("{:+.2}", val)))
+                    text(lc(&format!("{val:+.2}")))
                         .w(36.0)
                         .align(Align::End)
                         .font(FONT_MICRO)
@@ -776,7 +776,7 @@ fn panel_league<S: UiHostState>(l: &LeagueTelemetry, inner_w: f32, t: MonoTheme)
             col()
                 .gap(2.0)
                 .child(
-                    text(lc(&format!("{} clean corpus bots", clean_count)))
+                    text(lc(&format!("{clean_count} clean corpus bots")))
                         .font(FONT_LABEL)
                         .color(t.ink),
                 )

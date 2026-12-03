@@ -610,8 +610,7 @@ pub fn discover_corpus(root: &Path) -> Result<CorpusDiscovery, CorpusError> {
             let obs_dim = w0_len / b0_len;
             let Some(obs_kind) = LegacyObsKind::from_obs_dim(obs_dim) else {
                 discovery.warnings.push(format!(
-                    "skipping '{}': unsupported obs_dim={obs_dim}",
-                    rel_label
+                    "skipping '{rel_label}': unsupported obs_dim={obs_dim}"
                 ));
                 continue;
             };

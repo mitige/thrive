@@ -97,7 +97,7 @@ pub struct GpuS0Report {
     pub checkpoint_bytes: u64,
 }
 
-/// Stage `S0` GPU-Resident High-SSL Distillation + DAgger + Cerebellar World-Model Lock +
+/// Stage `S0` GPU-Resident High-SSL Distillation + `DAgger` + Cerebellar World-Model Lock +
 /// Zero-Leakage `NeuralSelfMirror` Pretraining (`>= 2,000,000` smooth cubic-spline transitions!).
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_run_s0_distillation(

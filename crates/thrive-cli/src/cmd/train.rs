@@ -65,7 +65,7 @@ pub struct GpuTrainArgs {
 
 /// Typed `gpu-train` hyperparameter file, loaded with `--config <file.json>`.
 ///
-/// Every key is optional and named like its CLI flag in snake_case (`n_arenas`, `lr`, `stage`...).
+/// Every key is optional and named like its CLI flag in `snake_case` (`n_arenas`, `lr`, `stage`...).
 /// Precedence: a flag given on the command line > a value from this file > the built-in default.
 /// `resume` and `out_ckpt` stay CLI-only (they are per-run paths, not hyperparameters).
 /// Dense reward shaping is deliberately not exposed: its fade-to-zero schedule (Axiom A5) stays in code.
@@ -145,7 +145,7 @@ struct PbtMind {
     ent_mult: f32,
     caps_mult: f32,
     genome: EvoGenome,
-    /// 3D Pareto fitness: (elo_win_rate, human_likeness, sovereign_ccs)
+    /// 3D Pareto fitness: (`elo_win_rate`, `human_likeness`, `sovereign_ccs`)
     elo_wr: f64,
     human_score: f64,
     sovereign_ccs: f64,

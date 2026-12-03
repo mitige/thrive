@@ -1,4 +1,4 @@
-//! [`MergedLoopWeights`]: pre-merged `W_base + B @ A` LoRA loop weights for fused BF16 inference.
+//! [`MergedLoopWeights`]: pre-merged `W_base + B @ A` `LoRA` loop weights for fused BF16 inference.
 
 use anyhow::Result;
 use cudarc::driver::CudaSlice;

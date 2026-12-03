@@ -5,7 +5,7 @@
 //! `GpuArenaBatch` -> `GpuVisionMotorBatch` (`110°` FOV + `Profile::elite()`) ->
 //! `GpuBrain::forward_infer_merged` (BF16 Tensor Cores) -> `GpuRolloutBuffer` (VRAM BF16) ->
 //! `ct_gae_variable_dt` + `beta_bernoulli_ctppo_loss` + `hl_gauss_critic` + `world_model` +
-//! full BPTT + fused AdamW.
+//! full BPTT + fused `AdamW`.
 //!
 //! Zero `#include`, zero float atomics, `arch="compute_86"`, `use_fast_math=false`.
 //!

@@ -793,8 +793,8 @@ impl GpuBrain {
         )
     }
 
-    /// Zero-allocation BF16 inference using pre-merged LoRA weights (`MergedLoopWeights`),
-    /// skipping all `16 * K` per-pass LoRA GEMMs for maximum rollout/eval throughput!
+    /// Zero-allocation BF16 inference using pre-merged `LoRA` weights (`MergedLoopWeights`),
+    /// skipping all `16 * K` per-pass `LoRA` GEMMs for maximum rollout/eval throughput!
     #[allow(clippy::too_many_arguments)]
     pub fn forward_infer_merged(
         &self,
@@ -845,7 +845,7 @@ impl GpuBrain {
         )
     }
 
-    /// Zero-allocation BF16 inference using a GPU [`WeightSnapshot`] and its pre-merged LoRA bank.
+    /// Zero-allocation BF16 inference using a GPU [`WeightSnapshot`] and its pre-merged `LoRA` bank.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_infer_from_snapshot_merged(
         &self,

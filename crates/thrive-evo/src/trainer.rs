@@ -585,7 +585,7 @@ pub struct CtPpoUpdateReport {
 
 /// Tier 1 GPU update: Continuous-Time Variable-`dt` GAE (`rho_H=0.25`, `rho_G=0.015`) +
 /// Beta+Masked-Bernoulli CT-PPO + CAPS smoothness + `RePPO` repulsion + Dual HL-Gauss Critics +
-/// Cerebellar World Model + Full BPTT + Fused AdamW!
+/// Cerebellar World Model + Full BPTT + Fused `AdamW`!
 #[allow(clippy::too_many_arguments)]
 pub fn ct_ppo_reppo_update(
     env: &CudaEnv,

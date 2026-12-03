@@ -210,7 +210,7 @@ pub fn compute_reppo_repulsion(
 /// 3D decoupled Multi-Objective Pareto fitness vector (`Spec 04 §4.2`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct MindFitness3D {
-    /// Slater SSL Mastery (TrueSkill / Bradley-Terry Elo, normalized `(elo - 800)/2000` in HV).
+    /// Slater SSL Mastery (`TrueSkill` / Bradley-Terry Elo, normalized `(elo - 800)/2000` in HV).
     pub elo: f32,
     /// Human-Likeness Believability: `1 - |TuringDiscAUROC - 0.5| * 2 ∈ [0, 1]`.
     pub human_likeness: f32,

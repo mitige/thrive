@@ -22,7 +22,7 @@ pub struct GpuRlWorkspace {
     pub ops: GpuRolloutOps,
     pub n_arenas: usize,
     /// Prefix of arenas `[0..sp_both_teams_arenas)` where BOTH Blue & Orange cars train simultaneously
-    /// in symmetric LiveSelfPlay (`2x` learner transitions per rollout, `0%` wasted GPU rollout compute!).
+    /// in symmetric `LiveSelfPlay` (`2x` learner transitions per rollout, `0%` wasted GPU rollout compute!).
     pub sp_both_teams_arenas: usize,
     pub team_sizes: Vec<u32>,
     pub blue_cars_h: Vec<i32>,

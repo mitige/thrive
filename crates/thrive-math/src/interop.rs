@@ -1,6 +1,6 @@
 use crate::{Mat3, Vec3};
 
-/// Exact 34-pad X-mirror involution between native Rocket League / RLBot left-handed
+/// Exact 34-pad X-mirror involution between native Rocket League / `RLBot` left-handed
 /// (`+X = Blue's left`) and right-handed `thrive-sim` (`+X = Blue's right`) Soccar pads.
 pub const RL_TO_THRIVE_BOOST_PAD: [usize; 34] = [
     0, 2, 1, 4, 3, 6, 5, 7, 9, 8, 11, 10, 14, 13, 12, 18, 17, 16, 15, 21, 20, 19, 23, 22, 25, 24,
@@ -11,7 +11,7 @@ pub const RL_TO_THRIVE_BOOST_PAD: [usize; 34] = [
 /// Since RL↔thrive is itself `X -> -X`, the pad involution is identical.
 pub const MIRROR_X_PAD_MAP: [usize; 34] = RL_TO_THRIVE_BOOST_PAD;
 
-/// Convert native Rocket League / RLBot left-handed vector (`+X = Blue's left, +Y = Orange, +Z = Up`)
+/// Convert native Rocket League / `RLBot` left-handed vector (`+X = Blue's left, +Y = Orange, +Z = Up`)
 /// to right-handed `thrive` vector (`+X = Blue's right, +Y = Orange, +Z = Up`) via `M = diag(-1, 1, 1)`.
 #[inline]
 pub fn rl_to_thrive_vec(v: [f32; 3]) -> Vec3 {

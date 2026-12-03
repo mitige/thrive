@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Sober zero-chroma OKLab lowercase Rune UI (`anomalyco/rune @ 4525bf1`),
+//! Sober zero-chroma `OKLab` lowercase Rune UI (`anomalyco/rune @ 4525bf1`),
 //! strictly honoring MAGI anchor `magi_0003_f2d65c` and `spec/06-sober-rune-ui.md`.
 
 pub mod host;

@@ -1,4 +1,4 @@
-//! Fused BF16/FP32 inference kernels (RMSNorm + mask, attention post-processing -> FFN input).
+//! Fused BF16/FP32 inference kernels (`RMSNorm` + mask, attention post-processing -> FFN input).
 
 use anyhow::Result;
 use cudarc::driver::{DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};

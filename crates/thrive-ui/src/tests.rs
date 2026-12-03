@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Comprehensive automated `rune::Runtime` layout, zero-chroma OKLab, lowercase,
+//! Comprehensive automated `rune::Runtime` layout, zero-chroma `OKLab`, lowercase,
 //! zero-chrome, floating panel drag/clamp/Escape-rollback, workspace carry,
 //! telemetry slot, and headless monochrome 3D PNG snapshot tests for `thrive-ui`.
 

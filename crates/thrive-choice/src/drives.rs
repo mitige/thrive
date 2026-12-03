@@ -18,11 +18,11 @@ pub enum Stage {
     Infancy = 1,
     /// `S2`: Childhood — 1v1/2v2 fundamentals, aerials, teammate presence (`0.3536`).
     Childhood = 2,
-    /// `S3`: SchoolAge — advanced mechanics, BC anchor fades to `0.0` (`0.278525`).
+    /// `S3`: `SchoolAge` — advanced mechanics, BC anchor fades to `0.0` (`0.278525`).
     SchoolAge = 3,
     /// `S4`: Adolescence — proxy shaping fades to `0.0`, unrewarded `Veto` active (`0.1000`).
     Adolescence = 4,
-    /// `S5`: Adulthood — parent-free self-evolution, adult precision + LoRA bursts (`0.043358`).
+    /// `S5`: Adulthood — parent-free self-evolution, adult precision + `LoRA` bursts (`0.043358`).
     Adulthood = 5,
 }
 

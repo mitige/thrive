@@ -1,4 +1,4 @@
-//! Entity encoder (`x_in -> d_model` + type embedding) and per-entity-type RMSNorm kernels.
+//! Entity encoder (`x_in -> d_model` + type embedding) and per-entity-type `RMSNorm` kernels.
 
 use anyhow::Result;
 use cudarc::driver::{DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
