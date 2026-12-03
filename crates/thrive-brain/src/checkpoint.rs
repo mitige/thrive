@@ -1,0 +1,224 @@
+//! Compact BF16 checkpointing (`~12.41 MiB` per mind), continuous SHA-256 weight lineage
+//! tracking (`S0 -> S5`, never resetting weights between stages), and `< 1.5 GiB` disk budget ring.
+
+use anyhow::{Context, Result, bail, ensure};
+use half::bf16;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use thrive_cuda::CudaEnv;
+use thrive_kernels::KernelBank;
+
+use crate::params::{BrainLayout, BrainParams};
+
+pub const CHECKPOINT_MAGIC: &[u8; 8] = b"THRVB001";
+/// Hard rolling checkpoint directory disk cap (`1.5 GiB` per user requirement).
+pub const MAX_CHECKPOINT_DISK_BYTES: u64 = 1536 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineageMetadata {
+    pub mind_id: usize,
+    pub stage: String,
+    pub total_events: u64,
+    pub total_updates: u64,
+    pub weights_sha256: String,
+    pub parent_sha256: Option<String>,
+    pub lineage_chain: Vec<String>,
+    pub total_params: usize,
+    pub note: String,
+}
+
+impl LineageMetadata {
+    pub fn root(mind_id: usize, stage: impl Into<String>, weights_sha256: String, total_params: usize) -> Self {
+        Self {
+            mind_id,
+            stage: stage.into(),
+            total_events: 0,
+            total_updates: 0,
+            lineage_chain: vec![weights_sha256.clone()],
+            weights_sha256,
+            parent_sha256: None,
+            total_params,
+            note: String::new(),
+        }
+    }
+
+    /// Advance lineage strictly from an existing parent (enforcing continuous `S0 -> S5` chain!).
+    pub fn child(
+        &self,
+        new_stage: impl Into<String>,
+        new_weights_sha256: String,
+        total_events: u64,
+        total_updates: u64,
+        note: impl Into<String>,
+    ) -> Self {
+        let mut chain = self.lineage_chain.clone();
+        if chain.last().map(|s| s.as_str()) != Some(new_weights_sha256.as_str()) {
+            chain.push(new_weights_sha256.clone());
+        }
+        Self {
+            mind_id: self.mind_id,
+            stage: new_stage.into(),
+            total_events,
+            total_updates,
+            parent_sha256: Some(self.weights_sha256.clone()),
+            weights_sha256: new_weights_sha256,
+            lineage_chain: chain,
+            total_params: self.total_params,
+            note: note.into(),
+        }
+    }
+}
+
+/// Save GPU `BrainParams` to a compact BF16 binary checkpoint (`~12.41 MiB`) with verified SHA-256.
+pub fn save_bf16_checkpoint(
+    env: &CudaEnv,
+    params: &BrainParams,
+    meta: &LineageMetadata,
+    path: &Path,
+) -> Result<(u64, String)> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let host_bf16 = params.download_bf16(env)?;
+    ensure!(
+        host_bf16.len() == params.layout.total_params,
+        "checkpoint bf16 len mismatch"
+    );
+
+    let mut hasher = Sha256::new();
+    let mut raw_bytes = Vec::with_capacity(host_bf16.len() * 2);
+    for &w in &host_bf16 {
+        let le = w.to_bits().to_le_bytes();
+        hasher.update(le);
+        raw_bytes.extend_from_slice(&le);
+    }
+    let sha_hex = hex::encode(hasher.finalize());
+
+    let mut final_meta = meta.clone();
+    final_meta.weights_sha256 = sha_hex.clone();
+    final_meta.total_params = params.layout.total_params;
+    if final_meta.lineage_chain.last().map(|s| s.as_str()) != Some(sha_hex.as_str()) {
+        final_meta.lineage_chain.push(sha_hex.clone());
+    }
+
+    let meta_json = serde_json::to_vec(&final_meta)?;
+    let meta_len = meta_json.len() as u32;
+
+    let tmp_path = path.with_extension("tmp");
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+        f.write_all(CHECKPOINT_MAGIC)?;
+        f.write_all(&meta_len.to_le_bytes())?;
+        f.write_all(&meta_json)?;
+        f.write_all(&raw_bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    let size_bytes = fs::metadata(path)?.len();
+    Ok((size_bytes, sha_hex))
+}
+
+/// Load a BF16 binary checkpoint directly onto GPU, verifying SHA-256 integrity.
+pub fn load_bf16_checkpoint(
+    env: &CudaEnv,
+    kernels: &KernelBank,
+    path: &Path,
+) -> Result<(BrainParams, LineageMetadata)> {
+    let mut f = fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    if &magic != CHECKPOINT_MAGIC {
+        bail!("invalid checkpoint magic in {}", path.display());
+    }
+    let mut len_buf = [0u8; 4];
+    f.read_exact(&mut len_buf)?;
+    let meta_len = u32::from_le_bytes(len_buf) as usize;
+    let mut meta_bytes = vec![0u8; meta_len];
+    f.read_exact(&mut meta_bytes)?;
+    let meta: LineageMetadata = serde_json::from_slice(&meta_bytes)?;
+
+    let layout = BrainLayout::build();
+    ensure!(
+        meta.total_params == layout.total_params,
+        "checkpoint param count {} != BrainLayout {}",
+        meta.total_params,
+        layout.total_params
+    );
+
+    let mut raw_bytes = vec![0u8; layout.total_params * 2];
+    f.read_exact(&mut raw_bytes)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&raw_bytes);
+    let actual_sha = hex::encode(hasher.finalize());
+    ensure!(
+        actual_sha == meta.weights_sha256,
+        "checkpoint SHA-256 mismatch: expected {}, got {}",
+        meta.weights_sha256,
+        actual_sha
+    );
+
+    let host_bf16: Vec<bf16> = raw_bytes
+        .chunks_exact(2)
+        .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])))
+        .collect();
+    let params = BrainParams::from_host_bf16(env, kernels, layout, &host_bf16)?;
+    Ok((params, meta))
+}
+
+/// Rolling checkpoint ring manager enforcing the `< 1.5 GiB` total checkpoint disk cap.
+pub struct CheckpointRing {
+    pub dir: PathBuf,
+    pub max_bytes: u64,
+}
+
+impl CheckpointRing {
+    pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            max_bytes: MAX_CHECKPOINT_DISK_BYTES,
+        })
+    }
+
+    /// Enforce disk cap by deleting oldest `.thrv` rolling checkpoints (never deleting `pinned_` stage gates!).
+    pub fn prune_if_needed(&self) -> Result<u64> {
+        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime, bool)> = Vec::new();
+        let mut total = 0u64;
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("thrv") {
+                continue;
+            }
+            let md = entry.metadata()?;
+            let len = md.len();
+            let mtime = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let pinned = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.starts_with("stage_"))
+                .unwrap_or(false);
+            total += len;
+            entries.push((path, len, mtime, pinned));
+        }
+        if total <= self.max_bytes {
+            return Ok(total);
+        }
+        entries.sort_by_key(|e| e.2);
+        for (path, len, _, pinned) in entries {
+            if total <= self.max_bytes {
+                break;
+            }
+            if !pinned && fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+        Ok(total)
+    }
+}

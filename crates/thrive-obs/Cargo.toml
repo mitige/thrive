@@ -1,0 +1,13 @@
+[package]
+name = "thrive-obs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+thrive-math.workspace = true
+thrive-motor.workspace = true
+thrive-sim.workspace = true
+thrive-vision.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "thrive-dusk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cudarc.workspace = true
+serde.workspace = true
+thrive-brain.workspace = true
+thrive-choice.workspace = true
+thrive-cuda.workspace = true
+thrive-kernels.workspace = true
+thrive-math.workspace = true
+thrive-memory.workspace = true
+thrive-obs.workspace = true
+
+[dev-dependencies]
+thrive-sim.workspace = true

@@ -1,0 +1,11 @@
+{
+  "glaze-2s-147b": "relu",
+  "kairo-pp": "leaky-relu(0.01)",
+  "mechanoid-latest": "leaky-relu(0.01)",
+  "nyx-399": "leaky-relu(0.01)",
+  "nyxcontinuos-test": "relu",
+  "pluto-v1-1s": "relu",
+  "requiem-v6-kx": "leaky-relu(0.01)",
+  "requv7-apex": "leaky-relu(0.01)",
+  "wolvot-31": "relu"
+}

@@ -1,0 +1,20 @@
+[package]
+name = "thrive-brain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cudarc.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thrive-cuda.workspace = true
+thrive-kernels.workspace = true
+thrive-math.workspace = true
+thrive-motor.workspace = true
+thrive-obs.workspace = true
+thrive-sim.workspace = true

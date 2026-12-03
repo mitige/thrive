@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/thrive-math",
+    "crates/thrive-cuda",
+    "crates/thrive-kernels",
+    "crates/thrive-sim",
+    "crates/thrive-vision",
+    "crates/thrive-motor",
+    "crates/thrive-obs",
+    "crates/thrive-brain",
+    "crates/thrive-memory",
+    "crates/thrive-choice",
+    "crates/thrive-dusk",
+    "crates/thrive-evo",
+    "crates/thrive-corpus",
+    "crates/thrive-interop",
+    "crates/thrive-eval",
+    "crates/thrive-render",
+    "crates/thrive-ui",
+    "crates/thrive-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["thrive"]
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+clap = { version = "4.5.54", features = ["derive"] }
+cudarc = { version = "0.19.10", features = ["cuda-13040", "f16", "cudnn", "nvtx"] }
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+flate2 = "1.1.11"
+half = { version = "2.7.1", features = ["bytemuck", "serde"] }
+hex = "0.4.3"
+libc = "0.2.180"
+libloading = "0.9.1"
+parking_lot = "0.12.5"
+png = "0.18.1"
+pollster = "0.4.0"
+rand = "0.8.5"
+rand_xoshiro = "0.6.0"
+rayon = "1.12.0"
+rune = { git = "https://github.com/anomalyco/rune", rev = "4525bf1fbac53f2cc7e60ee4efa18387708208f5", default-features = true }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10.9"
+socket2 = "0.6.5"
+thiserror = "2.0.18"
+wgpu = { version = "30.0.2", default-features = false, features = ["vulkan", "gles", "wgsl"] }
+
+# Internal workspace crates
+thrive-math = { path = "crates/thrive-math" }
+thrive-cuda = { path = "crates/thrive-cuda" }
+thrive-kernels = { path = "crates/thrive-kernels" }
+thrive-sim = { path = "crates/thrive-sim" }
+thrive-vision = { path = "crates/thrive-vision" }
+thrive-motor = { path = "crates/thrive-motor" }
+thrive-obs = { path = "crates/thrive-obs" }
+thrive-brain = { path = "crates/thrive-brain" }
+thrive-memory = { path = "crates/thrive-memory" }
+thrive-choice = { path = "crates/thrive-choice" }
+thrive-dusk = { path = "crates/thrive-dusk" }
+thrive-evo = { path = "crates/thrive-evo" }
+thrive-corpus = { path = "crates/thrive-corpus" }
+thrive-interop = { path = "crates/thrive-interop" }
+thrive-eval = { path = "crates/thrive-eval" }
+thrive-render = { path = "crates/thrive-render" }
+thrive-ui = { path = "crates/thrive-ui" }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "4525bf1fbac53f2cc7e60ee4efa18387708208f5" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4525bf1fbac53f2cc7e60ee4efa18387708208f5" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4525bf1fbac53f2cc7e60ee4efa18387708208f5" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4525bf1fbac53f2cc7e60ee4efa18387708208f5" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "4525bf1fbac53f2cc7e60ee4efa18387708208f5" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4525bf1fbac53f2cc7e60ee4efa18387708208f5" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4525bf1fbac53f2cc7e60ee4efa18387708208f5" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4525bf1fbac53f2cc7e60ee4efa18387708208f5" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+
+[profile.dev.package."*"]
+debug = false

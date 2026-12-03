@@ -1,0 +1,12 @@
+[package]
+name = "thrive-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cudarc.workspace = true
+half.workspace = true
+thrive-cuda.workspace = true
+thrive-math.workspace = true

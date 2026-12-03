@@ -1,0 +1,14 @@
+[package]
+name = "thrive-interop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+thrive-math.workspace = true
+thrive-motor.workspace = true
+thrive-sim.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "thrive-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+parking_lot.workspace = true
+png.workspace = true
+rune.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thrive-math.workspace = true
+thrive-render.workspace = true
