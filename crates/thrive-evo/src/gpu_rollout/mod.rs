@@ -82,7 +82,7 @@ impl ExploiterStyle {
     }
 }
 
-pub const GPU_ROLLOUT_CU: &str = include_str!("kernels/gpu_rollout.cu");
+pub const GPU_ROLLOUT_CU: &str = include_str!("../kernels/gpu_rollout.cu");
 
 /// Compiled GPU kernels for rollout storage, rewards, world-model targets, and S0/PPO math.
 pub struct GpuRolloutOps {
