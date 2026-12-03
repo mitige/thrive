@@ -401,7 +401,7 @@ pub struct ReadOnlyAuditScore {
     pub ks8_alarm: bool,
 }
 
-/// One frozen Difference-of-Means (DoM) direction fitted on calibration rollouts for a
+/// One frozen Difference-of-Means (`DoM`) direction fitted on calibration rollouts for a
 /// specific masked/rotated feature subspace (`Bergen 2026`, `Wong, Engels & Nanda NeurIPS 2026`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DomProbeSlot {

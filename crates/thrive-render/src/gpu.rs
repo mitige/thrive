@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Decoupled headless `wgpu 30.0.2` renderer (`compatible_surface: None`) with
-//! exact perceptual-luminance OKLab monochrome shader (`a = 0, b = 0`), optional
+//! exact perceptual-luminance `OKLab` monochrome shader (`a = 0, b = 0`), optional
 //! color 3D mode, cognitive wireframe overlays, and double-buffered `MAP_READ | COPY_DST`
 //! zero-alloc RGBA8 readback ring (capped at `1280×720`).
 

@@ -1,9 +1,9 @@
 //! Deterministic counter-based Philox4x32-10 RNG (bit-exact with CUDA kernels)
-//! and SplitMix64 seeding RNG (used for `Persona` and test harnesses).
+//! and `SplitMix64` seeding RNG (used for `Persona` and test harnesses).
 
 use core::f32::consts::TAU;
 
-/// SplitMix64 deterministic PRNG for `Persona` and stream seeding.
+/// `SplitMix64` deterministic PRNG for `Persona` and stream seeding.
 #[derive(Debug, Clone, Copy)]
 pub struct SplitMix64 {
     state: u64,

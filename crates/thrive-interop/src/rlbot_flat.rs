@@ -1,9 +1,9 @@
-//! Pure-Rust (`#![forbid(unsafe_code)]`) zero-dependency wire-exact **RLBot v5 FlatBuffers**
+//! Pure-Rust (`#![forbid(unsafe_code)]`) zero-dependency wire-exact **`RLBot` v5 `FlatBuffers`**
 //! encoder & decoder matching `RLBot/flatbuffers-schema` (`corepacket.fbs`, `interfacepacket.fbs`,
 //! `gamedata.fbs`, `misc.fbs`, `vector.fbs`), ported from `despair-net/src/rlbot_flat.rs`.
 //!
 //! Strictly offline/LAN/`-rlbot` only — zero EAC/PsyNet interaction.
-//! TCP framing (RLBot v5): `[u16 BE payload_len][FlatBuffers CorePacket / InterfacePacket bytes]`.
+//! TCP framing (`RLBot` v5): `[u16 BE payload_len][FlatBuffers CorePacket / InterfacePacket bytes]`.
 
 use crate::parity_adapter::{RlBridgeBall, RlBridgeCar, RlBridgeControlFrame, RlBridgeStateFrame};
 
@@ -42,7 +42,7 @@ pub mod interface_msg {
     pub const PING_RESPONSE: u8 = 15;
 }
 
-/// Decoded RLBot v5 `CorePacket` event.
+/// Decoded `RLBot` v5 `CorePacket` event.
 #[derive(Debug, Clone)]
 pub enum RlBotCoreEvent {
     GamePacket(RlBridgeStateFrame),
@@ -57,7 +57,7 @@ pub enum RlBotCoreEvent {
     Other(u8),
 }
 
-/// Wrap a FlatBuffers payload in RLBot v5's `[u16 BE payload_len][payload]` TCP frame.
+/// Wrap a `FlatBuffers` payload in `RLBot` v5's `[u16 BE payload_len][payload]` TCP frame.
 pub fn encode_rlbot_v5_tcp(fb_payload: &[u8]) -> Option<Vec<u8>> {
     let len = u16::try_from(fb_payload.len()).ok()?;
     let mut out = Vec::with_capacity(2 + fb_payload.len());
@@ -66,7 +66,7 @@ pub fn encode_rlbot_v5_tcp(fb_payload: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decode one RLBot v5 `[u16 BE payload_len][payload]` TCP frame, returning `(payload, consumed)`.
+/// Decode one `RLBot` v5 `[u16 BE payload_len][payload]` TCP frame, returning `(payload, consumed)`.
 pub fn decode_rlbot_v5_tcp(buf: &[u8]) -> Option<(&[u8], usize)> {
     if buf.len() < 2 {
         return None;
@@ -214,7 +214,7 @@ fn fb_read_physics(b: &[u8], pos: usize) -> Option<([f32; 3], [f32; 3], [f32; 3]
     ))
 }
 
-/// Decode a raw RLBot v5 FlatBuffers `CorePacket`.
+/// Decode a raw `RLBot` v5 `FlatBuffers` `CorePacket`.
 pub fn decode_core_packet(bytes: &[u8]) -> Option<RlBotCoreEvent> {
     let root = fb_root_table(bytes)?;
     let msg_type = fb_read_u8(bytes, root, 0, core_msg::NONE);
@@ -366,7 +366,7 @@ pub fn decode_core_packet(bytes: &[u8]) -> Option<RlBotCoreEvent> {
     }
 }
 
-/// Decode a raw RLBot v5 FlatBuffers `InterfacePacket` into `(union_type, optional RlBridgeControlFrame)`.
+/// Decode a raw `RLBot` v5 `FlatBuffers` `InterfacePacket` into `(union_type, optional RlBridgeControlFrame)`.
 pub fn decode_interface_packet_player_input(
     bytes: &[u8],
 ) -> Option<(u8, Option<RlBridgeControlFrame>)> {
@@ -527,7 +527,7 @@ pub fn encode_interface_ping_response(cookie: u64) -> Vec<u8> {
 }
 
 /// Encode `InterfacePacket { message: PlayerInput { player_index, controller_state } }`.
-/// Expects `ctrl` already in native RL / RLBot pitch convention (e.g. via `RlBridgeControlFrame::from_controls`).
+/// Expects `ctrl` already in native RL / `RLBot` pitch convention (e.g. via `RlBridgeControlFrame::from_controls`).
 pub fn encode_interface_player_input(ctrl: RlBridgeControlFrame) -> Vec<u8> {
     let mut w = FbWriter::new();
     let msg_ref = w.start_envelope(interface_msg::PLAYER_INPUT);
@@ -672,7 +672,7 @@ pub fn encode_core_game_packet(frame: &RlBridgeStateFrame) -> Vec<u8> {
     w.buf
 }
 
-/// Player variety inside an offline/LAN RLBot v5 `MatchConfiguration`.
+/// Player variety inside an offline/LAN `RLBot` v5 `MatchConfiguration`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RlMatchPlayerKind {
     Human,
@@ -687,7 +687,7 @@ pub struct RlMatchPlayerSpec {
     pub kind: RlMatchPlayerKind,
 }
 
-/// Offline/LAN RLBot v5 `MatchConfiguration` payload (`127.0.0.1:23234` / `50000` only).
+/// Offline/LAN `RLBot` v5 `MatchConfiguration` payload (`127.0.0.1:23234` / `50000` only).
 #[derive(Debug, Clone)]
 pub struct RlMatchLaunchConfig {
     pub game_map_upk: String,

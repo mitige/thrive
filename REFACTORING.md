@@ -74,6 +74,13 @@ Split `model.rs` cleanly into:
 - Introduce typed config structs (`serde` TOML/JSON) for `GpuTrainArgs` and reward schedules so hyperparameter experiments don't require 25-flag CLI invocations.
 - Add `clippy::pedantic` cleanups incrementally while preserving `#![deny(warnings)]`.
 
+### Status (branch `refactor/modularize`)
+P1–P5 are done; P6 is partly done. Notes on where the code departs from the plan above:
+- P1: `collect_and_update` (~1k LOC, shared locals) stays one method in `gpu_rollout/ppo.rs`.
+- P2: `gpu_obs_motor.cu` stays a single file (obs and motor kernels are interleaved; splitting would change the NVRTC source bytes/hash); Rust is split into `obs.rs`/`motor.rs`/`parity.rs`.
+- P5: no `layout.rs` — `BrainLayout` already lives in `params.rs`.
+- P6: `gpu-train --config <json>` added. Reward shaping is left out of the config on purpose, because Axiom A5 fixes the dense-shaping decay to 0. For `clippy::pedantic`, only `doc_markdown` and `uninlined_format_args` are fixed so far; the cast, `must_use` and `similar_names` lints are still open (~1.6k warnings).
+
 ---
 
 ## 3. Non-Negotiable Invariants (Do Not Break!)

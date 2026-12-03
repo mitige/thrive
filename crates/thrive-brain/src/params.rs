@@ -1,5 +1,5 @@
 //! Contiguous GPU parameter slab for `thrive-brain` (`6,204,592` params = `6.205M`, `12.41 MiB` BF16),
-//! fused AdamW optimizer with compile-time type-state [`ResetOptimizerToken`] for mandatory Dusk
+//! fused `AdamW` optimizer with compile-time type-state [`ResetOptimizerToken`] for mandatory Dusk
 //! `reset_optimizer_state()`, and atomic [`WeightSnapshot`] for `KS-1` rollback.
 
 use anyhow::{Result, ensure};
@@ -57,7 +57,7 @@ impl ParamSlice {
     }
 }
 
-/// 4-norm Sandwich RMSNorm + GQA (8:4, Dh=32) + SwiGLU (d_ff=768) Transformer block.
+/// 4-norm Sandwich `RMSNorm` + GQA (8:4, Dh=32) + `SwiGLU` (`d_ff=768`) Transformer block.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TransformerBlockLayout {
     pub norm_attn_in: ParamSlice,  // [256]
@@ -73,7 +73,7 @@ pub struct TransformerBlockLayout {
     pub norm_ffn_out: ParamSlice,  // [256]
 }
 
-/// Per-pass, per-layer LoRA bank (`r = 16`) on `Q, K, V, O`.
+/// Per-pass, per-layer `LoRA` bank (`r = 16`) on `Q, K, V, O`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct PassLayerLoraLayout {
     pub q_a: ParamSlice, // [16, 256]
@@ -86,7 +86,7 @@ pub struct PassLayerLoraLayout {
     pub o_b: ParamSlice, // [256, 16]
 }
 
-/// Two-layer SiLU MLP head (`in -> hid -> out`).
+/// Two-layer `SiLU` MLP head (`in -> hid -> out`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct MlpHeadLayout {
     pub w1: ParamSlice,
@@ -601,12 +601,12 @@ impl WeightSnapshot {
 /// Compile-time proof token that `BrainOptimizer::reset_optimizer_state()` has JUST executed.
 ///
 /// `thrive-dusk` requires this token to enter Phase 4 consolidation (`quiddity` `R25-R40` invariant:
-/// stale AdamW `v_t ≈ 1e-9` can never survive into Dusk!).
+/// stale `AdamW` `v_t ≈ 1e-9` can never survive into Dusk!).
 pub struct ResetOptimizerToken<'a> {
     pub optim: &'a mut BrainOptimizer,
 }
 
-/// Fused GPU AdamW optimizer for `BrainParams` (`m`, `v` in FP32, single-pass shadow BF16 sync).
+/// Fused GPU `AdamW` optimizer for `BrainParams` (`m`, `v` in FP32, single-pass shadow BF16 sync).
 pub struct BrainOptimizer {
     pub m: CudaSlice<f32>,
     pub v: CudaSlice<f32>,
@@ -661,7 +661,7 @@ impl BrainOptimizer {
         Ok(ResetOptimizerToken { optim: self })
     }
 
-    /// Single-pass fused AdamW step updating FP32 master weights + BF16 shadow weights + NaN/Inf check.
+    /// Single-pass fused `AdamW` step updating FP32 master weights + BF16 shadow weights + NaN/Inf check.
     /// Returns `(grad_norm, had_nonfinite)`.
     pub fn step_with_clip(
         &mut self,
@@ -713,7 +713,7 @@ impl BrainOptimizer {
         Ok((grad_norm, flag[0] != 0))
     }
 
-    /// Differential-LR fused AdamW step across the 3 contiguous parameter groups:
+    /// Differential-LR fused `AdamW` step across the 3 contiguous parameter groups:
     /// - Trunk `[0 .. actor_h.w1.offset]` at `lr_trunk` (skipped cleanly when `lr_trunk <= 0.0` -> zero weight decay!)
     /// - Actors `[actor_h.w1.offset .. critic_proxy.w1.offset]` at `lr_actor`
     /// - Critics/WM/Veto `[critic_proxy.w1.offset .. total_params]` at `lr_critic`

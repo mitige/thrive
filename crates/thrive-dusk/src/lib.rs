@@ -2,7 +2,7 @@
 //!
 //! Enforces the compile-time type-state invariant [`DuskSession::enter`] requiring a fresh
 //! [`ResetOptimizerToken`] produced ONLY by [`BrainOptimizer::reset_and_borrow`], guaranteeing
-//! stale AdamW second moments (`v_t ≈ 1e-9`) can NEVER enter Phase 4 consolidation.
+//! stale `AdamW` second moments (`v_t ≈ 1e-9`) can NEVER enter Phase 4 consolidation.
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ pub struct DuskConfig {
     pub k_ripple: usize,
     /// Number of Phase 4 consolidation gradient steps on live GPU weights (`6..=12`).
     pub consolidation_steps: usize,
-    /// Phase 4 consolidation learning rate (fresh AdamW after mandatory reset).
+    /// Phase 4 consolidation learning rate (fresh `AdamW` after mandatory reset).
     pub consolidation_lr: f32,
     /// Number of top-`ARC` episodes selected per Dusk cycle.
     pub max_ripple_episodes: usize,
@@ -128,7 +128,7 @@ impl<'a> DuskSession<'a> {
     /// Enter a Dusk consolidation session.
     ///
     /// Compile-time anti-shortcut invariant: the caller MUST obtain `token` from
-    /// `optim.reset_and_borrow(env, kernels)?`, guaranteeing zero stale AdamW moments!
+    /// `optim.reset_and_borrow(env, kernels)?`, guaranteeing zero stale `AdamW` moments!
     pub fn enter(token: ResetOptimizerToken<'a>, config: DuskConfig) -> Result<Self> {
         ensure!(
             token.optim.step == 0,

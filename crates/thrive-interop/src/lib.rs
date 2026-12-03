@@ -5,11 +5,11 @@
 //! - [`FixedGridParityAdapter`]: bridges continuous `EventSimWorld` to `120 Hz` external packets
 //!   with exact `rl_to_thrive_vec`, `rl_pyr_to_thrive_rot`, `RL_TO_THRIVE_BOOST_PAD`, and outgoing
 //!   `pitch` negation.
-//! - Pure-Rust RLBot v5 FlatBuffers TCP framing & `CorePacket`/`InterfacePacket` codec.
-//! - Local/LAN RLBot v5 & `despair` JSON-lines TCP/UDP bridges.
+//! - Pure-Rust `RLBot` v5 `FlatBuffers` TCP framing & `CorePacket`/`InterfacePacket` codec.
+//! - Local/LAN `RLBot` v5 & `despair` JSON-lines TCP/UDP bridges.
 //! - Native UE3 `.replay` and `despair` `.dspr` header parsers.
 //!
-//! Zero EAC, EOS, or PsyNet code or interaction.
+//! Zero EAC, EOS, or `PsyNet` code or interaction.
 
 pub mod bridge;
 pub mod parity_adapter;

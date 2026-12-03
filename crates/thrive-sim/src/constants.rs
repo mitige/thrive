@@ -61,7 +61,7 @@ pub const CAR_DODGE_TORQUE_TIME: f64 = 0.65;
 pub const CAR_FLIP_PITCHLOCK_EXTRA_TIME: f64 = 0.30;
 pub const CAR_DODGE_Z_DAMP_START: f64 = 0.15;
 pub const CAR_DODGE_Z_DAMP_END: f64 = 0.21;
-/// Exact continuous-time rate matching RocketSim's 0.65x per 120Hz tick: `-120 * ln(0.65) = 51.693954 s^-1`.
+/// Exact continuous-time rate matching `RocketSim`'s 0.65x per 120Hz tick: `-120 * ln(0.65) = 51.693954 s^-1`.
 pub const CAR_DODGE_Z_DAMP_RATE: f64 = 51.693_954_193_762_99;
 pub const CAR_FLIP_TIMER_MAX: f64 = 1.25;
 
