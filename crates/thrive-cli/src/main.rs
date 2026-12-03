@@ -4,7 +4,8 @@ mod paths;
 mod telemetry;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -141,6 +142,9 @@ enum Command {
         out_ckpt: PathBuf,
         #[arg(long, default_value_t = 0x517A_2026)]
         seed: u64,
+        /// JSON hyperparameter file; CLI flags override it
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// Strictly audit any checkpoint against all 5 Gate G1 criteria (WM cosine >= 0.94, mirror >= 0.85, KS-5, >= 95% WR vs Supersonic).
     VerifyG1 {
@@ -201,7 +205,10 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)
+        .map_err(|e| e.format(&mut Cli::command()))
+        .unwrap_or_else(|e| e.exit());
     match cli.cmd {
         Command::Bringup { ordinal } => cmd::bringup::run_bringup(ordinal),
         Command::G0Audit { ordinal } => cmd::g0::run_g0_audit(ordinal),
@@ -286,34 +293,52 @@ fn main() -> Result<()> {
             pbt_pop,
             out_ckpt,
             seed,
-        } => cmd::train::run_gpu_train_cmd(&cmd::train::GpuTrainArgs {
-            ordinal,
-            resume,
-            stage_tag: stage,
-            iterations,
-            n_arenas,
-            uniform_team_size,
-            rollout_steps,
-            ppo_epochs,
-            minibatch_size,
-            lr,
-            ent_coef,
-            caps_t_coef,
-            bc_prior_start,
-            critic_warmup_iters,
-            k_rollout,
-            k_train,
-            es_every,
-            es_perturb,
-            dusk_every,
-            eval_every,
-            eval_games,
-            eval_secs,
-            train_exploiters,
-            pbt_pop,
-            out_ckpt,
-            seed,
-        }),
+            config,
+        } => {
+            let mut args = cmd::train::GpuTrainArgs {
+                ordinal,
+                resume,
+                stage_tag: stage,
+                iterations,
+                n_arenas,
+                uniform_team_size,
+                rollout_steps,
+                ppo_epochs,
+                minibatch_size,
+                lr,
+                ent_coef,
+                caps_t_coef,
+                bc_prior_start,
+                critic_warmup_iters,
+                k_rollout,
+                k_train,
+                es_every,
+                es_perturb,
+                dusk_every,
+                eval_every,
+                eval_games,
+                eval_secs,
+                train_exploiters,
+                pbt_pop,
+                out_ckpt,
+                seed,
+            };
+            if let Some(path) = config {
+                let sub = matches
+                    .subcommand_matches("gpu-train")
+                    .expect("gpu-train subcommand matches");
+                let applied = cmd::train::GpuTrainConfig::load(&path)?.apply(&mut args, |id| {
+                    sub.value_source(id) == Some(ValueSource::CommandLine)
+                });
+                println!(
+                    "[gpu-train] config {}: {} value(s) applied {:?}",
+                    path.display(),
+                    applied.len(),
+                    applied
+                );
+            }
+            cmd::train::run_gpu_train_cmd(&args)
+        }
         Command::VerifyG1 {
             ordinal,
             checkpoint,

@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use thrive_brain::{
@@ -61,6 +61,80 @@ pub struct GpuTrainArgs {
     pub pbt_pop: usize,
     pub out_ckpt: PathBuf,
     pub seed: u64,
+}
+
+/// Typed `gpu-train` hyperparameter file, loaded with `--config <file.json>`.
+///
+/// Every key is optional and named like its CLI flag in snake_case (`n_arenas`, `lr`, `stage`...).
+/// Precedence: a flag given on the command line > a value from this file > the built-in default.
+/// `resume` and `out_ckpt` stay CLI-only (they are per-run paths, not hyperparameters).
+/// Dense reward shaping is deliberately not exposed: its fade-to-zero schedule (Axiom A5) stays in code.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuTrainConfig {
+    pub ordinal: Option<usize>,
+    pub stage: Option<String>,
+    pub iterations: Option<usize>,
+    pub n_arenas: Option<usize>,
+    pub uniform_team_size: Option<u32>,
+    pub rollout_steps: Option<usize>,
+    pub ppo_epochs: Option<usize>,
+    pub minibatch_size: Option<usize>,
+    pub lr: Option<f32>,
+    pub ent_coef: Option<f32>,
+    pub caps_t_coef: Option<f32>,
+    pub bc_prior_start: Option<f32>,
+    pub critic_warmup_iters: Option<usize>,
+    pub k_rollout: Option<usize>,
+    pub k_train: Option<usize>,
+    pub es_every: Option<usize>,
+    pub es_perturb: Option<usize>,
+    pub dusk_every: Option<usize>,
+    pub eval_every: Option<usize>,
+    pub eval_games: Option<usize>,
+    pub eval_secs: Option<f32>,
+    pub train_exploiters: Option<bool>,
+    pub pbt_pop: Option<usize>,
+    pub seed: Option<u64>,
+}
+
+impl GpuTrainConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("reading gpu-train config {}", path.display()))?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("parsing gpu-train config {}", path.display()))
+    }
+
+    /// Copies every value set in the file into `args`, except for flags that `given_on_cli`
+    /// reports as passed explicitly. Returns the keys actually taken from the file.
+    pub fn apply(
+        &self,
+        args: &mut GpuTrainArgs,
+        given_on_cli: impl Fn(&str) -> bool,
+    ) -> Vec<&'static str> {
+        let mut applied = Vec::new();
+        macro_rules! take {
+            ($key:ident => $target:ident, $wrap:expr) => {
+                if let Some(v) = self.$key.clone() {
+                    if !given_on_cli(stringify!($key)) {
+                        args.$target = $wrap(v);
+                        applied.push(stringify!($key));
+                    }
+                }
+            };
+            ($($key:ident),+ $(,)?) => { $(take!($key => $key, std::convert::identity);)+ };
+        }
+        take!(stage => stage_tag, std::convert::identity);
+        take!(uniform_team_size => uniform_team_size, Some);
+        take!(
+            ordinal, iterations, n_arenas, rollout_steps, ppo_epochs, minibatch_size, lr,
+            ent_coef, caps_t_coef, bc_prior_start, critic_warmup_iters, k_rollout, k_train,
+            es_every, es_perturb, dusk_every, eval_every, eval_games, eval_secs,
+            train_exploiters, pbt_pop, seed,
+        );
+        applied
+    }
 }
 
 #[derive(Clone)]
@@ -1232,4 +1306,64 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         prov.peak_vram_mib
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GpuTrainArgs, GpuTrainConfig};
+    use std::path::PathBuf;
+
+    fn defaults() -> GpuTrainArgs {
+        GpuTrainArgs {
+            ordinal: 0,
+            resume: PathBuf::from("in.thrv"),
+            stage_tag: "S1".into(),
+            iterations: 40,
+            n_arenas: 512,
+            uniform_team_size: None,
+            rollout_steps: 64,
+            ppo_epochs: 2,
+            minibatch_size: 384,
+            lr: 1.2e-4,
+            ent_coef: 0.002,
+            caps_t_coef: 0.004,
+            bc_prior_start: 0.0,
+            critic_warmup_iters: 0,
+            k_rollout: 2,
+            k_train: 2,
+            es_every: 12,
+            es_perturb: 32,
+            dusk_every: 20,
+            eval_every: 10,
+            eval_games: 32,
+            eval_secs: 300.0,
+            train_exploiters: false,
+            pbt_pop: 0,
+            out_ckpt: PathBuf::from("out.thrv"),
+            seed: 0x517A_2026,
+        }
+    }
+
+    #[test]
+    fn gpu_train_config_applies_file_values_but_cli_flags_win() {
+        let cfg: GpuTrainConfig = serde_json::from_str(
+            r#"{"stage": "S3", "n_arenas": 256, "lr": 3e-4, "uniform_team_size": 2, "train_exploiters": true}"#,
+        )
+        .unwrap();
+        let mut args = defaults();
+        let applied = cfg.apply(&mut args, |id| id == "n_arenas");
+        assert_eq!(applied, ["stage", "uniform_team_size", "lr", "train_exploiters"]);
+        assert_eq!(args.stage_tag, "S3");
+        assert_eq!(args.n_arenas, 512, "explicit CLI flag must override the file");
+        assert_eq!(args.lr, 3e-4);
+        assert_eq!(args.uniform_team_size, Some(2));
+        assert!(args.train_exploiters);
+        assert_eq!(args.iterations, 40, "keys absent from the file keep their default");
+    }
+
+    #[test]
+    fn gpu_train_config_rejects_unknown_and_run_specific_keys() {
+        assert!(serde_json::from_str::<GpuTrainConfig>(r#"{"n_arena": 256}"#).is_err());
+        assert!(serde_json::from_str::<GpuTrainConfig>(r#"{"resume": "x.thrv"}"#).is_err());
+    }
 }
