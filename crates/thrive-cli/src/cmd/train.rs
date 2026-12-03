@@ -1,0 +1,1235 @@
+//! `thrive gpu-train`: crash-resumable GPU-resident evolution (`S1 -> S5+`).
+
+use crate::gpu_pipeline::load_calibrated_corpus_models;
+use crate::paths::{RotatingLog, checkpoints_dir, results_dir};
+use crate::telemetry::{build_telemetry_snapshot, publish_live_telemetry};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use thrive_brain::{
+    ACTOR_OUT, BrainInputBatch, BrainOptimizer, CheckpointRing, D_MODEL, EggrollConfig, GpuBrain,
+    InferScratch, LineageMetadata, MergedLoopWeights, PrecisionMode, WORLD_AUX_DIM, WORLD_PRED_DIM,
+    WeightSnapshot, load_bf16_checkpoint, save_bf16_checkpoint,
+};
+use thrive_choice::{DrivesState, Stage};
+use thrive_corpus::REQUV7_APEX_ID;
+use thrive_cuda::{CudaEnv, ProvenanceLedger, ProvenanceSpan};
+use thrive_dusk::{DuskConfig, DuskReplaySample, DuskSession};
+use thrive_evo::{
+    ArenaOpponentSlice, EvoGenome, ExploiterStyle, GpuBrainOpponent, GpuPpoConfig, GpuRlWorkspace,
+    PlantedTrapMode, gpu_eggroll_es_burst, gpu_eval_brain_vs_opponent,
+};
+use thrive_kernels::KernelBank;
+use thrive_math::{BioPriors, SplitMix64};
+use thrive_memory::{EpisodicStore, IntentionStore, PlayOrganStore};
+use thrive_obs::{ObsContext, build_canonical_observation};
+use thrive_sim::EventSimWorld;
+
+// =========================================================================
+// 2. Stages S1 -> S5+ Crash-Resumable GPU-Resident Evolution (`thrive gpu-train`)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuTrainArgs {
+    pub ordinal: usize,
+    pub resume: PathBuf,
+    pub stage_tag: String,
+    pub iterations: usize,
+    pub n_arenas: usize,
+    pub uniform_team_size: Option<u32>,
+    pub rollout_steps: usize,
+    pub ppo_epochs: usize,
+    pub minibatch_size: usize,
+    pub lr: f32,
+    pub ent_coef: f32,
+    pub caps_t_coef: f32,
+    pub bc_prior_start: f32,
+    pub critic_warmup_iters: usize,
+    pub k_rollout: usize,
+    pub k_train: usize,
+    pub es_every: usize,
+    pub es_perturb: usize,
+    pub dusk_every: usize,
+    pub eval_every: usize,
+    pub eval_games: usize,
+    pub eval_secs: f32,
+    pub train_exploiters: bool,
+    pub pbt_pop: usize,
+    pub out_ckpt: PathBuf,
+    pub seed: u64,
+}
+
+#[derive(Clone)]
+struct PbtMind {
+    id: usize,
+    weights_bf16: Vec<half::bf16>,
+    lr_mult: f32,
+    ent_mult: f32,
+    caps_mult: f32,
+    genome: EvoGenome,
+    /// 3D Pareto fitness: (elo_win_rate, human_likeness, sovereign_ccs)
+    elo_wr: f64,
+    human_score: f64,
+    sovereign_ccs: f64,
+    evaluated: bool,
+}
+
+fn pareto_dominates(a: &PbtMind, b: &PbtMind) -> bool {
+    let ge = a.elo_wr >= b.elo_wr
+        && a.human_score >= b.human_score
+        && a.sovereign_ccs >= b.sovereign_ccs;
+    let gt = a.elo_wr > b.elo_wr
+        || a.human_score > b.human_score
+        || a.sovereign_ccs > b.sovereign_ccs;
+    ge && gt
+}
+
+fn parse_stage_enum(tag: &str) -> Stage {
+    match tag.to_uppercase().as_str() {
+        "S0" | "INFANCY" => Stage::Infancy,
+        "S1" | "CHILDHOOD" => Stage::Childhood,
+        "S2" | "S3" | "SCHOOLAGE" => Stage::SchoolAge,
+        "S4" | "ADOLESCENCE" => Stage::Adolescence,
+        _ => Stage::Adulthood,
+    }
+}
+
+/// Adaptive PFSP + PSRO + MO-MF-PBT + EGGROLL + Dusk crash-resumable GPU trainer (`S1 -> S5+`).
+pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
+    let rdir = results_dir();
+    let cdir = checkpoints_dir();
+    fs::create_dir_all(&rdir)?;
+    fs::create_dir_all(&cdir)?;
+    let log = RotatingLog::new(
+        rdir.join(format!("gpu_train_{}.log", args.stage_tag.to_lowercase())),
+    );
+    let ring = CheckpointRing::new(&cdir)?;
+
+    let env = Arc::new(CudaEnv::new_required(args.ordinal)?);
+    let kernels = KernelBank::new(&env)?;
+    let mut span = ProvenanceSpan::start(
+        &args.stage_tag,
+        "gpu-resident-rl-league",
+        env.nvml.as_ref(),
+    );
+
+    // Strictly resume from parent checkpoint -> preserves unbroken SHA-256 weight lineage!
+    let mut brain = GpuBrain::new_random(&env, &kernels, args.seed, PrecisionMode::Bf16TensorCore)?;
+    let (loaded_params, parent_meta) = load_bf16_checkpoint(&env, &kernels, &args.resume)
+        .with_context(|| format!("Failed to load --resume checkpoint {}", args.resume.display()))?;
+    brain.params = loaded_params;
+    let parent_sha = brain.params.weights_sha256_bf16(&env)?;
+    println!(
+        "=== Stage {} GPU-Resident RL | Resumed from {} (sha={}.., total_ev={}) ===",
+        args.stage_tag,
+        args.resume.display(),
+        &parent_sha[..16],
+        parent_meta.total_events
+    );
+
+    let stage = parse_stage_enum(&args.stage_tag);
+    let mut optim = BrainOptimizer::new(&env, brain.param_count(), args.lr)?;
+    optim.weight_decay = 0.005; // MAGI guard: light WD < 0.03
+    optim.max_grad_norm = 1.5;  // Balanced PPO trust-region gradient clip without choking actor updates!
+    // Differential split-LR: protects pretrained S0 Transformer features while giving crisp full-trunk RL velocity!
+    let (trunk_s, critic_s) = match stage {
+        Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => (0.35_f32, 2.5_f32),
+        Stage::SchoolAge | Stage::Adolescence | Stage::Adulthood => (0.50_f32, 2.0_f32),
+    };
+    optim.trunk_lr_scale = trunk_s;
+    optim.critic_lr_scale = critic_s;
+    let priors = BioPriors::load_default().unwrap_or_default();
+    let mut genome = EvoGenome::seeded_from_bio_priors(&priors, stage, args.seed);
+    let mut rng = SplitMix64::new(args.seed ^ 0xA5A5_5A5A);
+
+    // Optional Fast/Slow MO-MF-PBT population (P minds in host RAM BF16 -> 0 MiB extra VRAM!)
+    let mut pbt_minds: Vec<PbtMind> = Vec::new();
+    let mut active_mind: usize = 0;
+    if args.pbt_pop >= 2 {
+        let base_bf16 = brain.params.download_bf16(&env)?;
+        for m in 0..args.pbt_pop {
+            let mut g = EvoGenome::seeded_from_bio_priors(&priors, stage, args.seed ^ (m as u64 + 1) * 0x9E37);
+            if m > 0 {
+                g = g.mutated(&priors, stage, &mut rng);
+            }
+            let lr_m = if m == 0 { 1.0 } else { 0.70 + 0.65 * rng.next_f32() };
+            let ent_m = if m == 0 { 1.0 } else { 0.60 + 0.85 * rng.next_f32() };
+            let caps_m = if m == 0 { 1.0 } else { 0.70 + 0.65 * rng.next_f32() };
+            pbt_minds.push(PbtMind {
+                id: m,
+                weights_bf16: base_bf16.clone(),
+                lr_mult: lr_m,
+                ent_mult: ent_m,
+                caps_mult: caps_m,
+                genome: g,
+                elo_wr: 0.0,
+                human_score: 0.90,
+                sovereign_ccs: 0.90,
+                evaluated: false,
+            });
+        }
+        println!(
+            "  [MO-MF-PBT] Initialized P={} Fast/Slow minds in host BF16 ({:.1} MiB RAM, 0 MiB VRAM)",
+            pbt_minds.len(),
+            (pbt_minds.len() * base_bf16.len() * 2) as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    // Optional S0 anchor snapshot ONLY if bc_prior_start > 0 (decays strictly to 0.0 per Axiom A5!)
+    let bc_anchor_pair = if args.bc_prior_start > 1e-6 {
+        let snap = brain.params.snapshot_trainable(&env)?;
+        let mut ml = MergedLoopWeights::new(&env)?;
+        ml.refresh_from_snapshot(&env, &kernels, &brain.params.layout, &snap, args.k_rollout)?;
+        Some((snap, ml))
+    } else {
+        None
+    };
+
+    // Historical BF16 snapshot ring on GPU (up to 4 snapshots, updated periodically!)
+    let mut hist_snaps: Vec<(String, WeightSnapshot, MergedLoopWeights)> = Vec::new();
+    {
+        let s0 = brain.params.snapshot_trainable(&env)?;
+        let mut m0 = MergedLoopWeights::new(&env)?;
+        m0.refresh_from_snapshot(&env, &kernels, &brain.params.layout, &s0, args.k_rollout)?;
+        hist_snaps.push((format!("hist-{}", parent_meta.stage), s0, m0));
+    }
+
+    // Dedicated Anti-Strategy Exploiter brain (trained online in S4/S5+ against frozen main snapshots!)
+    let mut exploiter_brain_opt = if args.train_exploiters {
+        let mut eb =
+            GpuBrain::new_random(&env, &kernels, args.seed ^ 0xE771, PrecisionMode::Bf16TensorCore)?;
+        eb.params.copy_weights_from(&env, &brain.params)?;
+        let eo = BrainOptimizer::new(&env, eb.param_count(), args.lr * 1.15)?;
+        let esnap = eb.params.snapshot_trainable(&env)?;
+        let mut eml = MergedLoopWeights::new(&env)?;
+        eml.refresh_from_snapshot(&env, &kernels, &eb.params.layout, &esnap, args.k_rollout)?;
+        Some((eb, eo, esnap, eml))
+    } else {
+        None
+    };
+
+    // Load calibrated /home/yes/mech corpus bosses
+    let models = load_calibrated_corpus_models()?;
+    let mut boss_ids: Vec<String> = match stage {
+        Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => vec![
+            "supersonic-tactical",
+            "nyxcontinuos-test",
+            "pluto-v1-1s",
+            "wolvot-31",
+            "kairo-pp",
+            "nyx-399",
+        ],
+        Stage::SchoolAge => vec![
+            "supersonic-tactical",
+            "nyxcontinuos-test",
+            "pluto-v1-1s",
+            "wolvot-31",
+            "kairo-pp",
+            "nyx-399",
+            "mechanoid-latest",
+            "glaze-2s-147b",
+            "requiem-v6-kx",
+            "requv7-apex",
+        ],
+        Stage::Adolescence | Stage::Adulthood => vec![
+            "requv7-apex",
+            "requiem-v6-kx",
+            "glaze-2s-147b",
+            "mechanoid-latest",
+            "nyx-399",
+            "kairo-pp",
+            "pluto-v1-1s",
+            "wolvot-31",
+        ],
+    }
+    .into_iter()
+    .filter(|id| *id == "supersonic-tactical" || models.contains_key(*id))
+    .map(String::from)
+    .collect();
+    if boss_ids.is_empty() {
+        boss_ids.push("supersonic-tactical".into());
+    }
+
+    let mut pfsp_wr: HashMap<String, f64> = HashMap::new();
+
+    let stage_episode_secs = match stage {
+        Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => 30.0,
+        Stage::SchoolAge => 45.0,
+        Stage::Adolescence | Stage::Adulthood => 60.0,
+    };
+    // Symmetric both-teams self-play prefix (35% arenas -> ~50% of transitions, leaving ~50% anchored
+    // on historical ladder + frontier corpus bosses so PPO never drifts into cyclic self-play blindspots!).
+    let sp_both_arenas = if args.train_exploiters || matches!(stage, Stage::Adolescence | Stage::Adulthood) {
+        0usize
+    } else if matches!(stage, Stage::SchoolAge) {
+        (args.n_arenas * 35) / 100
+    } else {
+        (args.n_arenas * 40) / 100
+    };
+    let mut ws = GpuRlWorkspace::new_with_selfplay_arenas(
+        env.clone(),
+        args.n_arenas,
+        args.uniform_team_size,
+        sp_both_arenas,
+        args.rollout_steps,
+        args.minibatch_size,
+        stage_episode_secs,
+        true,
+        args.seed,
+    )?;
+
+    let mut total_events = parent_meta.total_events;
+    let mut best_eval_score = f64::NEG_INFINITY;
+    let mut best_snap = brain.params.snapshot_trainable(&env)?;
+    let mut last_elo_est = 1500.0_f32;
+    let total_wall_t0 = Instant::now();
+
+    // Fast iter-0 baseline probe (16 x 60s) to seed frontier PFSP win rates accurately before iteration 0!
+    {
+        let mut init_merged = MergedLoopWeights::new(&env)?;
+        init_merged.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
+        let init_probes: Vec<&str> = match stage {
+            Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => {
+                vec!["supersonic-tactical", "pluto-v1-1s"]
+            }
+            Stage::SchoolAge => vec!["supersonic-tactical", "pluto-v1-1s", "kairo-pp"],
+            Stage::Adolescence | Stage::Adulthood => vec!["glaze-2s-147b", "requv7-apex"],
+        };
+        for pid in init_probes {
+            let opp = if let Some((m, mode)) = models.get(pid) {
+                GpuBrainOpponent::CorpusBoss {
+                    id: pid.to_string(),
+                    model: m,
+                    mode: *mode,
+                }
+            } else {
+                GpuBrainOpponent::SupersonicTactical
+            };
+            let ev = gpu_eval_brain_vs_opponent(
+                env.clone(),
+                &kernels,
+                &brain,
+                &init_merged,
+                &opp,
+                args.uniform_team_size.unwrap_or(2),
+                16,
+                60.0,
+                8,
+                args.k_rollout,
+                true,
+                false,
+                false,
+                args.seed ^ 0xB45E,
+            )?;
+            pfsp_wr.insert(pid.to_string(), ev.win_rate);
+            println!(
+                "  [Baseline {} 16x60s] vs {:<19}: {:>5.1}% ({}W-{}D-{}L, {}:{})",
+                args.stage_tag,
+                pid,
+                ev.win_rate * 100.0,
+                ev.wins,
+                ev.draws,
+                ev.losses,
+                ev.goals_for,
+                ev.goals_against
+            );
+        }
+    }
+
+    let exp_styles = [
+        ExploiterStyle::FakeKickoffCounter,
+        ExploiterStyle::SlowDribbleFlick,
+        ExploiterStyle::BumpDemoOpen,
+        ExploiterStyle::BoostStarveSuffocation,
+        ExploiterStyle::EarlyChallengeCutoff,
+        ExploiterStyle::BackboardCeilingChaos,
+    ];
+
+    let mut kl_lr_mult = 1.0_f32;
+    let mut iters_since_reset: usize = 0;
+
+    for iter in 0..args.iterations {
+        let prog = (iter as f32) / (args.iterations.max(1) as f32);
+        let bc_now = if args.bc_prior_start > 1e-6 && prog < 0.50 {
+            args.bc_prior_start * (1.0 - 2.0 * prog)
+        } else {
+            0.0
+        };
+        let freeze_actors = iter < args.critic_warmup_iters;
+        if iter == args.critic_warmup_iters && args.critic_warmup_iters > 0 {
+            optim.reset_optimizer_state(&env, &kernels)?;
+            iters_since_reset = 0;
+        }
+        let base_lr = args.lr * (0.35 + 0.65 * 0.5 * (1.0 + (std::f32::consts::PI * prog).cos()));
+        let lr_now = if freeze_actors {
+            // Safe head-only critic+WM warmup (3e-4 converges v_canon cleanly without 25+ weight norm jump!)
+            3.0e-4
+        } else {
+            let warm_f = ((iters_since_reset + 1) as f32 / 5.0).clamp(0.20, 1.0);
+            base_lr * warm_f * kl_lr_mult
+        };
+
+        // Dynamically balance Self-Play / Historical / Frontier Boss ratios (~50% self-play transitions
+        // + ~50% historical & frontier boss anchoring -> high-SNR monotonic Elo climbing!).
+        let sup_wr_live = pfsp_wr.get("supersonic-tactical").copied().unwrap_or(0.50);
+        let pluto_wr_live = pfsp_wr.get("pluto-v1-1s").copied().unwrap_or(0.05);
+        let kairo_wr_live = pfsp_wr.get("kairo-pp").copied().unwrap_or(0.05);
+        let (a_sp_end, a_hist_end, a_boss_end) = if matches!(
+            stage,
+            Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood
+        ) {
+            (
+                (args.n_arenas * 40) / 100,
+                (args.n_arenas * 60) / 100,
+                (args.n_arenas * 80) / 100,
+            )
+        } else if matches!(stage, Stage::SchoolAge) {
+            let _ = (sup_wr_live, pluto_wr_live, kairo_wr_live);
+            (
+                (args.n_arenas * 35) / 100,
+                (args.n_arenas * 55) / 100,
+                (args.n_arenas * 78) / 100,
+            )
+        } else {
+            // S4/S5+ League: 35% LiveSelfPlay / 20% Historical / 25% PFSP Bosses / 20% Dedicated Exploiters!
+            (
+                (args.n_arenas * 35) / 100,
+                (args.n_arenas * 55) / 100,
+                (args.n_arenas * 80) / 100,
+            )
+        };
+
+        let pick_pfsp_boss = |rng: &mut SplitMix64, pfsp: &HashMap<String, f64>| -> String {
+            let sup_wr = pfsp.get("supersonic-tactical").copied().unwrap_or(0.50);
+            let pluto_wr = pfsp.get("pluto-v1-1s").copied().unwrap_or(0.05);
+            let kairo_wr = pfsp.get("kairo-pp").copied().unwrap_or(0.05);
+            let weights: Vec<f64> = boss_ids
+                .iter()
+                .map(|id| {
+                    // Progressive AlphaStar frontier PFSP unlock (keep opponents in the 25%..85% learning zone!)
+                    if matches!(stage, Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood) {
+                        if sup_wr < 0.85 {
+                            return match id.as_str() {
+                                "supersonic-tactical" => 4.0,
+                                "nyxcontinuos-test" => 1.5,
+                                "pluto-v1-1s" => 0.4,
+                                _ => 0.02,
+                            };
+                        } else {
+                            return match id.as_str() {
+                                "supersonic-tactical" => 1.5,
+                                "nyxcontinuos-test" => 1.5,
+                                "pluto-v1-1s" | "wolvot-31" => 2.5,
+                                _ => 0.15,
+                            };
+                        }
+                    } else if matches!(stage, Stage::SchoolAge) {
+                        if sup_wr < 0.72 {
+                            return match id.as_str() {
+                                "supersonic-tactical" => 5.0,
+                                "nyxcontinuos-test" => 1.5,
+                                "pluto-v1-1s" => 0.5,
+                                _ => 0.0,
+                            };
+                        } else if pluto_wr < 0.15 {
+                            // Avoid 0:15 blowout flooding before breaking pluto frontier; keep competitive mix!
+                            return match id.as_str() {
+                                "nyxcontinuos-test" => 3.5,
+                                "supersonic-tactical" => 2.0,
+                                "pluto-v1-1s" => 1.5,
+                                "wolvot-31" => 1.0,
+                                _ => 0.0,
+                            };
+                        } else if pluto_wr < 0.72 {
+                            return match id.as_str() {
+                                "pluto-v1-1s" => 4.5,
+                                "wolvot-31" => 3.5,
+                                "nyxcontinuos-test" => 1.0,
+                                "kairo-pp" => 1.0,
+                                _ => 0.0,
+                            };
+                        } else if kairo_wr < 0.72 {
+                            return match id.as_str() {
+                                "kairo-pp" => 3.8,
+                                "nyx-399" => 3.4,
+                                "pluto-v1-1s" | "wolvot-31" => 1.2,
+                                "mechanoid-latest" => 1.2,
+                                _ => 0.05,
+                            };
+                        }
+                    }
+                    let w = 1.0 - pfsp.get(id).copied().unwrap_or(0.25);
+                    let apex_boost = if id == REQUV7_APEX_ID { 1.8 } else { 1.0 };
+                    (w * w + 0.05) * apex_boost
+                })
+                .collect();
+            let sum: f64 = weights.iter().sum();
+            let mut r = (rng.next_f32() as f64) * sum;
+            for (id, &wt) in boss_ids.iter().zip(weights.iter()) {
+                r -= wt;
+                if r <= 0.0 {
+                    return id.clone();
+                }
+            }
+            boss_ids[0].clone()
+        };
+        let boss1_id = pick_pfsp_boss(&mut rng, &pfsp_wr);
+        let boss2_id = pick_pfsp_boss(&mut rng, &pfsp_wr);
+        let hist_idx = (rng.next_u64() as usize) % hist_snaps.len();
+
+        // Train live Anti-Strategy Exploiter periodically against frozen main policy
+        if args.train_exploiters
+            && (iter + 1) % 5 == 0
+            && let Some((ref mut eb, ref mut eo, ref mut esnap, ref mut eml)) = exploiter_brain_opt
+        {
+            let style = exp_styles[(iter / 5) % exp_styles.len()];
+            let main_snap = brain.params.snapshot_trainable(&env)?;
+            let mut main_ml = MergedLoopWeights::new(&env)?;
+            main_ml.refresh_from_snapshot(
+                &env,
+                &kernels,
+                &brain.params.layout,
+                &main_snap,
+                args.k_rollout,
+            )?;
+            let exp_slices = vec![ArenaOpponentSlice {
+                arena_start: 0,
+                arena_end: args.n_arenas,
+                opponent: GpuBrainOpponent::BrainSnapshot {
+                    id: "frozen-main".into(),
+                    snap: &main_snap,
+                    merged: &main_ml,
+                    k_passes: args.k_rollout,
+                    use_elite: true,
+                },
+            }];
+            let exp_cfg = GpuPpoConfig {
+                n_arenas: args.n_arenas,
+                uniform_team_size: args.uniform_team_size,
+                rollout_steps: args.rollout_steps,
+                tick_skip: 8,
+                ppo_epochs: 2,
+                minibatch_size: args.minibatch_size,
+                k_rollout: args.k_rollout,
+                k_train: args.k_train,
+                lr: args.lr * 1.15,
+                ent_coef: args.ent_coef,
+                caps_t_coef: args.caps_t_coef,
+                stage,
+                exploiter_style: style,
+                use_elite: true,
+                ..Default::default()
+            };
+            let erep = ws.collect_and_update(
+                &kernels,
+                eb,
+                eo,
+                &genome,
+                &exp_slices,
+                None,
+                &exp_cfg,
+                &mut rng,
+            )?;
+            *esnap = eb.params.snapshot_trainable(&env)?;
+            eml.refresh_from_snapshot(&env, &kernels, &eb.params.layout, esnap, args.k_rollout)?;
+            let msg = format!(
+                "  [PSRO Exploiter {}] goals={}:{} rew_g={:+.3} roll={:.1}s",
+                style.label(),
+                erep.goals_for,
+                erep.goals_against,
+                erep.mean_rew_g,
+                erep.rollout_secs
+            );
+            println!("{msg}");
+            log.log_line(&msg);
+            ws.reset_arenas(args.seed ^ ((iter as u64 + 1) * 0x1357), true)?;
+        }
+
+        let make_boss_opp = |id: &str| -> GpuBrainOpponent<'_> {
+            if let Some((m, mode)) = models.get(id) {
+                GpuBrainOpponent::CorpusBoss {
+                    id: id.to_string(),
+                    model: m,
+                    mode: *mode,
+                }
+            } else {
+                GpuBrainOpponent::SupersonicTactical
+            }
+        };
+
+        let mut slices = vec![
+            ArenaOpponentSlice {
+                arena_start: 0,
+                arena_end: a_sp_end,
+                opponent: GpuBrainOpponent::LiveSelfPlay {
+                    k_passes: args.k_rollout,
+                },
+            },
+            ArenaOpponentSlice {
+                arena_start: a_sp_end,
+                arena_end: a_hist_end,
+                opponent: GpuBrainOpponent::BrainSnapshot {
+                    id: hist_snaps[hist_idx].0.clone(),
+                    snap: &hist_snaps[hist_idx].1,
+                    merged: &hist_snaps[hist_idx].2,
+                    k_passes: args.k_rollout,
+                    use_elite: true,
+                },
+            },
+            ArenaOpponentSlice {
+                arena_start: a_hist_end,
+                arena_end: a_boss_end,
+                opponent: make_boss_opp(&boss1_id),
+            },
+        ];
+        if let Some((_, _, ref esnap, ref eml)) = exploiter_brain_opt {
+            slices.push(ArenaOpponentSlice {
+                arena_start: a_boss_end,
+                arena_end: args.n_arenas,
+                opponent: GpuBrainOpponent::BrainSnapshot {
+                    id: "league-exploiter".into(),
+                    snap: esnap,
+                    merged: eml,
+                    k_passes: args.k_rollout,
+                    use_elite: true,
+                },
+            });
+        } else {
+            slices.push(ArenaOpponentSlice {
+                arena_start: a_boss_end,
+                arena_end: args.n_arenas,
+                opponent: make_boss_opp(&boss2_id),
+            });
+        }
+
+        let (mind_lr_m, mind_ent_m, mind_caps_m) = if let Some(m) = pbt_minds.get(active_mind) {
+            genome = m.genome.clone();
+            (m.lr_mult, m.ent_mult, m.caps_mult)
+        } else {
+            (1.0, 1.0, 1.0)
+        };
+        let ppo_cfg = GpuPpoConfig {
+            n_arenas: args.n_arenas,
+            uniform_team_size: args.uniform_team_size,
+            rollout_steps: args.rollout_steps,
+            tick_skip: 8,
+            ppo_epochs: args.ppo_epochs,
+            minibatch_size: args.minibatch_size,
+            k_rollout: args.k_rollout,
+            k_train: args.k_train,
+            lr: lr_now * mind_lr_m,
+            clip_eps: 0.2,
+            ent_coef: args.ent_coef * mind_ent_m,
+            caps_t_coef: args.caps_t_coef * mind_caps_m,
+            wm_coef: 5.00,
+            critic_coef: 0.50,
+            bc_prior_coef: bc_now,
+            freeze_actors,
+            base_sovereign_weight: 1.0,
+            reppo_repulsion_bonus: 0.0,
+            stage,
+            trap_mode: PlantedTrapMode::None,
+            exploiter_style: ExploiterStyle::Normal,
+            use_elite: true,
+            episode_secs: stage_episode_secs,
+        };
+
+        let anchor_ref = bc_anchor_pair.as_ref().map(|(s, m)| (s, m));
+        let rep = ws.collect_and_update(
+            &kernels,
+            &mut brain,
+            &mut optim,
+            &genome,
+            &slices,
+            anchor_ref,
+            &ppo_cfg,
+            &mut rng,
+        )?;
+        total_events += rep.transitions as u64;
+        span.sample_vram();
+
+        // Adaptive Schulman KL trust-region LR controller (tightened cap 1.25x to prevent Elo oscillation!)
+        if !freeze_actors {
+            iters_since_reset += 1;
+            if rep.approx_kl > 0.015 || rep.clip_fraction > 0.18 {
+                kl_lr_mult = (kl_lr_mult * 0.88).clamp(0.30, 1.25);
+            } else if rep.approx_kl < 0.004 && rep.clip_fraction < 0.05 {
+                kl_lr_mult = (kl_lr_mult * 1.05).clamp(0.30, 1.25);
+            }
+        }
+
+        if let Some(nv) = env.nvml.as_ref() {
+            let _ = nv.check_vram_cap()?;
+        }
+
+        if (iter + 1) % 2 == 0 || iter + 1 == args.iterations {
+            let line = format!(
+                "  [{} {:>3}/{}] ev={:.2}M ({:.0}/{:.0}/s, r={:.1}s u={:.1}s) | goals={}:{} | rg={:+.3} | h={:+.4} g={:+.4} cr={:.3} wm={:.4} ent={:.2} kl={:.4} clp={:.2} lrm={:.2} gn={:.2} | bc={:.3} | boss={} | vram={:.0}MiB | {:.1}s",
+                args.stage_tag,
+                iter + 1,
+                args.iterations,
+                total_events as f64 / 1e6,
+                rep.rollout_events_per_sec,
+                rep.total_neural_events_per_sec,
+                rep.rollout_secs,
+                rep.update_secs,
+                rep.goals_for,
+                rep.goals_against,
+                rep.mean_rew_g,
+                rep.habit_loss,
+                rep.sovereign_loss,
+                rep.critic_loss,
+                rep.wm_loss,
+                rep.mean_entropy,
+                rep.approx_kl,
+                rep.clip_fraction,
+                kl_lr_mult,
+                rep.grad_norm,
+                bc_now,
+                boss1_id,
+                rep.vram_mib,
+                total_wall_t0.elapsed().as_secs_f64()
+            );
+            println!("{line}");
+            log.log_line(&line);
+        }
+
+        // Periodic GPU EGGROLL / LOO-ROLL low-rank ES burst with strict competitive trust-region acceptance gate!
+        // Never gate on blowout 0% / 100% opponents (goal-diff noise in blowouts accepted bad steps earlier);
+        // gate strictly on a competitive opponent (WR in [0.15, 0.85]), falling back to hist_snaps[0]!
+        if args.es_every > 0 && (iter + 1) % args.es_every == 0 && !freeze_actors {
+            let es_opp_id = pfsp_wr
+                .iter()
+                .filter(|(_, wr)| **wr >= 0.15 && **wr <= 0.85)
+                .min_by(|a, b| (*a.1 - 0.5).abs().total_cmp(&(*b.1 - 0.5).abs()))
+                .map(|(id, _)| id.clone());
+            let es_opp_label = es_opp_id
+                .clone()
+                .unwrap_or_else(|| hist_snaps[0].0.clone());
+            let es_opp = if let Some(ref bid) = es_opp_id {
+                make_boss_opp(bid)
+            } else {
+                GpuBrainOpponent::BrainSnapshot {
+                    id: hist_snaps[0].0.clone(),
+                    snap: &hist_snaps[0].1,
+                    merged: &hist_snaps[0].2,
+                    k_passes: args.k_rollout,
+                    use_elite: true,
+                }
+            };
+            let pre_es_snap = brain.params.snapshot_trainable(&env)?;
+            let es_gate_seed = args.seed ^ ((iter as u64 + 1) * 0xE577);
+            let mut pre_m = MergedLoopWeights::new(&env)?;
+            pre_m.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
+            let pre_ev = gpu_eval_brain_vs_opponent(
+                env.clone(), &kernels, &brain, &pre_m, &es_opp,
+                2, 32, 120.0, 8, args.k_rollout, true, false, false, es_gate_seed,
+            )?;
+            let es_rep = gpu_eggroll_es_burst(
+                env.clone(),
+                &kernels,
+                &mut brain,
+                &es_opp,
+                EggrollConfig {
+                    num_perturb: args.es_perturb.max(16),
+                    rank: 4,
+                    sigma: 0.001,
+                    alpha: 5.0e-6,
+                    antithetic: true,
+                    use_loo: true,
+                },
+                2,
+                30.0,
+                8,
+                args.k_rollout,
+                true,
+                args.seed ^ ((iter as u64 + 1) * 0xE5E5),
+            )?;
+            pre_m.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
+            let post_ev = gpu_eval_brain_vs_opponent(
+                env.clone(), &kernels, &brain, &pre_m, &es_opp,
+                2, 32, 120.0, 8, args.k_rollout, true, false, false, es_gate_seed,
+            )?;
+            let pre_gd = pre_ev.goals_for - pre_ev.goals_against;
+            let post_gd = post_ev.goals_for - post_ev.goals_against;
+            let accepted = post_ev.win_rate >= pre_ev.win_rate + 0.06 && post_gd >= pre_gd + 5;
+            if !accepted {
+                brain.params.restore_snapshot(&env, &pre_es_snap)?;
+            }
+            let emsg = format!(
+                "  [EGGROLL {}] vs {} | M={} fit_mean={:+.3} max={:+.3} dW={:.4} | gate {:.1}%({:+})->{:.1}%({:+}) accepted={}",
+                args.stage_tag,
+                es_opp_label,
+                es_rep.num_perturb,
+                es_rep.mean_fitness,
+                es_rep.max_fitness,
+                es_rep.weight_delta_l2,
+                pre_ev.win_rate * 100.0,
+                pre_gd,
+                post_ev.win_rate * 100.0,
+                post_gd,
+                accepted,
+            );
+            println!("{emsg}");
+            log.log_line(&emsg);
+        }
+
+        // Periodic live 5-phase GPU Dusk consolidation with REAL sovereign targets & REAL KS-1 <= 3.0 pt rollback!
+        if args.dusk_every > 0 && (iter + 1) % args.dusk_every == 0 && !freeze_actors {
+            let mut dusk_cfg = DuskConfig::default();
+            dusk_cfg.consolidation_steps = 6;
+            dusk_cfg.consolidation_lr = (args.lr * 0.5).clamp(5e-5, 1.5e-4);
+            dusk_cfg.ks1_max_drop_pts = 3.0;
+            dusk_cfg.k_ripple = 6;
+            let mut ep_store = EpisodicStore::new();
+            let mut int_store = IntentionStore::new();
+            let mut org_store = PlayOrganStore::new();
+            let mut drives = DrivesState::with_priors(stage, priors.clone());
+            let mut dusk_samples: Vec<DuskReplaySample> = Vec::new();
+            let mut dusk_sc = InferScratch::new(&env, 8)?;
+            let mut dusk_merged = MergedLoopWeights::new(&env)?;
+            dusk_merged.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
+            let mut w_demo = EventSimWorld::new_standard_match(2);
+            let mut obs_vec = Vec::with_capacity(8);
+            for s in 0..8 {
+                if s > 0 {
+                    for _ in 0..8 {
+                        w_demo.step_fixed_parity_120hz(&[]);
+                    }
+                }
+                obs_vec.push(build_canonical_observation(&w_demo, 1, None, &ObsContext::default()));
+            }
+            let z_zeros = vec![0.0_f32; 8 * D_MODEL];
+            let dt_vec = vec![8.0_f32 / 120.0; 8];
+            let dusk_batch = BrainInputBatch::from_observations(&env, &obs_vec, &z_zeros, &dt_vec)?;
+            brain.forward_infer_merged(&env, &kernels, &dusk_merged, &dusk_batch, args.k_rollout, true, &mut dusk_sc)?;
+            let ag_h = env.stream.clone_dtoh(&dusk_sc.actor_g_out)?;
+            let vc_h = env.stream.clone_dtoh(&dusk_sc.v_canon)?;
+            for (s, obs) in obs_vec.into_iter().enumerate() {
+                let mut sov17 = [0.0_f32; ACTOR_OUT];
+                sov17.copy_from_slice(&ag_h[s * ACTOR_OUT..(s + 1) * ACTOR_OUT]);
+                dusk_samples.push(DuskReplaySample {
+                    episode_id: s as u64 + 1,
+                    obs,
+                    z_prev: [0.0; D_MODEL],
+                    dt_e: 8.0 / 120.0,
+                    sovereign_target_17: sov17,
+                    habit_act_dt: [0.0; WORLD_AUX_DIM],
+                    sovereign_act_dt: [0.0; WORLD_AUX_DIM],
+                    canonical_return: vc_h[s].clamp(-10.0, 10.0),
+                    world_target: [0.0; WORLD_PRED_DIM],
+                    priority: 1.0,
+                });
+            }
+            let dusk_probe_id = match stage {
+                Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => "supersonic-tactical",
+                Stage::SchoolAge => {
+                    if kairo_wr_live >= 0.25 {
+                        "kairo-pp"
+                    } else if pluto_wr_live >= 0.25 {
+                        "pluto-v1-1s"
+                    } else {
+                        "supersonic-tactical"
+                    }
+                }
+                Stage::Adolescence | Stage::Adulthood => "glaze-2s-147b",
+            };
+            let dusk_opp = make_boss_opp(dusk_probe_id);
+            let tok = optim.reset_and_borrow(&env, &kernels)?;
+            let sess = DuskSession::enter(tok, dusk_cfg)?;
+            let dusk_rep = sess.run_five_phases(
+                &env,
+                &kernels,
+                &mut brain,
+                &mut ep_store,
+                &mut org_store,
+                &mut int_store,
+                &mut drives,
+                &mut genome.proxy_shaping_scales,
+                &dusk_samples,
+                (iter as f64 + 1.0) * 60.0,
+                |b| {
+                    let mut dm = MergedLoopWeights::new(&env)?;
+                    dm.refresh_from_brain(&env, &kernels, b, args.k_rollout)?;
+                    let ev = gpu_eval_brain_vs_opponent(
+                        env.clone(),
+                        &kernels,
+                        b,
+                        &dm,
+                        &dusk_opp,
+                        2,
+                        16,
+                        60.0,
+                        8,
+                        args.k_rollout,
+                        true,
+                        false,
+                        false,
+                        args.seed ^ 0xD05C,
+                    )?;
+                    Ok(vec![(dusk_probe_id.to_string(), (ev.win_rate * 100.0) as f32)])
+                },
+            )?;
+            let dmsg = format!(
+                "  [Dusk 5-Phase {}] rollback={} worst_drop={:.2} organs={} intentions={} post_reset_step={}",
+                args.stage_tag,
+                dusk_rep.ks1_rollback_triggered,
+                dusk_rep.ks1_worst_drop_pts,
+                dusk_rep.phase3_organs_created,
+                dusk_rep.phase3_intentions_compiled.len(),
+                optim.step
+            );
+            println!("{dmsg}");
+            log.log_line(&dmsg);
+            iters_since_reset = 0; // Re-engage 5-iter smooth LR warmup after mandatory Dusk AdamW state reset!
+        }
+
+        // Periodic full GPU evaluation + historical snapshot push + rolling checkpoint (< 1.5 GiB)!
+        if (args.eval_every > 0 && (iter + 1) % args.eval_every == 0) || iter + 1 == args.iterations {
+            let mut eval_merged = MergedLoopWeights::new(&env)?;
+            eval_merged.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
+
+            let eval_targets: Vec<&str> = match stage {
+                Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => {
+                    vec!["supersonic-tactical", "nyxcontinuos-test", "pluto-v1-1s", "wolvot-31"]
+                }
+                Stage::SchoolAge if args.stage_tag.eq_ignore_ascii_case("S2") => {
+                    vec!["supersonic-tactical", "nyxcontinuos-test", "pluto-v1-1s", "wolvot-31", "kairo-pp"]
+                }
+                Stage::SchoolAge => {
+                    vec!["pluto-v1-1s", "kairo-pp", "nyx-399", "mechanoid-latest", "glaze-2s-147b"]
+                }
+                Stage::Adolescence | Stage::Adulthood => {
+                    vec!["glaze-2s-147b", "requiem-v6-kx", "requv7-apex"]
+                }
+            };
+
+            // Measure live Elo climb directly against starting parent checkpoint (`hist_snaps[0]`)!
+            let parent_ev = gpu_eval_brain_vs_opponent(
+                env.clone(),
+                &kernels,
+                &brain,
+                &eval_merged,
+                &GpuBrainOpponent::BrainSnapshot {
+                    id: hist_snaps[0].0.clone(),
+                    snap: &hist_snaps[0].1,
+                    merged: &hist_snaps[0].2,
+                    k_passes: args.k_rollout,
+                    use_elite: true,
+                },
+                args.uniform_team_size.unwrap_or(2),
+                args.eval_games,
+                args.eval_secs,
+                8,
+                args.k_rollout,
+                true,
+                false,
+                false,
+                args.seed ^ 0x9A8E_0001,
+            )?;
+            let pline = format!(
+                "  [Eval {} {}x{}s {}v{}] vs {:<18}: {:>5.1}% ({}W-{}D-{}L, goals {}:{}, dElo {:+.0}) [{:.1}s]",
+                args.stage_tag,
+                parent_ev.games,
+                parent_ev.match_secs as u32,
+                args.uniform_team_size.unwrap_or(2),
+                args.uniform_team_size.unwrap_or(2),
+                hist_snaps[0].0,
+                parent_ev.win_rate * 100.0,
+                parent_ev.wins,
+                parent_ev.draws,
+                parent_ev.losses,
+                parent_ev.goals_for,
+                parent_ev.goals_against,
+                parent_ev.elo_diff,
+                parent_ev.wall_secs
+            );
+            println!("{pline}");
+            log.log_line(&pline);
+
+            let mut score_sum = (0.75 * parent_ev.win_rate + 0.25 * (parent_ev.goals_for.max(0) as f64 / ((parent_ev.goals_for.max(0) + parent_ev.goals_against.max(0)) as f64 + 4.0))) * 1.25;
+            let mut score_w_sum = 1.25_f64;
+            let mut ui_boss_wrs = Vec::new();
+            let mut eval_human_score = 0.90_f64;
+            for (tidx, tid) in eval_targets.iter().copied().enumerate() {
+                let opp = make_boss_opp(tid);
+                let ev = gpu_eval_brain_vs_opponent(
+                    env.clone(),
+                    &kernels,
+                    &brain,
+                    &eval_merged,
+                    &opp,
+                    args.uniform_team_size.unwrap_or(2),
+                    args.eval_games,
+                    args.eval_secs,
+                    8,
+                    args.k_rollout,
+                    true,
+                    false,
+                    tidx == 0,
+                    args.seed ^ ((iter as u64 + 7) * 997),
+                )?;
+                let kin_note = if tidx == 0 && !ev.kinematics.control_trace.is_empty() {
+                    let n_tr = ev.kinematics.control_trace.len() as f64;
+                    let jp = 100.0 * ev.kinematics.control_trace.iter().filter(|c| c[5] > 0.5).count() as f64 / n_tr;
+                    let bp = 100.0 * ev.kinematics.control_trace.iter().filter(|c| c[6] > 0.5).count() as f64 / n_tr;
+                    format!(" | jmp={:.1}% bst={:.1}% cc={:.1}%", jp, bp, ev.kinematics.car_cam_fraction * 100.0)
+                } else {
+                    String::new()
+                };
+                if tidx == 0 && ev.kinematics.samples > 0 {
+                    // Smoothness + human-band car-cam & dwell score in [0, 1] for 3D Pareto MO-MF-PBT
+                    let sp_pen = ((ev.kinematics.mean_stick_speed - 3.2).abs() / 6.0).clamp(0.0, 0.5) as f64;
+                    let cc_pen = ((ev.kinematics.car_cam_fraction - 0.14).abs() / 0.5).clamp(0.0, 0.5) as f64;
+                    eval_human_score = (1.0 - 0.5 * (sp_pen + cc_pen)).clamp(0.0, 1.0);
+                }
+                pfsp_wr.insert(tid.to_string(), ev.win_rate);
+                let boss_elo = match tid {
+                    "requv7-apex" => 2090.0_f32,
+                    "requiem-v6-kx" => 1866.0,
+                    "glaze-2s-147b" => 1819.0,
+                    "mechanoid-latest" => 1765.0,
+                    "nyx-399" => 1623.0,
+                    "kairo-pp" => 1542.0,
+                    "wolvot-31" => 1290.0,
+                    "pluto-v1-1s" => 1251.0,
+                    _ => 894.0,
+                };
+                ui_boss_wrs.push((tid.to_string(), boss_elo, ev.win_rate));
+                last_elo_est = boss_elo + ev.elo_diff as f32;
+                let weight = if tid == REQUV7_APEX_ID {
+                    2.5
+                } else if matches!(stage, Stage::SchoolAge) && tid == "supersonic-tactical" {
+                    0.5
+                } else {
+                    1.0
+                };
+                let goal_share = (ev.goals_for.max(0) as f64)
+                    / ((ev.goals_for.max(0) + ev.goals_against.max(0)) as f64 + 4.0);
+                score_sum += (0.75 * ev.win_rate + 0.25 * goal_share) * weight;
+                score_w_sum += weight;
+                let eline = format!(
+                    "  [Eval {} {}x{}s {}v{}] vs {:<18}: {:>5.1}% ({}W-{}D-{}L, goals {}:{}, 95%CI [{:.1}%,{:.1}%], dElo {:+.0}){} [{:.1}s]",
+                    args.stage_tag,
+                    ev.games,
+                    ev.match_secs as u32,
+                    args.uniform_team_size.unwrap_or(2),
+                    args.uniform_team_size.unwrap_or(2),
+                    tid,
+                    ev.win_rate * 100.0,
+                    ev.wins,
+                    ev.draws,
+                    ev.losses,
+                    ev.goals_for,
+                    ev.goals_against,
+                    ev.wilson_ci_low * 100.0,
+                    ev.wilson_ci_high * 100.0,
+                    ev.elo_diff,
+                    kin_note,
+                    ev.wall_secs
+                );
+                println!("{eline}");
+                log.log_line(&eline);
+            }
+
+            let eval_metric = score_sum / score_w_sum.max(1.0);
+            if eval_metric >= best_eval_score {
+                best_eval_score = eval_metric;
+                best_snap = brain.params.snapshot_trainable(&env)?;
+                // Persist best checkpoint immediately so mid-run interrupts never lose the strongest mind!
+                let bsha = brain.params.weights_sha256_bf16(&env)?;
+                let bmeta = LineageMetadata::child(
+                    &parent_meta,
+                    &args.stage_tag,
+                    bsha,
+                    total_events,
+                    parent_meta.total_updates + optim.step,
+                    format!(
+                        "{} best iter {}/{} eval={:.4} elo={:.0}",
+                        args.stage_tag,
+                        iter + 1,
+                        args.iterations,
+                        best_eval_score,
+                        last_elo_est
+                    ),
+                );
+                let _ = save_bf16_checkpoint(&env, &brain.params, &bmeta, &args.out_ckpt)?;
+            }
+
+            // Fast/Slow MO-MF-PBT 3D Pareto tournament (Elo x Human-Likeness x Sovereign CCS)
+            // Quantizes auxiliary axes to 0.05 & enforces a tight 1.5% Elo floor so PBT never regresses Elo!
+            let pbt_every = (args.eval_every * 2).max(30);
+            if pbt_minds.len() >= 2
+                && (iter + 1) % pbt_every == 0
+                && iter + 1 < args.iterations
+            {
+                let ccs_raw = (1.0 - (rep.wm_loss as f64).min(0.5) * 0.6).clamp(0.5, 1.0);
+                pbt_minds[active_mind].weights_bf16 = brain.params.download_bf16(&env)?;
+                pbt_minds[active_mind].elo_wr = eval_metric;
+                pbt_minds[active_mind].human_score = (eval_human_score * 20.0).round() / 20.0;
+                pbt_minds[active_mind].sovereign_ccs = (ccs_raw * 20.0).round() / 20.0;
+                pbt_minds[active_mind].evaluated = true;
+
+                // Identify 3D Pareto front among high-Elo evaluated minds
+                let evaled: Vec<usize> = pbt_minds
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.evaluated)
+                    .map(|(i, _)| i)
+                    .collect();
+                let best_m_elo = evaled
+                    .iter()
+                    .map(|&i| pbt_minds[i].elo_wr)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let elite_evaled: Vec<usize> = evaled
+                    .iter()
+                    .copied()
+                    .filter(|&i| pbt_minds[i].elo_wr >= best_m_elo - 0.015)
+                    .collect();
+                let front: Vec<usize> = elite_evaled
+                    .iter()
+                    .copied()
+                    .filter(|&i| !elite_evaled.iter().any(|&j| j != i && pareto_dominates(&pbt_minds[j], &pbt_minds[i])))
+                    .collect();
+
+                let prev_active = active_mind;
+                let next_mind = (active_mind + 1) % pbt_minds.len();
+                let mut exploited = false;
+                let mut weight_jumped = true;
+                if !front.is_empty() && !front.contains(&next_mind) {
+                    // Exploit-and-explore from a 3D Pareto front leader!
+                    let leader = front[(rng.next_u64() as usize) % front.len()];
+                    weight_jumped = leader != prev_active;
+                    let leader_w = pbt_minds[leader].weights_bf16.clone();
+                    let child_g = pbt_minds[leader].genome.mutated(&priors, stage, &mut rng);
+                    let jitter = |r: &mut SplitMix64, v: f32, lo: f32, hi: f32| -> f32 {
+                        let fac = if (r.next_u64() & 1) == 0 { 0.85 } else { 1.18 };
+                        (v * fac).clamp(lo, hi)
+                    };
+                    let l_lr = pbt_minds[leader].lr_mult;
+                    let l_ent = pbt_minds[leader].ent_mult;
+                    let l_caps = pbt_minds[leader].caps_mult;
+                    pbt_minds[next_mind].weights_bf16 = leader_w;
+                    pbt_minds[next_mind].genome = child_g;
+                    pbt_minds[next_mind].lr_mult = jitter(&mut rng, l_lr, 0.55, 1.55);
+                    pbt_minds[next_mind].ent_mult = jitter(&mut rng, l_ent, 0.45, 1.75);
+                    pbt_minds[next_mind].caps_mult = jitter(&mut rng, l_caps, 0.50, 1.60);
+                    exploited = true;
+                }
+                active_mind = next_mind;
+                let next_snap = WeightSnapshot::from_host_bf16(
+                    &env,
+                    &kernels,
+                    &pbt_minds[active_mind].weights_bf16,
+                )?;
+                brain.params.restore_snapshot(&env, &next_snap)?;
+                if weight_jumped {
+                    optim.reset_optimizer_state(&env, &kernels)?;
+                    iters_since_reset = 0;
+                }
+                let pmsg = format!(
+                    "  [MO-MF-PBT P={}] front={} -> active mind #{} (exploit={} lr_m={:.2} ent_m={:.2} caps_m={:.2})",
+                    pbt_minds.len(),
+                    front.len(),
+                    pbt_minds[active_mind].id,
+                    exploited,
+                    pbt_minds[active_mind].lr_mult,
+                    pbt_minds[active_mind].ent_mult,
+                    pbt_minds[active_mind].caps_mult
+                );
+                println!("{pmsg}");
+                log.log_line(&pmsg);
+            }
+
+            let hsnap = brain.params.snapshot_trainable(&env)?;
+            let mut hml = MergedLoopWeights::new(&env)?;
+            hml.refresh_from_snapshot(&env, &kernels, &brain.params.layout, &hsnap, args.k_rollout)?;
+            if hist_snaps.len() >= 8 {
+                // Keep hist_snaps[0] pinned as the starting parent checkpoint for cumulative Elo tracking!
+                hist_snaps.remove(1);
+            }
+            hist_snaps.push((format!("{}-i{}", args.stage_tag, iter + 1), hsnap, hml));
+
+            let sha_now = brain.params.weights_sha256_bf16(&env)?;
+            let meta = LineageMetadata::child(
+                &parent_meta,
+                &args.stage_tag,
+                sha_now.clone(),
+                total_events,
+                parent_meta.total_updates + optim.step,
+                format!(
+                    "{} iter {}/{} eval={:.3} best={:.3} elo={:.0}",
+                    args.stage_tag,
+                    iter + 1,
+                    args.iterations,
+                    eval_metric,
+                    best_eval_score,
+                    last_elo_est
+                ),
+            );
+            let roll_path = cdir.join(format!(
+                "rolling_{}_i{:04}.thrv",
+                args.stage_tag.to_lowercase(),
+                iter + 1
+            ));
+            let _ = save_bf16_checkpoint(&env, &brain.params, &meta, &roll_path)?;
+            let _ = ring.prune_if_needed();
+
+            let ui_snap = build_telemetry_snapshot(
+                &args.stage_tag,
+                last_elo_est,
+                rep.rollout_events_per_sec,
+                rep.vram_mib,
+                0.51,
+                &sha_now,
+                &ui_boss_wrs,
+            );
+            publish_live_telemetry(&ui_snap);
+        }
+    }
+
+    // Restore best-evaluated weights from this stage and write canonical stage checkpoint!
+    brain.params.restore_snapshot(&env, &best_snap)?;
+    let final_sha = brain.params.weights_sha256_bf16(&env)?;
+    let final_meta = LineageMetadata::child(
+        &parent_meta,
+        &args.stage_tag,
+        final_sha,
+        total_events,
+        parent_meta.total_updates + optim.step,
+        format!(
+            "Stage {} completed | iters={} | best_eval={:.3} | elo_est={:.0}",
+            args.stage_tag, args.iterations, best_eval_score, last_elo_est
+        ),
+    );
+    let (bytes, sha) = save_bf16_checkpoint(&env, &brain.params, &final_meta, &args.out_ckpt)?;
+    let _ = ring.prune_if_needed();
+    let wall = total_wall_t0.elapsed().as_secs_f64();
+    let prov = span.finish(
+        wall,
+        format!(
+            "Stage {} iters={} ev={} best_eval={:.3} sha={} bytes={}",
+            args.stage_tag,
+            args.iterations,
+            total_events,
+            best_eval_score,
+            &sha[..16],
+            bytes
+        ),
+    );
+    ProvenanceLedger::new(ProvenanceLedger::default_path()).append(&prov)?;
+    println!(
+        "=== Stage {} SAVED {} (sha={}.., {:.2} MiB, wall={:.1}s, peak_vram={:.0} MiB) ===",
+        args.stage_tag,
+        args.out_ckpt.display(),
+        &sha[..16],
+        bytes as f64 / (1024.0 * 1024.0),
+        wall,
+        prov.peak_vram_mib
+    );
+    Ok(())
+}
