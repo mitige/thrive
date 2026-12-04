@@ -9,13 +9,21 @@ pub mod telemetry;
 pub mod tokens;
 pub mod view;
 
-pub use host::{DesktopShell, build_desktop_app, run_desktop_ui, save_headless_3d_snapshot, write_png};
-pub use state::{FloatingPanel, PanelKind, ThriveUiState};
+pub use host::{
+    DesktopShell, build_desktop_app, coalesce_intents, default_layout_path, load_layout,
+    run_desktop_ui, save_headless_3d_snapshot, save_layout, write_png,
+};
+pub use state::{
+    CAMERA_FOV_DEFAULT, CAMERA_FOV_RANGE, EVENT_FILTER_ALL, FloatingPanel, LeagueSort,
+    ORBIT_DIST_RANGE, PanelKind, PanelLayout, PopulationSort, ThriveUiState, UiLayout,
+};
 pub use telemetry::{
-    ArenaTelemetry, BoundedLatestSlot, ChoiceTelemetry, DriveReading, EntityAttention,
-    InspectorCameraMode, KillSwitchEntry, LeagueBotEntry, LeagueTelemetry, MindSummary,
-    MindTelemetry, MotorProfileMode, PlantedTrap, PopulationTelemetry, StickTrace,
-    SystemTelemetry, TeamFormat, UiIntent, UiIntentQueue, UiSnapshot,
+    ArenaTelemetry, BallLaunch, BoundedLatestSlot, CarTelemetry, ChoiceTelemetry, ControlPolicy,
+    DEFAULT_GRAVITY_Z, DriveReading, EntityAttention, GRAVITY_RANGE, InspectorCameraMode,
+    KillSwitchEntry, LeagueBotEntry, LeagueTelemetry, MindSummary, MindTelemetry,
+    MotorProfileMode, PlantedTrap, PopulationTelemetry, SPEED_RANGE, SandboxTelemetry,
+    SimEventEntry, SimEventKind, StickTrace, SystemTelemetry, TeamFormat, UiIntent,
+    UiIntentQueue, UiSnapshot,
 };
 pub use tokens::{
     FONT_BODY, FONT_LABEL, FONT_MICRO, FONT_MONO, FONT_PANEL, FONT_STAT, MIN_H, MIN_W, MonoTheme,

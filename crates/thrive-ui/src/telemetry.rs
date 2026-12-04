@@ -142,19 +142,237 @@ pub enum InspectorCameraMode {
     BallCam,
     CarCam,
     Director,
+    /// Free orbit around the ball, driven by viewport drag (yaw / pitch) and wheel (distance).
+    Orbit,
 }
 
 impl InspectorCameraMode {
-    pub const ALL: [Self; 3] = [Self::BallCam, Self::CarCam, Self::Director];
+    pub const ALL: [Self; 4] = [Self::BallCam, Self::CarCam, Self::Director, Self::Orbit];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::BallCam => "ball cam",
             Self::CarCam => "car cam",
             Self::Director => "director",
+            Self::Orbit => "orbit",
+        }
+    }
+
+    pub const fn key_id(self) -> &'static str {
+        match self {
+            Self::BallCam => "cam-ball",
+            Self::CarCam => "cam-car",
+            Self::Director => "cam-director",
+            Self::Orbit => "cam-orbit",
+        }
+    }
+
+    /// Next mode in the `c` shortcut cycle.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::BallCam => Self::CarCam,
+            Self::CarCam => Self::Director,
+            Self::Director => Self::Orbit,
+            Self::Orbit => Self::BallCam,
         }
     }
 }
+
+/// Who drives the sandbox cars in the live `thrive ui` host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ControlPolicy {
+    /// Loaded `.thrv` checkpoint brain (only when `thrive ui --checkpoint` loaded one).
+    Brain,
+    /// Built-in ball-chase heuristic (always available, zero GPU).
+    #[default]
+    Chase,
+    /// Zero controls: cars coast, only the ball and physics move.
+    Idle,
+}
+
+impl ControlPolicy {
+    pub const ALL: [Self; 3] = [Self::Brain, Self::Chase, Self::Idle];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Brain => "brain",
+            Self::Chase => "chase",
+            Self::Idle => "idle",
+        }
+    }
+}
+
+/// Ball launch presets for the sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BallLaunch {
+    /// Straight up from where the ball is.
+    PopUp,
+    /// Shot toward the blue goal (`-y`).
+    ShotBlue,
+    /// Shot toward the orange goal (`+y`).
+    ShotOrange,
+    /// Random direction and speed (seeded host RNG).
+    Random,
+    /// Ball back to center, at rest.
+    Center,
+}
+
+impl BallLaunch {
+    pub const ALL: [Self; 5] = [
+        Self::PopUp,
+        Self::ShotBlue,
+        Self::ShotOrange,
+        Self::Random,
+        Self::Center,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PopUp => "pop up",
+            Self::ShotBlue => "shot blue",
+            Self::ShotOrange => "shot orange",
+            Self::Random => "random",
+            Self::Center => "center",
+        }
+    }
+
+    pub const fn key_id(self) -> &'static str {
+        match self {
+            Self::PopUp => "launch-popup",
+            Self::ShotBlue => "launch-blue",
+            Self::ShotOrange => "launch-orange",
+            Self::Random => "launch-random",
+            Self::Center => "launch-center",
+        }
+    }
+}
+
+/// Category of a logged simulation outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SimEventKind {
+    Goal,
+    Demo,
+    Hit,
+    Bounce,
+    Boost,
+    Guard,
+    Control,
+}
+
+impl SimEventKind {
+    pub const ALL: [Self; 7] = [
+        Self::Goal,
+        Self::Demo,
+        Self::Hit,
+        Self::Bounce,
+        Self::Boost,
+        Self::Guard,
+        Self::Control,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Goal => "goal",
+            Self::Demo => "demo",
+            Self::Hit => "hit",
+            Self::Bounce => "bounce",
+            Self::Boost => "boost",
+            Self::Guard => "guard",
+            Self::Control => "control",
+        }
+    }
+
+    /// Bit used by the `events` panel filter mask.
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::Goal => 1,
+            Self::Demo => 1 << 1,
+            Self::Hit => 1 << 2,
+            Self::Bounce => 1 << 3,
+            Self::Boost => 1 << 4,
+            Self::Guard => 1 << 5,
+            Self::Control => 1 << 6,
+        }
+    }
+}
+
+/// One line of the live event log.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SimEventEntry {
+    /// Monotonic host sequence number (never reused, survives the log ring wrapping).
+    pub seq: u64,
+    /// Simulation time in seconds.
+    pub time: f32,
+    pub kind: SimEventKind,
+    pub text: String,
+}
+
+/// Live per-car readout of the sandbox world.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CarTelemetry {
+    pub id: u32,
+    pub blue: bool,
+    /// Short label (`b1`, `o2`, ...).
+    pub label: String,
+    pub speed: f32,
+    pub boost: f32,
+    pub supersonic: bool,
+    pub on_ground: bool,
+    pub demolished: bool,
+    pub touches: u32,
+}
+
+/// Live sandbox simulation readout published by the `thrive ui` host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxTelemetry {
+    /// `true` once a host actually runs a sandbox simulation (false for pure trainer telemetry).
+    pub live: bool,
+    pub paused: bool,
+    pub sim_time: f32,
+    pub gravity_z: f32,
+    pub unlimited_boost: bool,
+    pub policy: ControlPolicy,
+    pub brain_available: bool,
+    pub ball_speed: f32,
+    pub ball_height: f32,
+    pub cars: Vec<CarTelemetry>,
+    /// Most recent events, oldest first (bounded by the host).
+    pub events: Vec<SimEventEntry>,
+    pub total_events: u64,
+    pub goals: u32,
+    /// Number of UI intents the host has drained and applied so far. The UI compares it with
+    /// the number it forwarded, to keep its optimistic local values until the host catches up.
+    pub intents_applied: u64,
+}
+
+impl Default for SandboxTelemetry {
+    fn default() -> Self {
+        Self {
+            live: false,
+            paused: false,
+            sim_time: 0.0,
+            gravity_z: DEFAULT_GRAVITY_Z,
+            unlimited_boost: false,
+            policy: ControlPolicy::Chase,
+            brain_available: false,
+            ball_speed: 0.0,
+            ball_height: 0.0,
+            cars: Vec::new(),
+            events: Vec::new(),
+            total_events: 0,
+            goals: 0,
+            intents_applied: 0,
+        }
+    }
+}
+
+/// Soccar gravity in uu/s² (matches `thrive_sim::constants::GRAVITY_Z`).
+pub const DEFAULT_GRAVITY_Z: f32 = -650.0;
+/// Range of the sandbox gravity slider (uu/s²).
+pub const GRAVITY_RANGE: (f32, f32) = (-2000.0, 0.0);
+/// Range of the playback speed slider.
+pub const SPEED_RANGE: (f32, f32) = (0.1, 4.0);
 
 /// Planted-addiction falsification trap selector (`none`, `rl-p1..rl-p7`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -229,6 +447,28 @@ pub enum UiIntent {
     SelectMind(usize),
     SetRlBotBridge(bool),
     SaveAndVerifyCheckpoint,
+    // ---- sandbox simulation controls (implemented by the `thrive ui` host) ----
+    SetSimPaused(bool),
+    /// Advance exactly one 1/120 s physics step (meant for a paused sandbox).
+    StepSim,
+    ResetKickoff,
+    /// Kickoff + zeroed score and clock.
+    ResetMatch,
+    SetGravity(f32),
+    SetUnlimitedBoost(bool),
+    LaunchBall(BallLaunch),
+    SetControlPolicy(ControlPolicy),
+    ClearEvents,
+    // ---- presentation-only (handled inside the desktop shell, never forwarded) ----
+    /// Save the current 3D viewport frame as a PNG.
+    CaptureViewport,
+}
+
+impl UiIntent {
+    /// Intents consumed by the desktop shell itself (they never reach the host queue).
+    pub const fn is_shell_local(&self) -> bool {
+        matches!(self, Self::CaptureViewport)
+    }
 }
 
 /// Bounded non-blocking intent queue drained by the host runtime.
@@ -260,14 +500,19 @@ impl UiIntentQueue {
         q.push_back(intent);
     }
 
-    pub fn push_batch(&self, intents: impl IntoIterator<Item = UiIntent>) {
+    /// Pushes every intent in order and returns how many older queued intents were dropped
+    /// to stay within capacity.
+    pub fn push_batch(&self, intents: impl IntoIterator<Item = UiIntent>) -> usize {
         let mut q = self.queue.lock();
+        let mut dropped = 0;
         for intent in intents {
             if q.len() >= self.cap {
                 q.pop_front();
+                dropped += 1;
             }
             q.push_back(intent);
         }
+        dropped
     }
 
     pub fn drain(&self) -> Vec<UiIntent> {
@@ -438,6 +683,9 @@ pub struct UiSnapshot {
     pub mind: MindTelemetry,
     pub league: LeagueTelemetry,
     pub system: SystemTelemetry,
+    /// Live sandbox readout; absent in older telemetry JSON (defaults to "not live").
+    #[serde(default)]
+    pub sandbox: SandboxTelemetry,
 }
 
 impl Default for UiSnapshot {
@@ -669,6 +917,7 @@ impl UiSnapshot {
                 checkpoint_sha256: "unsealed".into(),
                 checkpoint_verified: false,
             },
+            sandbox: SandboxTelemetry::default(),
         }
     }
 
@@ -783,6 +1032,7 @@ impl UiSnapshot {
                 checkpoint_sha256: "8f4c12a9e30b7d11".into(),
                 checkpoint_verified: true,
             },
+            sandbox: SandboxTelemetry::default(),
         }
     }
 
