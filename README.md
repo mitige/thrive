@@ -105,13 +105,48 @@ Every figure below was measured directly on a single desktop **NVIDIA GeForce RT
 
 ---
 
-## Monochrome OKLab Rune Desktop UI (`thrive-ui`)
+## UI — One Unified Rune Desktop (`thrive-ui`)
 
 Built on `anomalyco/rune` + `wgpu 30.0.2` with a strict zero-chroma monochrome OKLab theme (dark and light modes), floatable/draggable/minimizable panels, live headless `wgpu` 3D arena viewport, and zero-copy telemetry updates:
 
 | Dark Mode | Light Mode | Multi-Panel Workspace |
 |---|---|---|
 | ![Dark UI](results/ui_snapshots/dark.png) | ![Light UI](results/ui_snapshots/light.png) | ![Workspace UI](results/ui_snapshots/workspace.png) |
+
+**The whole ML / research / eval / play surface is drivable from this one UI.** `thrive ui` hosts a live CPU sandbox *and* a subprocess job runner (`crates/thrive-cli/src/jobs.rs`, zero changes to the trainers): every CLI subcommand is launchable from the panels, one GPU job at a time, with queue + cancel, stdout/stderr capture into the events log, `results/live_telemetry.json` mtime-polling for progress, and a KS-2 VRAM gate that refuses starts under memory pressure with a visible event.
+
+### 12 Panels, 5 Workspaces
+
+| Workspace | Panels | Role |
+|---|---|---|
+| `1` live | `arena`, `choice`, `population`, `mind` | Full-bleed 3D stadium flanked by match transport, anti-addiction instrumentation, Pareto population, and the drive/attention inspector |
+| `2` analytics | `league`, `system` | Elo ladder + RLBot v5 bridge, NVML/throughput/kill-switch ledger + checkpoint SHA-256 verify |
+| `3` sandbox | `sandbox`, `events`, `view` | Live CPU physics (gravity, boosts, ball launches, brain/chase/idle policy), bounded event log, camera/shortcuts |
+| `4` ml | `train`, `eval` | **New:** ML job selector + editable hyperparameters + start/stop + live progress + checkpoint list; eval suite launcher + job history + gate badges |
+| `5` research | `research` | **New:** read-only file tree + sanitized text viewer over `literature/`, `research/`, `spec/`, `results/*.md` |
+
+All twelve panels share the exact same chrome (zero-chroma OKLab, lowercase, 2-child headers, dock auto-hide, drag/resize/Escape rollback, `Super+Alt+Arrow` workspace carry). The first nine panels keep their original default rects.
+
+### LIVE Controls (no more no-ops)
+
+- **`btn-train`** starts/stops the selected training job (default: `train-campaign`; pick `gpu-s0`, `gpu-train`, … in the `train` panel).
+- **`btn-dusk`** runs a real dusk consolidation pass (`gpu-train --iterations 1 --dusk-every 1`).
+- **Trap chips (`rl-p1..p7`)** arm the `eval-t3-t4` planted-trap audit job.
+- **`btn-rlbot-bridge`** launches/stops a `thrive play` bridge job (requires a selected checkpoint; the connected flag reflects the real child process).
+- **`train` panel**: job chips for all 10 subcommands, hyperparameter sliders/choice chips (UI-local until start), checkpoint picker feeding `--resume`/`--checkpoint`, live step/loss progress, queue + cancel.
+- **`eval` panel**: one-chip launchers for `bringup`, `g0-audit`, `calibrate-corpus`, `eval-t3-t4`, `verify-g1`, `graduate`, plus the safe-corpus audit, finished-job history, and `results/G*.md` gate badges.
+- **`research` panel**: click a file to read it (shell-local, sanitized, read-only; symlinks and path traversal refused).
+
+### Launch
+
+```bash
+# The unified UI: live sandbox + job runner + trainer telemetry display
+cargo run --release -p thrive-cli -- ui
+# Optionally load a brain checkpoint for the sandbox and watch a trainer's telemetry
+cargo run --release -p thrive-cli -- ui --checkpoint checkpoints/stage_S1_g1.thrv --telemetry results/live_telemetry.json
+```
+
+Job children re-spawn the running `thrive` binary (`$THRIVE_JOB_BIN` overrides), inherit the environment, and are killed when the UI window closes. Externally running trainers still feed the panels through `results/live_telemetry.json` exactly as before.
 
 ---
 
@@ -144,7 +179,8 @@ THRIVE_REQUIRE_CUDA=1 cargo run --release -p thrive-cli -- g0-audit
 ### 3. Launch the Desktop UI or Train a Checkpoint
 
 ```bash
-# Launch monochrome Rune UI (optionally watching live training telemetry)
+# Launch the unified Rune UI: live sandbox + ML/research/eval job runner
+# (optionally watching an external trainer's live telemetry)
 cargo run --release -p thrive-cli -- ui --telemetry results/live_telemetry.json
 
 # Resume or start GPU-resident RL training (requires a parent .thrv checkpoint, e.g. from v0.1.0 release)

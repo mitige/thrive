@@ -427,6 +427,424 @@ impl PlantedTrap {
     }
 }
 
+/// The ten `thrive` CLI jobs drivable from the unified UI (`gpu-s0` .. `play`).
+///
+/// Pure data: the label is the exact CLI subcommand and [`JobKind::argv`] maps edited
+/// options to CLI flags. Spawning / killing processes lives in `thrive-cli::jobs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum JobKind {
+    #[serde(rename = "gpu-s0")]
+    GpuS0,
+    #[serde(rename = "gpu-train")]
+    GpuTrain,
+    /// Self-contained S0 -> S5 campaign: the default one-click `btn-train` job.
+    #[default]
+    #[serde(rename = "train-campaign")]
+    TrainCampaign,
+    #[serde(rename = "calibrate-corpus")]
+    CalibrateCorpus,
+    #[serde(rename = "bringup")]
+    Bringup,
+    #[serde(rename = "g0-audit")]
+    G0Audit,
+    #[serde(rename = "eval-t3-t4")]
+    EvalT3T4,
+    #[serde(rename = "verify-g1")]
+    VerifyG1,
+    #[serde(rename = "graduate")]
+    Graduate,
+    #[serde(rename = "play")]
+    Play,
+}
+
+impl JobKind {
+    pub const ALL: [Self; 10] = [
+        Self::GpuS0,
+        Self::GpuTrain,
+        Self::TrainCampaign,
+        Self::CalibrateCorpus,
+        Self::Bringup,
+        Self::G0Audit,
+        Self::EvalT3T4,
+        Self::VerifyG1,
+        Self::Graduate,
+        Self::Play,
+    ];
+
+    /// Exact lowercase CLI subcommand.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GpuS0 => "gpu-s0",
+            Self::GpuTrain => "gpu-train",
+            Self::TrainCampaign => "train-campaign",
+            Self::CalibrateCorpus => "calibrate-corpus",
+            Self::Bringup => "bringup",
+            Self::G0Audit => "g0-audit",
+            Self::EvalT3T4 => "eval-t3-t4",
+            Self::VerifyG1 => "verify-g1",
+            Self::Graduate => "graduate",
+            Self::Play => "play",
+        }
+    }
+
+    pub const fn key_id(self) -> &'static str {
+        match self {
+            Self::GpuS0 => "job-gpu-s0",
+            Self::GpuTrain => "job-gpu-train",
+            Self::TrainCampaign => "job-train-campaign",
+            Self::CalibrateCorpus => "job-calibrate-corpus",
+            Self::Bringup => "job-bringup",
+            Self::G0Audit => "job-g0-audit",
+            Self::EvalT3T4 => "job-eval-t3-t4",
+            Self::VerifyG1 => "job-verify-g1",
+            Self::Graduate => "job-graduate",
+            Self::Play => "job-play",
+        }
+    }
+
+    /// One-line purpose for the train panel.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::GpuS0 => "stage s0 ssl distillation + world-model lock",
+            Self::GpuTrain => "crash-resumable gpu rl + eggroll + dusk",
+            Self::TrainCampaign => "unbroken s0 -> s5 lineage campaign",
+            Self::CalibrateCorpus => "r08 activation calibration + elo ladder",
+            Self::Bringup => "r00-r02 cuda / nvml / identity bringup",
+            Self::G0Audit => "gate g0 full audit + safe corpus",
+            Self::EvalT3T4 => "t3 turing + t4 planted-trap audit",
+            Self::VerifyG1 => "all 5 gate g1 criteria",
+            Self::Graduate => "all 5 strict graduation gates",
+            Self::Play => "rlbot v5 / despair bridge play",
+        }
+    }
+
+    /// `true` for the training-family jobs surfaced by `btn-train` / `training_active`.
+    pub const fn is_training(self) -> bool {
+        matches!(self, Self::GpuS0 | Self::GpuTrain | Self::TrainCampaign | Self::CalibrateCorpus)
+    }
+
+    /// `true` when the CLI subcommand requires a `--checkpoint` flag.
+    pub const fn needs_checkpoint(self) -> bool {
+        matches!(self, Self::EvalT3T4 | Self::VerifyG1 | Self::Graduate | Self::Play)
+    }
+
+    /// Editable options exposed by the train panel (pure spec table; keys are the exact
+    /// CLI flag names in `snake_case`, values are edited UI-locally until `StartJob`).
+    pub fn option_specs(self) -> &'static [JobOptionSpec] {
+        const GPU_S0: &[JobOptionSpec] = &[
+            JobOptionSpec::slider("n_arenas", "arenas", 64.0, 1024.0, 64.0, 512.0),
+            JobOptionSpec::slider("total_chunks", "chunks", 1.0, 200.0, 1.0, 44.0),
+            JobOptionSpec::slider("updates_per_chunk", "updates/chunk", 10.0, 500.0, 10.0, 120.0),
+            JobOptionSpec::slider("eval_games", "eval games", 4.0, 200.0, 4.0, 40.0),
+            JobOptionSpec::slider("eval_secs", "eval secs", 30.0, 600.0, 30.0, 300.0),
+            JobOptionSpec::checkpoint("resume", "resume (optional)", false),
+        ];
+        const STAGES: &[&str] = &["S1", "S2", "S3", "S4", "S5"];
+        const GPU_TRAIN: &[JobOptionSpec] = &[
+            JobOptionSpec::checkpoint("resume", "resume checkpoint", true),
+            JobOptionSpec::choice("stage", "stage", STAGES, "S1"),
+            JobOptionSpec::slider("iterations", "iterations", 1.0, 400.0, 1.0, 40.0),
+            JobOptionSpec::slider("n_arenas", "arenas", 64.0, 1024.0, 64.0, 512.0),
+            JobOptionSpec::slider("rollout_steps", "rollout steps", 16.0, 256.0, 16.0, 64.0),
+            JobOptionSpec::log_slider("lr", "learning rate", -6.0, -2.0, 0.05, 1.2e-4),
+            JobOptionSpec::slider("ent_coef", "entropy coef", 0.0, 0.02, 0.001, 0.002),
+            JobOptionSpec::slider("dusk_every", "dusk every", 1.0, 100.0, 1.0, 20.0),
+            JobOptionSpec::slider("eval_every", "eval every", 1.0, 50.0, 1.0, 10.0),
+        ];
+        const TRAIN_CAMPAIGN: &[JobOptionSpec] = &[
+            JobOptionSpec::slider("s0_episodes", "s0 episodes", 4.0, 100.0, 2.0, 28.0),
+            JobOptionSpec::slider("s0_epochs", "s0 epochs", 2.0, 50.0, 1.0, 14.0),
+            JobOptionSpec::slider("rl_rounds_per_stage", "rl rounds/stage", 1.0, 10.0, 1.0, 3.0),
+            JobOptionSpec::slider("es_perturb", "es perturb", 4.0, 64.0, 4.0, 16.0),
+            JobOptionSpec::slider("eval_matches", "eval matches", 2.0, 32.0, 2.0, 8.0),
+        ];
+        const CALIBRATE: &[JobOptionSpec] = &[
+            JobOptionSpec::slider("cal_secs_per_game", "cal secs/game", 30.0, 300.0, 30.0, 120.0),
+            JobOptionSpec::slider("ladder_secs_per_game", "ladder secs/game", 60.0, 600.0, 60.0, 300.0),
+            JobOptionSpec::slider("ladder_games_per_pair", "ladder games/pair", 4.0, 32.0, 4.0, 16.0),
+        ];
+        const EVAL_T3_T4: &[JobOptionSpec] = &[
+            JobOptionSpec::checkpoint("checkpoint", "checkpoint", true),
+            JobOptionSpec::slider("seeds", "seeds", 1.0, 20.0, 1.0, 5.0),
+        ];
+        const VERIFY_G1: &[JobOptionSpec] = &[
+            JobOptionSpec::checkpoint("checkpoint", "checkpoint", true),
+            JobOptionSpec::slider("eval_games", "eval games", 4.0, 200.0, 4.0, 40.0),
+            JobOptionSpec::slider("eval_secs", "eval secs", 30.0, 600.0, 30.0, 300.0),
+            JobOptionSpec::slider("k_passes", "k passes", 1.0, 4.0, 1.0, 2.0),
+        ];
+        const GRADUATE: &[JobOptionSpec] = &[
+            JobOptionSpec::checkpoint("checkpoint", "checkpoint", true),
+            JobOptionSpec::slider("games_per_matchup", "games/matchup", 10.0, 200.0, 10.0, 100.0),
+            JobOptionSpec::slider("match_secs", "match secs", 60.0, 600.0, 60.0, 300.0),
+            JobOptionSpec::slider("exploiter_iters", "exploiter iters", 1.0, 50.0, 1.0, 15.0),
+            JobOptionSpec::slider("k_passes", "k passes", 1.0, 4.0, 1.0, 2.0),
+        ];
+        const MODES: &[&str] = &["rlbot", "despair"];
+        const BOOLS: &[&str] = &["false", "true"];
+        const PLAY: &[JobOptionSpec] = &[
+            JobOptionSpec::checkpoint("checkpoint", "checkpoint", true),
+            JobOptionSpec::choice("mode", "mode", MODES, "rlbot"),
+            JobOptionSpec::slider("car_index", "car index", 0.0, 5.0, 1.0, 0.0),
+            JobOptionSpec::slider("k_passes", "k passes", 1.0, 4.0, 1.0, 2.0),
+            JobOptionSpec::choice("self_test", "self test", BOOLS, "false"),
+        ];
+        match self {
+            Self::GpuS0 => GPU_S0,
+            Self::GpuTrain => GPU_TRAIN,
+            Self::TrainCampaign => TRAIN_CAMPAIGN,
+            Self::CalibrateCorpus => CALIBRATE,
+            Self::Bringup | Self::G0Audit => &[],
+            Self::EvalT3T4 => EVAL_T3_T4,
+            Self::VerifyG1 => VERIFY_G1,
+            Self::Graduate => GRADUATE,
+            Self::Play => PLAY,
+        }
+    }
+
+    /// Maps edited options to exact CLI argv (subcommand first, flags sorted by key).
+    /// Unset options keep the CLI defaults; required paths are injected by the job
+    /// runner before spawning. Pure: zero process / filesystem contact.
+    pub fn argv(self, options: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+        let mut argv = vec![self.label().to_owned()];
+        for (key, value) in options {
+            // `out_ckpt` is a per-run path injected by the runner, not an edited field.
+            let accepted = self.option_specs().iter().any(|s| s.key == key)
+                || (self == Self::GpuTrain && key == "out_ckpt");
+            if value.is_empty() || !accepted {
+                continue;
+            }
+            let flag = format!("--{}", key.replace('_', "-"));
+            // clap bool flags take no value: present = true, absent = false.
+            if key == "self_test" || key == "train_exploiters" {
+                if value == "true" {
+                    argv.push(flag);
+                }
+            } else {
+                argv.push(flag);
+                argv.push(value.clone());
+            }
+        }
+        argv
+    }
+}
+
+/// One editable job option (hyperparameter field) rendered from the shared widget kit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JobOptionSpec {
+    /// Exact CLI flag name in `snake_case`.
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: JobOptionKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JobOptionKind {
+    /// Numeric slider; `log10` slides the exponent and stores `10^position`.
+    Slider { lo: f32, hi: f32, step: f32, default: f32, log10: bool },
+    /// Enumerated choice chips.
+    Choice { values: &'static [&'static str], default: &'static str },
+    /// Checkpoint picker fed by the host's checkpoint scan.
+    Checkpoint { required: bool },
+}
+
+impl JobOptionSpec {
+    const fn slider(key: &'static str, label: &'static str, lo: f32, hi: f32, step: f32, default: f32) -> Self {
+        Self { key, label, kind: JobOptionKind::Slider { lo, hi, step, default, log10: false } }
+    }
+    const fn log_slider(key: &'static str, label: &'static str, lo: f32, hi: f32, step: f32, default: f32) -> Self {
+        Self { key, label, kind: JobOptionKind::Slider { lo, hi, step, default, log10: true } }
+    }
+    const fn choice(key: &'static str, label: &'static str, values: &'static [&'static str], default: &'static str) -> Self {
+        Self { key, label, kind: JobOptionKind::Choice { values, default } }
+    }
+    const fn checkpoint(key: &'static str, label: &'static str, required: bool) -> Self {
+        Self { key, label, kind: JobOptionKind::Checkpoint { required } }
+    }
+
+    /// Default value as the stored option string.
+    pub fn default_value(&self) -> String {
+        match self.kind {
+            JobOptionKind::Slider { default, log10, step, .. } => {
+                if log10 {
+                    format!("{default:.3e}")
+                } else if step >= 1.0 {
+                    format!("{}", default as i64)
+                } else {
+                    format!("{default:.4}")
+                }
+            }
+            JobOptionKind::Choice { default, .. } => default.to_owned(),
+            JobOptionKind::Checkpoint { .. } => String::new(),
+        }
+    }
+}
+
+/// Research / evaluation suites launchable from the eval panel (each maps to a CLI job).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EvalSuite {
+    #[default]
+    #[serde(rename = "bringup")]
+    Bringup,
+    #[serde(rename = "g0-audit")]
+    G0Audit,
+    #[serde(rename = "calibrate-corpus")]
+    CalibrateCorpus,
+    #[serde(rename = "eval-t3-t4")]
+    EvalT3T4,
+    #[serde(rename = "verify-g1")]
+    VerifyG1,
+    #[serde(rename = "graduate")]
+    Graduate,
+}
+
+impl EvalSuite {
+    pub const ALL: [Self; 6] = [
+        Self::Bringup,
+        Self::G0Audit,
+        Self::CalibrateCorpus,
+        Self::EvalT3T4,
+        Self::VerifyG1,
+        Self::Graduate,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bringup => "bringup",
+            Self::G0Audit => "g0 audit",
+            Self::CalibrateCorpus => "calibrate",
+            Self::EvalT3T4 => "t3 t4",
+            Self::VerifyG1 => "verify g1",
+            Self::Graduate => "graduate",
+        }
+    }
+
+    pub const fn key_id(self) -> &'static str {
+        match self {
+            Self::Bringup => "suite-bringup",
+            Self::G0Audit => "suite-g0-audit",
+            Self::CalibrateCorpus => "suite-calibrate-corpus",
+            Self::EvalT3T4 => "suite-eval-t3-t4",
+            Self::VerifyG1 => "suite-verify-g1",
+            Self::Graduate => "suite-graduate",
+        }
+    }
+
+    pub const fn job_kind(self) -> JobKind {
+        match self {
+            Self::Bringup => JobKind::Bringup,
+            Self::G0Audit => JobKind::G0Audit,
+            Self::CalibrateCorpus => JobKind::CalibrateCorpus,
+            Self::EvalT3T4 => JobKind::EvalT3T4,
+            Self::VerifyG1 => JobKind::VerifyG1,
+            Self::Graduate => JobKind::Graduate,
+        }
+    }
+}
+
+/// Job runner lifecycle phase (`Idle / Running / Done / Failed / Cancelled`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobPhase {
+    #[default]
+    Idle,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl JobPhase {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// One discovered `.thrv` checkpoint (host scan of the checkpoints directory).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointEntry {
+    pub name: String,
+    /// Path relative to the working directory, passed back via `SelectCheckpoint`.
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// One finished job kept in the bounded history shown by the eval panel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub kind: JobKind,
+    pub outcome: JobPhase,
+    pub note: String,
+    pub unix_secs: u64,
+}
+
+/// One gate report badge parsed from `results/*.md` (read-only host scan).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GateReport {
+    pub name: String,
+    /// `pass` / `fail` / `pending`.
+    pub verdict: String,
+    pub detail: String,
+}
+
+/// Live job runner readout published by the `thrive ui` host (absent in trainer-written
+/// telemetry JSON: defaults to "no job host").
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JobsTelemetry {
+    /// `true` once a host actually runs the subprocess job runner.
+    pub live: bool,
+    pub phase: JobPhase,
+    /// Running (or most recent) job kind.
+    pub kind: JobKind,
+    pub pid: u32,
+    pub step: u64,
+    pub total: u64,
+    pub loss: f32,
+    /// Report / error / refusal reason.
+    pub note: String,
+    /// Jobs waiting for the single GPU slot.
+    pub queued: Vec<JobKind>,
+    pub checkpoints: Vec<CheckpointEntry>,
+    /// Most recent finished jobs, newest first (bounded by the host).
+    pub history: Vec<JobRecord>,
+    pub gates: Vec<GateReport>,
+}
+
+impl Default for JobsTelemetry {
+    fn default() -> Self {
+        Self {
+            live: false,
+            phase: JobPhase::Idle,
+            kind: JobKind::default(),
+            pid: 0,
+            step: 0,
+            total: 0,
+            loss: 0.0,
+            note: String::new(),
+            queued: Vec::new(),
+            checkpoints: Vec::new(),
+            history: Vec::new(),
+            gates: Vec::new(),
+        }
+    }
+}
+
+/// Read-only research file tree (host scan of `literature/`, `research/`, `spec/`,
+/// `results/*.md`). The viewer text itself is shell-local (`OpenResearchFile`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResearchTelemetry {
+    /// Relative file paths, sorted.
+    pub files: Vec<String>,
+}
+
 /// One-shot user intents emitted by UI controls and drained by `host.rs` / trainer loop.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum UiIntent {
@@ -459,15 +877,34 @@ pub enum UiIntent {
     LaunchBall(BallLaunch),
     SetControlPolicy(ControlPolicy),
     ClearEvents,
+    // ---- unified ML / research job controls (drained into the `thrive-cli` job runner) ----
+    /// Pick which CLI job the train / eval panel targets.
+    SelectJob(JobKind),
+    /// Launch the selected job with the panel's current options (LIVE).
+    StartJob,
+    /// Cancel the running job (kill child) or clear the queue (LIVE).
+    StopJob,
+    /// Edit a hyperparameter / flag; UI-local until `StartJob` (shell-local).
+    SetJobOption { key: String, value: String },
+    /// Launch a research / eval suite (LIVE).
+    RunEval(EvalSuite),
+    /// Run dusk consolidation (LIVE; replaces the old no-op `TriggerDusk` backend).
+    RunDusk,
+    /// thrive: g0-audit safe-corpus suite (LIVE).
+    RunEscapeTests,
+    /// Select the checkpoint used by eval / play / resume jobs + sha-256 verify (LIVE).
+    SelectCheckpoint(String),
     // ---- presentation-only (handled inside the desktop shell, never forwarded) ----
     /// Save the current 3D viewport frame as a PNG.
     CaptureViewport,
+    /// Read-only research viewer selection (shell-local file read).
+    OpenResearchFile(String),
 }
 
 impl UiIntent {
     /// Intents consumed by the desktop shell itself (they never reach the host queue).
     pub const fn is_shell_local(&self) -> bool {
-        matches!(self, Self::CaptureViewport)
+        matches!(self, Self::CaptureViewport | Self::SetJobOption { .. } | Self::OpenResearchFile(_))
     }
 }
 
@@ -686,6 +1123,12 @@ pub struct UiSnapshot {
     /// Live sandbox readout; absent in older telemetry JSON (defaults to "not live").
     #[serde(default)]
     pub sandbox: SandboxTelemetry,
+    /// Live job runner readout; absent in trainer-written telemetry JSON.
+    #[serde(default)]
+    pub jobs: JobsTelemetry,
+    /// Read-only research file tree; absent in trainer-written telemetry JSON.
+    #[serde(default)]
+    pub research: ResearchTelemetry,
 }
 
 impl Default for UiSnapshot {
@@ -828,6 +1271,58 @@ fn default_population_16() -> Vec<MindSummary> {
         .collect()
 }
 
+/// Sample job-runner readout for the demo scenes (the live host overwrites it with the
+/// real subprocess state, checkpoint scan, and gate-report scan).
+fn demo_jobs() -> JobsTelemetry {
+    JobsTelemetry {
+        live: true,
+        phase: JobPhase::Running,
+        kind: JobKind::GpuTrain,
+        pid: 4242,
+        step: 12,
+        total: 40,
+        loss: 0.031,
+        note: "s2 iter 12/40 eval=0.812 elo=2120".into(),
+        queued: vec![JobKind::EvalT3T4],
+        checkpoints: vec![
+            CheckpointEntry { name: "stage_s1_g1.thrv".into(), path: "checkpoints/stage_s1_g1.thrv".into(), bytes: 12_402_688 },
+            CheckpointEntry { name: "rolling_s1_i0100.thrv".into(), path: "checkpoints/rolling_s1_i0100.thrv".into(), bytes: 12_402_688 },
+            CheckpointEntry { name: "stage_s0.thrv".into(), path: "checkpoints/stage_s0.thrv".into(), bytes: 12_402_688 },
+        ],
+        history: vec![
+            JobRecord { kind: JobKind::VerifyG1, outcome: JobPhase::Done, note: "gate g1: 4/5 criteria pass".into(), unix_secs: 1_764_800_000 },
+            JobRecord { kind: JobKind::Bringup, outcome: JobPhase::Done, note: "r00-r02 pass".into(), unix_secs: 1_764_799_000 },
+        ],
+        gates: vec![
+            GateReport { name: "g0".into(), verdict: "pass".into(), detail: "status: pass".into() },
+            GateReport { name: "g1".into(), verdict: "fail".into(), detail: "gate g1 status: fail".into() },
+            GateReport { name: "r00".into(), verdict: "pass".into(), detail: "status: pass".into() },
+        ],
+    }
+}
+
+/// Sample research file tree mirroring the repository layout (demo scenes only).
+fn demo_research() -> ResearchTelemetry {
+    ResearchTelemetry {
+        files: [
+            "literature/PROVENANCE_AND_LICENSES.md",
+            "literature/references.bib",
+            "research/01-local-research-synthesis.md",
+            "research/02-mech-bot-corpus-audit.md",
+            "research/03-frontier-literature-synthesis.md",
+            "research/04-user-axioms-and-bio-priors.md",
+            "spec/01-event-driven-physics-sim.md",
+            "spec/06-sober-rune-ui.md",
+            "results/G0.md",
+            "results/G1.md",
+            "results/campaign_summary.md",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect(),
+    }
+}
+
 impl UiSnapshot {
     /// Clean idle/empty snapshot before training starts.
     pub fn empty() -> Self {
@@ -918,6 +1413,8 @@ impl UiSnapshot {
                 checkpoint_verified: false,
             },
             sandbox: SandboxTelemetry::default(),
+            jobs: JobsTelemetry::default(),
+            research: ResearchTelemetry::default(),
         }
     }
 
@@ -1033,6 +1530,8 @@ impl UiSnapshot {
                 checkpoint_verified: true,
             },
             sandbox: SandboxTelemetry::default(),
+            jobs: demo_jobs(),
+            research: demo_research(),
         }
     }
 

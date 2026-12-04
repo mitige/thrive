@@ -1353,6 +1353,7 @@ mod tests {
             ent_coef: 0.002,
             caps_t_coef: 0.004,
             bc_prior_start: 0.0,
+            ks_teacher_start: 0.0,
             critic_warmup_iters: 0,
             k_rollout: 2,
             k_train: 2,

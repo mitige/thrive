@@ -1,5 +1,6 @@
 mod cmd;
 mod gpu_pipeline;
+mod jobs;
 mod paths;
 mod sandbox;
 mod telemetry;

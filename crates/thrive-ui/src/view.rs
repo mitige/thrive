@@ -16,8 +16,9 @@ use crate::state::{
     ThriveUiState,
 };
 use crate::telemetry::{
-    BallLaunch, ChoiceTelemetry, ControlPolicy, DriveReading, GRAVITY_RANGE, InspectorCameraMode,
-    MindTelemetry, MotorProfileMode, PlantedTrap, PopulationTelemetry, SPEED_RANGE, SimEventKind,
+    BallLaunch, ChoiceTelemetry, ControlPolicy, DriveReading, EvalSuite, GRAVITY_RANGE,
+    InspectorCameraMode, JobKind, JobOptionKind, JobOptionSpec, JobPhase, MindTelemetry,
+    MotorProfileMode, PlantedTrap, PopulationTelemetry, SPEED_RANGE, SimEventKind,
     SystemTelemetry, TeamFormat,
 };
 use crate::tokens::*;
@@ -163,11 +164,14 @@ fn format_clock(sec: f32) -> String {
 }
 
 /// A chip that renders muted and ignores presses (feature unavailable on this host).
+/// Carries an explicit `disabled: <label>` accessibility description so tools (and the
+/// ergonomics audit) can tell disabled controls from enabled ones without guessing.
 fn disabled_chip(key: &str, label: &str, t: MonoTheme) -> El {
     let txt = lc(label);
     el().key(key.to_owned())
         .role("button")
         .label(txt.clone())
+        .description(format!("disabled: {txt}"))
         .disabled(true)
         .h(24.0)
         .px(9.0)
@@ -1654,6 +1658,583 @@ fn panel_view<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> 
     body.child(hairline(t)).child(caption("shortcuts", t)).child(keys)
 }
 
+// ---------------------------------------------------------------- Panel 10: train
+
+/// Current value of one job option (edited value or the spec default).
+fn job_option_value(s: &ThriveUiState, spec: &JobOptionSpec) -> String {
+    s.job_options
+        .get(spec.key)
+        .cloned()
+        .unwrap_or_else(|| spec.default_value())
+}
+
+/// Canonical stored string for a numeric option value.
+fn fmt_option_value(kind: JobOptionKind, v: f32) -> String {
+    match kind {
+        JobOptionKind::Slider { log10: true, .. } => format!("{v:.3e}"),
+        JobOptionKind::Slider { step, .. } if step >= 1.0 => format!("{}", v.round() as i64),
+        JobOptionKind::Slider { .. } => format!("{v:.4}"),
+        _ => String::new(),
+    }
+}
+
+/// Numeric job-option slider: identical geometry to the shared `slider` widget, but the
+/// bound value lives in `job_options` (UI-local until `StartJob`). `log10` options slide
+/// the exponent. Every edit emits a shell-local `SetJobOption`.
+fn job_option_slider<S: UiHostState>(
+    key_prefix: &str,
+    spec: &JobOptionSpec,
+    s: &ThriveUiState,
+    width: f32,
+    t: MonoTheme,
+) -> El {
+    let JobOptionKind::Slider { lo, hi, step, log10, .. } = spec.kind else {
+        return col();
+    };
+    let raw: f32 = job_option_value(s, spec).parse().unwrap_or(0.0);
+    let (value, shown) = if log10 {
+        let v = if raw > 0.0 { raw.log10() } else { lo };
+        (v.clamp(lo, hi), format!("{:.2e}", 10.0_f32.powf(v.clamp(lo, hi))))
+    } else {
+        (raw.clamp(lo, hi), if step >= 1.0 { format!("{raw:.0}") } else { format!("{raw:.4}") })
+    };
+    let span = (hi - lo).max(f32::EPSILON);
+    let frac = ((value - lo) / span).clamp(0.0, 1.0);
+    let knob = 12.0;
+    let track_w = width.max(60.0);
+    let knob_x = (track_w - knob) * frac;
+    let snap = move |v: f32| ((v / step).round() * step).clamp(lo, hi);
+    let key = spec.key.to_owned();
+    let key2 = key.clone();
+    let kind = spec.kind;
+
+    let track = el()
+        .key(format!("{key_prefix}-{}", spec.key))
+        .role("slider")
+        .label(lc(spec.label))
+        .range_value(f64::from(value), f64::from(lo), f64::from(hi))
+        .range_step(f64::from(step))
+        .w(track_w)
+        .h(24.0)
+        .cursor(Cursor::Pointer)
+        .child(el().absolute(0.0, 9.5).size(track_w, 5.0).radius(2.5).fill(t.track))
+        .child(
+            el().absolute(0.0, 9.5)
+                .size((knob_x + knob * 0.5).max(2.0), 5.0)
+                .radius(2.5)
+                .fill(t.fill_solid),
+        )
+        .child(
+            el().absolute(knob_x, 6.0)
+                .size(knob, knob)
+                .radius(knob * 0.5)
+                .fill(t.ink)
+                .border(1.0, t.surface),
+        )
+        .on_drag(move |st: &mut S, d: &mut Drag, _tx: &mut Tx| {
+            if matches!(d.phase, Phase::Down | Phase::Move) && !d.cancelled() {
+                let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+                let pos = snap(lo + f * span);
+                let v = if log10 { 10.0_f32.powf(pos) } else { pos };
+                st.ui_mut().set_job_option(&key, fmt_option_value(kind, v));
+            }
+        })
+        .on_wheel(move |st: &mut S, w: WheelEvent, _tx: &mut Tx| {
+            let delta = if w.dy.abs() >= w.dx.abs() { w.dy } else { -w.dx };
+            if delta == 0.0 {
+                return false;
+            }
+            let ui = st.ui_mut();
+            let cur: f32 = ui
+                .job_options
+                .get(key2.as_str())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0);
+            let pos = if log10 {
+                if cur > 0.0 { cur.log10() } else { lo }
+            } else {
+                cur
+            };
+            let next = snap(pos + step * delta.signum());
+            let v = if log10 { 10.0_f32.powf(next) } else { next };
+            ui.set_job_option(&key2, fmt_option_value(kind, v));
+            true
+        });
+
+    col()
+        .w(track_w)
+        .gap(3.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(text(lc(spec.label)).font(FONT_MICRO).color(t.ink_secondary))
+                .child(text(lc(&shown)).font(FONT_MONO).color(t.ink)),
+        )
+        .child(track)
+}
+
+/// One checkpoint picker row (shared by the train and eval panels, distinct key prefixes).
+fn checkpoint_row<S: UiHostState>(
+    key: String,
+    entry: &crate::telemetry::CheckpointEntry,
+    selected: bool,
+    t: MonoTheme,
+) -> El {
+    let path = entry.path.clone();
+    let name = lc(&entry.name);
+    let label = lc(&format!("select checkpoint {}", entry.name));
+    let mib = entry.bytes as f32 / (1024.0 * 1024.0);
+    action::<S>(
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .w_full()
+            .h(22.0)
+            .px(6.0)
+            .gap(8.0)
+            .radius(5.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .fill(if selected { t.surface_active } else { t.surface_alt })
+            .border(1.0, if selected { t.border_focus } else { t.border })
+            .hover(t.surface_hover)
+            .child(text(name).font(FONT_MONO).color(t.ink).truncate())
+            .child(
+                text(lc(&format!("{mib:.1} mib")))
+                    .font(FONT_MICRO)
+                    .color(t.ink_muted),
+            ),
+        move |st| st.select_checkpoint(path.clone()),
+    )
+}
+
+fn no_job_host_note(t: MonoTheme) -> El {
+    el().w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(t.surface_alt)
+        .border(1.0, t.border_focus)
+        .child(
+            text("no job runner on this host: run thrive ui to launch ml jobs")
+                .font(FONT_MICRO)
+                .color(t.ink_secondary)
+                .wrap(),
+        )
+}
+
+fn panel_train<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> El {
+    let jobs = &s.snapshot.jobs;
+    let mut body = col().w(inner_w).gap(8.0);
+    if !jobs.live {
+        body = body.child(no_job_host_note(t));
+    }
+
+    // Job selector: one chip per CLI subcommand.
+    let mut job_row = row().w_full().gap(5.0).flex_wrap();
+    for kind in JobKind::ALL {
+        let active = s.selected_job == kind;
+        let node = if jobs.live {
+            action::<S>(chip(kind.key_id(), kind.label(), active, t), move |st| {
+                st.select_job(kind);
+            })
+        } else {
+            disabled_chip(kind.key_id(), kind.label(), t)
+        };
+        job_row = job_row.child(node);
+    }
+
+    // Live lifecycle card: phase / step / loss / pid + progress meter + host note.
+    let progress = if jobs.total > 0 {
+        (jobs.step as f32 / jobs.total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let lifecycle = col()
+        .key("train-lifecycle")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(t.surface_alt)
+        .border(1.0, if jobs.phase == JobPhase::Running { t.border_focus } else { t.border })
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(stat_cell("job-phase", "phase", jobs.phase.label(), t))
+                .child(stat_cell(
+                    "job-step",
+                    "step",
+                    &if jobs.total > 0 { format!("{} / {}", jobs.step, jobs.total) } else { "—".into() },
+                    t,
+                ))
+                .child(stat_cell("job-loss", "loss", &format!("{:.3}", jobs.loss), t))
+                .child(stat_cell(
+                    "job-pid",
+                    "pid",
+                    &if jobs.pid > 0 { jobs.pid.to_string() } else { "—".into() },
+                    t,
+                )),
+        )
+        .child(meter_bar((inner_w - 20.0).max(120.0), progress, None, t))
+        .child(
+            text(lc(&if jobs.note.is_empty() {
+                format!("{}  {}", jobs.kind.label(), jobs.kind.summary())
+            } else {
+                jobs.note.clone()
+            }))
+            .font(FONT_MICRO)
+            .color(t.ink_secondary)
+            .wrap(),
+        );
+
+    let running = jobs.phase == JobPhase::Running;
+    let can_stop = running || !jobs.queued.is_empty();
+    let transport = row()
+        .w_full()
+        .gap(5.0)
+        .flex_wrap()
+        .child(if jobs.live {
+            action::<S>(
+                chip("btn-job-start", if running { "queue job" } else { "start job" }, false, t),
+                |st| st.start_job(),
+            )
+        } else {
+            disabled_chip("btn-job-start", "start job", t)
+        })
+        .child(if jobs.live && can_stop {
+            action::<S>(chip("btn-job-stop", "stop job", false, t), |st| st.stop_job())
+        } else {
+            disabled_chip("btn-job-stop", "stop job", t)
+        });
+
+    // Editable hyperparameters of the selected job (sliders + choice chips from the kit).
+    let mut options = col().w_full().gap(6.0);
+    for spec in s.selected_job.option_specs() {
+        match spec.kind {
+            JobOptionKind::Slider { .. } => {
+                options = options.child(job_option_slider::<S>("opt", spec, s, inner_w, t));
+            }
+            JobOptionKind::Choice { values, .. } => {
+                let current = job_option_value(s, spec);
+                let mut choice_row = row().w_full().gap(5.0).flex_wrap().center_y()
+                    .child(caption(spec.label, t));
+                for value in values {
+                    let active = current == *value;
+                    let key = spec.key.to_owned();
+                    let owned = (*value).to_owned();
+                    choice_row = choice_row.child(action::<S>(
+                        chip(
+                            &format!("opt-{}-{}", spec.key, value.to_lowercase()),
+                            value,
+                            active,
+                            t,
+                        ),
+                        move |st| st.set_job_option(&key, owned.clone()),
+                    ));
+                }
+                options = options.child(choice_row);
+            }
+            JobOptionKind::Checkpoint { required } => {
+                let current = job_option_value(s, spec);
+                let shown = if current.is_empty() { "pick a checkpoint below".into() } else { current.clone() };
+                options = options.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(8.0)
+                        .child(caption(spec.label, t))
+                        .child(
+                            text(lc(&shown))
+                                .font(FONT_MONO)
+                                .color(if current.is_empty() && required { t.ink_secondary } else { t.ink })
+                                .truncate(),
+                        ),
+                );
+            }
+        }
+    }
+
+    // Checkpoint list (host scan): selecting feeds eval / play / resume jobs + verify.
+    let mut ckpts = col().w_full().gap(3.0);
+    if jobs.checkpoints.is_empty() {
+        ckpts = ckpts.child(caption("no checkpoints found", t));
+    }
+    let selected_ck = s.job_options.get("checkpoint").cloned().unwrap_or_default();
+    for (i, entry) in jobs.checkpoints.iter().enumerate() {
+        ckpts = ckpts.child(checkpoint_row::<S>(
+            format!("ckpt-row-{i}"),
+            entry,
+            entry.path == selected_ck,
+            t,
+        ));
+    }
+
+    body = body
+        .child(caption("job", t))
+        .child(job_row)
+        .child(lifecycle)
+        .child(transport);
+    if !jobs.queued.is_empty() {
+        let queued = jobs.queued.iter().map(|k| k.label()).collect::<Vec<_>>().join(", ");
+        body = body.child(kv_row("queued", &queued, t));
+    }
+    body.child(hairline(t))
+        .child(caption("hyperparameters", t))
+        .child(options)
+        .child(hairline(t))
+        .child(caption("checkpoints", t))
+        .child(ckpts)
+}
+
+// ---------------------------------------------------------------- Panel 11: eval
+
+fn outcome_badge(phase: JobPhase, t: MonoTheme) -> El {
+    let solid = phase == JobPhase::Done;
+    el().px(7.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(if solid { t.fill_solid } else { t.surface })
+        .border(1.0, if phase == JobPhase::Failed { t.border_focus } else if solid { t.fill_solid } else { t.border })
+        .child(
+            text(phase.label())
+                .font(FONT_MICRO)
+                .color(if solid { t.ink_inverse } else { t.ink }),
+        )
+}
+
+fn panel_eval<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> El {
+    let jobs = &s.snapshot.jobs;
+    let mut body = col().w(inner_w).gap(8.0);
+    if !jobs.live {
+        body = body.child(no_job_host_note(t));
+    }
+
+    // Suite launcher: each chip starts the matching CLI job (queued behind the GPU slot).
+    let mut suite_row = row().w_full().gap(5.0).flex_wrap();
+    for suite in EvalSuite::ALL {
+        let active = s.selected_suite == suite;
+        let node = if jobs.live {
+            action::<S>(chip(suite.key_id(), suite.label(), active, t), move |st| {
+                st.run_eval(suite);
+            })
+        } else {
+            disabled_chip(suite.key_id(), suite.label(), t)
+        };
+        suite_row = suite_row.child(node);
+    }
+    let audits_row = row()
+        .w_full()
+        .gap(5.0)
+        .flex_wrap()
+        .child(if jobs.live {
+            action::<S>(chip("btn-escape-tests", "safe corpus audit", false, t), |st| {
+                st.run_escape_tests();
+            })
+        } else {
+            disabled_chip("btn-escape-tests", "safe corpus audit", t)
+        })
+        .child(if jobs.live {
+            action::<S>(chip("btn-eval-dusk", "dusk consolidation", false, t), |st| {
+                st.run_dusk();
+            })
+        } else {
+            disabled_chip("btn-eval-dusk", "dusk consolidation", t)
+        });
+
+    // Eval options: checkpoint + seeds (shared job_options with the train panel).
+    let seeds_spec = JobOptionSpec {
+        key: "seeds",
+        label: "seeds",
+        kind: JobOptionKind::Slider { lo: 1.0, hi: 20.0, step: 1.0, default: 5.0, log10: false },
+    };
+    let selected_ck = s.job_options.get("checkpoint").cloned().unwrap_or_default();
+    let ck_caption = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .gap(8.0)
+        .child(caption("checkpoint", t))
+        .child(
+            text(lc(&if selected_ck.is_empty() { "pick below".into() } else { selected_ck.clone() }))
+                .font(FONT_MONO)
+                .color(t.ink)
+                .truncate(),
+        );
+    let mut ckpts = col().w_full().gap(3.0);
+    if jobs.checkpoints.is_empty() {
+        ckpts = ckpts.child(caption("no checkpoints found", t));
+    }
+    for (i, entry) in jobs.checkpoints.iter().enumerate() {
+        ckpts = ckpts.child(checkpoint_row::<S>(
+            format!("eval-ckpt-{i}"),
+            entry,
+            entry.path == selected_ck,
+            t,
+        ));
+    }
+
+    // Finished-job history (newest first) with outcome badges.
+    let mut history = col().w_full().gap(3.0);
+    if jobs.history.is_empty() {
+        history = history.child(caption("no finished jobs yet", t));
+    }
+    for (i, rec) in jobs.history.iter().enumerate() {
+        history = history.child(
+            row()
+                .key(format!("hist-row-{i}"))
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(t.surface_alt)
+                .border(1.0, t.border)
+                .child(text(rec.kind.label()).w(110.0).font(FONT_MONO).color(t.ink).truncate())
+                .child(outcome_badge(rec.outcome, t))
+                .child(text(lc(&rec.note)).font(FONT_MICRO).color(t.ink_secondary).truncate()),
+        );
+    }
+
+    // Gate report badges parsed from results/*.md by the host.
+    let mut gates = col().w_full().gap(3.0);
+    if jobs.gates.is_empty() {
+        gates = gates.child(caption("no gate reports found", t));
+    }
+    for (i, g) in jobs.gates.iter().enumerate() {
+        let pass = g.verdict == "pass";
+        let fail = g.verdict == "fail";
+        gates = gates.child(
+            row()
+                .key(format!("gate-row-{i}"))
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(t.surface_alt)
+                .border(1.0, if fail { t.border_focus } else { t.border })
+                .child(text(lc(&g.name)).w(60.0).font(FONT_MONO).color(t.ink))
+                .child(
+                    el().px(7.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .fill(if pass { t.fill_solid } else { t.surface })
+                        .border(1.0, if fail { t.border_focus } else if pass { t.fill_solid } else { t.border })
+                        .child(
+                            text(lc(&g.verdict))
+                                .font(FONT_MICRO)
+                                .color(if pass { t.ink_inverse } else { t.ink }),
+                        ),
+                )
+                .child(text(lc(&g.detail)).font(FONT_MICRO).color(t.ink_muted).truncate()),
+        );
+    }
+
+    body.child(caption("suite", t))
+        .child(suite_row)
+        .child(audits_row)
+        .child(hairline(t))
+        .child(ck_caption)
+        .child(job_option_slider::<S>("eval", &seeds_spec, s, inner_w, t))
+        .child(ckpts)
+        .child(hairline(t))
+        .child(caption("job history", t))
+        .child(history)
+        .child(hairline(t))
+        .child(caption("gate reports", t))
+        .child(gates)
+}
+
+// ---------------------------------------------------------------- Panel 12: research
+
+/// Most viewer lines rendered at once (the shell caps the stored text too).
+const RESEARCH_LINES_MAX: usize = 240;
+
+fn panel_research<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> El {
+    let files = &s.snapshot.research.files;
+
+    // Read-only file tree grouped by top-level directory.
+    let tree_w = (inner_w * 0.3).clamp(150.0, 340.0);
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, path) in files.iter().enumerate() {
+        let dir = path.split_once('/').map_or("", |(d, _)| d).to_owned();
+        if let Some(g) = groups.iter_mut().find(|(d, _)| *d == dir) {
+            g.1.push(i);
+        } else {
+            groups.push((dir, vec![i]));
+        }
+    }
+    let mut tree = col().w(tree_w).gap(3.0);
+    if files.is_empty() {
+        tree = tree.child(caption("no research files found", t));
+    }
+    for (dir, indices) in &groups {
+        tree = tree.child(caption(&format!("{dir}/"), t));
+        for &i in indices {
+            let path = files[i].clone();
+            let name = path.split_once('/').map_or(path.as_str(), |(_, n)| n);
+            let selected = s.research_selected == path;
+            let label = lc(&format!("open {path}"));
+            tree = tree.child(action::<S>(
+                row()
+                    .key(format!("research-file-{i}"))
+                    .role("button")
+                    .label(label)
+                    .w_full()
+                    .h(22.0)
+                    .px(6.0)
+                    .radius(5.0)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .fill(if selected { t.surface_active } else { t.surface_alt })
+                    .border(1.0, if selected { t.border_focus } else { t.border })
+                    .hover(t.surface_hover)
+                    .child(text(lc(name)).font(FONT_MONO).color(t.ink).truncate()),
+                move |st| st.open_research_file(path.clone()),
+            ));
+        }
+    }
+
+    // Sanitized read-only text viewer (the shell reads + sanitizes; the view only renders).
+    let mut viewer = col().grow(1.0).min_w(0.0).gap(2.0);
+    let heading = if s.research_selected.is_empty() {
+        "select a file to read".to_owned()
+    } else {
+        s.research_selected.clone()
+    };
+    viewer = viewer.child(caption(&heading, t));
+    if s.research_text.is_empty() {
+        viewer = viewer.child(caption("empty viewer", t));
+    } else {
+        let lines: Vec<&str> = s.research_text.lines().collect();
+        for line in lines.iter().take(RESEARCH_LINES_MAX) {
+            viewer = viewer.child(
+                text(lc(line))
+                    .font(FONT_MONO)
+                    .color(t.ink_secondary)
+                    .wrap(),
+            );
+        }
+        if lines.len() > RESEARCH_LINES_MAX {
+            viewer = viewer.child(caption(
+                &format!("showing first {RESEARCH_LINES_MAX} lines"),
+                t,
+            ));
+        }
+    }
+
+    row().w_full().gap(12.0).child(tree).child(viewer)
+}
+
 // ---------------------------------------------------------------- Floating Panel Chrome
 
 fn build_floating_panel<S: UiHostState>(
@@ -1756,6 +2337,9 @@ fn build_floating_panel<S: UiHostState>(
         PanelKind::Sandbox => panel_sandbox::<S>(s, inner_w, t),
         PanelKind::Events => panel_events::<S>(s, inner_w, t),
         PanelKind::View => panel_view::<S>(s, inner_w, t),
+        PanelKind::Train => panel_train::<S>(s, inner_w, t),
+        PanelKind::Eval => panel_eval::<S>(s, inner_w, t),
+        PanelKind::Research => panel_research::<S>(s, inner_w, t),
     };
 
     let scrollable_body = col()

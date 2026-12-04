@@ -10,20 +10,22 @@ pub mod tokens;
 pub mod view;
 
 pub use host::{
-    DesktopShell, build_desktop_app, coalesce_intents, default_layout_path, load_layout,
-    run_desktop_ui, save_headless_3d_snapshot, save_layout, write_png,
+    DesktopShell, JobOptionsHandle, build_desktop_app, coalesce_intents, default_layout_path,
+    load_layout, run_desktop_ui, run_desktop_ui_with_job_options, save_headless_3d_snapshot,
+    save_layout, write_png,
 };
 pub use state::{
     CAMERA_FOV_DEFAULT, CAMERA_FOV_RANGE, EVENT_FILTER_ALL, FloatingPanel, LeagueSort,
     ORBIT_DIST_RANGE, PanelKind, PanelLayout, PopulationSort, ThriveUiState, UiLayout,
 };
 pub use telemetry::{
-    ArenaTelemetry, BallLaunch, BoundedLatestSlot, CarTelemetry, ChoiceTelemetry, ControlPolicy,
-    DEFAULT_GRAVITY_Z, DriveReading, EntityAttention, GRAVITY_RANGE, InspectorCameraMode,
-    KillSwitchEntry, LeagueBotEntry, LeagueTelemetry, MindSummary, MindTelemetry,
-    MotorProfileMode, PlantedTrap, PopulationTelemetry, SPEED_RANGE, SandboxTelemetry,
-    SimEventEntry, SimEventKind, StickTrace, SystemTelemetry, TeamFormat, UiIntent,
-    UiIntentQueue, UiSnapshot,
+    ArenaTelemetry, BallLaunch, BoundedLatestSlot, CarTelemetry, CheckpointEntry, ChoiceTelemetry,
+    ControlPolicy, DEFAULT_GRAVITY_Z, DriveReading, EntityAttention, EvalSuite, GRAVITY_RANGE,
+    GateReport, InspectorCameraMode, JobKind, JobOptionKind, JobOptionSpec, JobPhase, JobRecord,
+    JobsTelemetry, KillSwitchEntry, LeagueBotEntry, LeagueTelemetry, MindSummary, MindTelemetry,
+    MotorProfileMode, PlantedTrap, PopulationTelemetry, ResearchTelemetry, SPEED_RANGE,
+    SandboxTelemetry, SimEventEntry, SimEventKind, StickTrace, SystemTelemetry, TeamFormat,
+    UiIntent, UiIntentQueue, UiSnapshot,
 };
 pub use tokens::{
     FONT_BODY, FONT_LABEL, FONT_MICRO, FONT_MONO, FONT_PANEL, FONT_STAT, MIN_H, MIN_W, MonoTheme,

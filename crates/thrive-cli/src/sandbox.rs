@@ -7,8 +7,10 @@
 //! through [`BrainPolicy`] so this module stays testable without CUDA.
 
 use crate::gpu_pipeline::world_to_render_scene;
+use crate::jobs::JobRunner;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use thrive_math::{SplitMix64, Vec3};
 use thrive_sim::{CarControls, EventSimWorld, MatchPhase, SimOutcomeEvent, Team};
 use thrive_ui::{
@@ -57,6 +59,8 @@ pub struct Sandbox {
     pub checkpoint_sha256: Option<String>,
     /// Physics steps executed since start (for rate readouts).
     pub steps_total: u64,
+    /// Unified ML job runner (injected by `cmd::ui`; `None` in CPU-only tests).
+    jobs: Option<Arc<JobRunner>>,
     brain: Option<Box<dyn BrainPolicy>>,
     pending_steps: usize,
     accumulator: f64,
@@ -92,6 +96,7 @@ impl Sandbox {
             checkpoint,
             checkpoint_sha256: None,
             steps_total: 0,
+            jobs: None,
             brain,
             pending_steps: 0,
             accumulator: 0.0,
@@ -109,6 +114,12 @@ impl Sandbox {
 
     pub fn brain_available(&self) -> bool {
         self.brain.is_some()
+    }
+
+    /// Injects the unified ML job runner so training / dusk / bridge / trap intents
+    /// drive real `thrive` subprocesses instead of logging honest no-ops.
+    pub fn attach_jobs(&mut self, runner: Arc<JobRunner>) {
+        self.jobs = Some(runner);
     }
 
     #[cfg(test)]
@@ -278,33 +289,127 @@ impl Sandbox {
             UiIntent::SelectMind(i) => self.selected_mind = i,
             UiIntent::SelectPlantedTrap(t) => {
                 self.active_trap = t;
-                self.log(
-                    SimEventKind::Control,
-                    format!("trap {t:?} selected (display only: no trap backend in the sandbox)"),
-                );
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::SelectPlantedTrap(t));
+                    if t == PlantedTrap::None {
+                        self.log(SimEventKind::Control, "trap none: canonical play");
+                    } else {
+                        self.log(
+                            SimEventKind::Control,
+                            format!("trap {} armed: eval-t3-t4 job requested", t.label()),
+                        );
+                    }
+                } else {
+                    self.log(
+                        SimEventKind::Control,
+                        format!("trap {t:?} selected (display only: no trap backend in the sandbox)"),
+                    );
+                }
             }
             UiIntent::SaveAndVerifyCheckpoint => self.verify_checkpoint(),
             UiIntent::SetTraining(on) => {
-                if on {
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::SetTraining(on));
+                    self.log(
+                        SimEventKind::Control,
+                        if on { "training job start requested" } else { "training job stop requested" },
+                    );
+                } else if on {
                     self.log(
                         SimEventKind::Control,
                         "training is not run by thrive ui: start thrive train (telemetry shows here)",
                     );
                 }
             }
-            UiIntent::TriggerDusk => {
-                self.log(SimEventKind::Control, "dusk needs the trainer: not available in the sandbox");
+            UiIntent::TriggerDusk | UiIntent::RunDusk => {
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::RunDusk);
+                    self.log(
+                        SimEventKind::Control,
+                        "dusk consolidation requested (gpu-train iter 1 dusk-every 1)",
+                    );
+                } else {
+                    self.log(SimEventKind::Control, "dusk needs the trainer: not available in the sandbox");
+                }
             }
             UiIntent::SetRlBotBridge(on) => {
-                if on {
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::SetRlBotBridge(on));
+                    self.log(
+                        SimEventKind::Control,
+                        if on {
+                            "rlbot bridge: thrive play job requested"
+                        } else {
+                            "rlbot bridge: play job stop requested"
+                        },
+                    );
+                } else if on {
                     self.log(SimEventKind::Control, "rlbot bridge not implemented by thrive ui");
                 }
+            }
+            // ---- unified ML / research job controls (drained into the job runner) ----
+            UiIntent::SelectJob(kind) => {
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::SelectJob(kind));
+                }
+                self.log(SimEventKind::Control, format!("job selected: {}", kind.label()));
+            }
+            UiIntent::StartJob => {
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::StartJob);
+                    self.log(SimEventKind::Control, "job start requested");
+                } else {
+                    self.log(SimEventKind::Control, "no job runner on this host");
+                }
+            }
+            UiIntent::StopJob => {
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::StopJob);
+                    self.log(SimEventKind::Control, "job stop requested");
+                } else {
+                    self.log(SimEventKind::Control, "no job runner on this host");
+                }
+            }
+            UiIntent::RunEval(suite) => {
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::RunEval(suite));
+                    self.log(
+                        SimEventKind::Control,
+                        format!("eval suite requested: {} ({})", suite.label(), suite.job_kind().label()),
+                    );
+                } else {
+                    self.log(SimEventKind::Control, "no job runner on this host");
+                }
+            }
+            UiIntent::RunEscapeTests => {
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::RunEscapeTests);
+                    self.log(SimEventKind::Control, "safe corpus audit requested (g0-audit)");
+                } else {
+                    self.log(SimEventKind::Control, "no job runner on this host");
+                }
+            }
+            UiIntent::SelectCheckpoint(path) => {
+                if let Some(runner) = &self.jobs {
+                    runner.apply_intent(&UiIntent::SelectCheckpoint(path.clone()));
+                }
+                // The selected checkpoint becomes the sha-256 verify target; the sandbox
+                // brain itself stays as launched (no GPU hot-swap on the host thread).
+                self.checkpoint = Some(PathBuf::from(&path));
+                self.checkpoint_sha256 = None;
+                self.log(
+                    SimEventKind::Control,
+                    format!("checkpoint selected: {path} (jobs + verify target)"),
+                );
             }
             // Presentation-only: the UI owns these; nothing to simulate.
             UiIntent::SetMonochrome3d(_)
             | UiIntent::SetCameraMode(_)
             | UiIntent::SetOverlays { .. }
-            | UiIntent::CaptureViewport => {}
+            | UiIntent::CaptureViewport
+            // Shell-local: consumed by the desktop shell, counted here for the handshake.
+            | UiIntent::SetJobOption { .. }
+            | UiIntent::OpenResearchFile(_) => {}
         }
     }
 

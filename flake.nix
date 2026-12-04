@@ -121,7 +121,7 @@
 
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "thrive";
-        version = "0.1.0";
+        version = "1.0.0";
         src = self.thriveSrc;
         cargoDeps = self.thriveCargoDeps;
         nativeBuildInputs = [ pkgs.makeWrapper pkgs.pkg-config ];

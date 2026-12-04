@@ -11,6 +11,7 @@ use crate::view::{UiHostState, view_for_state};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rune::{App, AppSpec, Cx, El, KeyEvent, Titlebar, Tx};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +22,15 @@ struct PendingLaunch {
     intents: Arc<UiIntentQueue>,
     enable_renderer: bool,
     layout_path: Option<PathBuf>,
+    job_options: Option<Arc<Mutex<BTreeMap<String, String>>>>,
 }
+
+/// Shared edited job options: the shell mirrors shell-local `SetJobOption` intents here;
+/// the `thrive-cli` job runner reads them when `StartJob` spawns the subprocess.
+pub type JobOptionsHandle = Arc<Mutex<BTreeMap<String, String>>>;
+
+/// Largest research file text kept for the viewer (bytes).
+const RESEARCH_TEXT_CAP: usize = 256 * 1024;
 
 /// Debounce between the last layout change and the write to disk.
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
@@ -91,6 +100,9 @@ fn init_desktop_shell() -> DesktopShell {
         if let Some(path) = cfg.layout_path {
             shell.enable_layout_persistence(path);
         }
+        if let Some(handle) = cfg.job_options {
+            shell.set_job_options_handle(handle);
+        }
         shell
     } else {
         DesktopShell::new(
@@ -114,6 +126,9 @@ pub struct DesktopShell {
     saved_layout: Option<UiLayout>,
     layout_changed_at: Option<Instant>,
     capture_dir: PathBuf,
+    job_options: Option<JobOptionsHandle>,
+    /// Root the shell-local research reader resolves relative paths against.
+    research_root: PathBuf,
 }
 
 impl UiHostState for DesktopShell {
@@ -167,7 +182,19 @@ impl DesktopShell {
             saved_layout: None,
             layout_changed_at: None,
             capture_dir: PathBuf::from("results/ui_snapshots"),
+            job_options: None,
+            research_root: PathBuf::from("."),
         }
+    }
+
+    /// Shared options handle the job runner reads at `StartJob` (see `JobOptionsHandle`).
+    pub fn set_job_options_handle(&mut self, handle: JobOptionsHandle) {
+        self.job_options = Some(handle);
+    }
+
+    /// Root for the shell-local research reader (default: the working directory).
+    pub fn set_research_root(&mut self, root: PathBuf) {
+        self.research_root = root;
     }
 
     /// Loads the persisted layout from `path` (if any) and saves later changes there.
@@ -253,6 +280,38 @@ impl DesktopShell {
         self.render_dirty = true;
     }
 
+    /// Shell-local research reader: validates the path against the read-only roots,
+    /// refuses symlinks, reads at most `RESEARCH_TEXT_CAP` bytes, and strips ANSI /
+    /// control sequences before the text reaches the pure view.
+    fn open_research_file(&mut self, path: &str) {
+        self.ui.research_selected = path.to_owned();
+        if !safe_research_path(path) {
+            self.ui.research_text =
+                "refused: research reader only opens literature/, research/, spec/, results/*.md"
+                    .into();
+            return;
+        }
+        let full = self.research_root.join(path);
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(err) => {
+                self.ui.research_text = format!("unreadable: {err}");
+                return;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            self.ui.research_text = "refused: not a regular file (symlinks are not followed)".into();
+            return;
+        }
+        match std::fs::read(&full) {
+            Ok(bytes) => {
+                let capped = &bytes[..bytes.len().min(RESEARCH_TEXT_CAP)];
+                self.ui.research_text = sanitize_research_text(&String::from_utf8_lossy(capped));
+            }
+            Err(err) => self.ui.research_text = format!("unreadable: {err}"),
+        }
+    }
+
     /// Synchronizes latest snapshot, flushes intents, and streams a 3D frame into `rune::Pixels`.
     pub fn poll_step(&mut self) -> bool {
         let mut changed = false;
@@ -268,8 +327,17 @@ impl DesktopShell {
             let (local, forward): (Vec<_>, Vec<_>) =
                 drained.into_iter().partition(UiIntent::is_shell_local);
             for intent in local {
-                if intent == UiIntent::CaptureViewport {
-                    self.capture_viewport();
+                match intent {
+                    UiIntent::CaptureViewport => self.capture_viewport(),
+                    UiIntent::SetJobOption { key, value } => {
+                        // UI-local until StartJob: mirror into the shared handle the
+                        // job runner reads when it spawns the subprocess.
+                        if let Some(handle) = &self.job_options {
+                            handle.lock().insert(key, value);
+                        }
+                    }
+                    UiIntent::OpenResearchFile(path) => self.open_research_file(&path),
+                    _ => {}
                 }
             }
             let forward = coalesce_intents(forward);
@@ -316,6 +384,67 @@ impl DesktopShell {
     }
 }
 
+/// Read-only research roots: relative paths only, no `..`, no symlinks (checked by the
+/// caller), `results/` limited to top-level `*.md` gate reports.
+fn safe_research_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+        return false;
+    }
+    if path.split('/').any(|c| c == ".." || c.is_empty()) {
+        return false;
+    }
+    path.starts_with("literature/")
+        || path.starts_with("research/")
+        || path.starts_with("spec/")
+        || (path.starts_with("results/")
+            && path.ends_with(".md")
+            && !path["results/".len()..].contains('/'))
+}
+
+/// Strips ANSI CSI/OSC escape sequences and C0/C1 control characters (keeping `\n` / `\t`),
+/// capping the output at `RESEARCH_TEXT_CAP` bytes. The view additionally lowercases via `lc`.
+fn sanitize_research_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(RESEARCH_TEXT_CAP));
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                let next = chars.peek().copied();
+                match next {
+                    Some('[') => {
+                        chars.next();
+                        for n in chars.by_ref() {
+                            if ('\u{40}'..='\u{7e}').contains(&n) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        let mut prev_esc = false;
+                        for n in chars.by_ref() {
+                            if n == '\u{7}' || (prev_esc && n == '\\') {
+                                break;
+                            }
+                            prev_esc = n == '\u{1b}';
+                        }
+                    }
+                    _ => {
+                        chars.next();
+                    }
+                }
+            }
+            '\n' | '\t' => out.push(c),
+            c if (c as u32) < 0x20 || ((c as u32) >= 0x7f && (c as u32) <= 0x9f) => {}
+            c => out.push(c),
+        }
+        if out.len() >= RESEARCH_TEXT_CAP {
+            break;
+        }
+    }
+    out
+}
+
 fn render_shell(shell: &DesktopShell, _cx: &mut Cx<DesktopShell>) -> El {
     view_for_state::<DesktopShell>(&shell.ui)
 }
@@ -351,6 +480,7 @@ pub fn build_desktop_app(
         intents,
         enable_renderer,
         layout_path: None,
+        job_options: None,
     });
     let spec = AppSpec {
         min_size: Some((MIN_W, MIN_H)),
@@ -365,6 +495,8 @@ pub fn build_desktop_app(
             ("dusk", |s: &mut DesktopShell| s.ui = ThriveUiState::named_scene("dusk")),
             ("workspace", |s: &mut DesktopShell| s.ui = ThriveUiState::named_scene("workspace")),
             ("minimized", |s: &mut DesktopShell| s.ui = ThriveUiState::named_scene("minimized")),
+            ("ml", |s: &mut DesktopShell| s.ui = ThriveUiState::named_scene("ml")),
+            ("research", |s: &mut DesktopShell| s.ui = ThriveUiState::named_scene("research")),
         ],
         ..AppSpec::new(
             "thrive",
@@ -384,6 +516,23 @@ pub fn run_desktop_ui(
     let app = build_desktop_app(telemetry, intents, true);
     if let Some(cfg) = PENDING_LAUNCH.lock().as_mut() {
         cfg.layout_path = default_layout_path();
+    }
+    app.run();
+    Ok(())
+}
+
+/// Same as [`run_desktop_ui`], plus the shared job-options handle: shell-local
+/// `SetJobOption` edits are mirrored there so the `thrive-cli` job runner can read
+/// them when `StartJob` spawns the selected subprocess.
+pub fn run_desktop_ui_with_job_options(
+    telemetry: Arc<BoundedLatestSlot<UiSnapshot>>,
+    intents: Arc<UiIntentQueue>,
+    job_options: JobOptionsHandle,
+) -> Result<()> {
+    let app = build_desktop_app(telemetry, intents, true);
+    if let Some(cfg) = PENDING_LAUNCH.lock().as_mut() {
+        cfg.layout_path = default_layout_path();
+        cfg.job_options = Some(job_options);
     }
     app.run();
     Ok(())

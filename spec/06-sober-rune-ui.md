@@ -105,3 +105,46 @@ Reuses [`despair-render/src/gpu.rs`](file:///home/yes/rlrust/crates/despair-rend
   3. **Entity Attention Rays:** Line opacity proportional to top-head entity cross-attention weight from `thrive-brain`.
 - **Zero-Alloc Staging Readback (`< 0.6 ms`):** Double-buffered `MAP_READ | COPY_DST` staging ring + O(1) `Vec<u8>` ownership swap into `rune::Pixels` (`SurfaceFit::Fill`, capped at `1280×720`, `0 MiB` VRAM when running `thrive-cli` headless!).
 - **Deterministic Headless Snapshot Tests (`thrive-ui/src/tests.rs`):** Renders 8 named scenes (`dark`, `light`, `empty`, `training`, `veto`, `dusk`, `workspace`, `minimized`) to PNG via headless Vulkan, verifying zero-chroma pixels, lowercase text, zero middle-dots, zero panel overlap, drag clamping, dock auto-hide, and `Super+Alt+Arrow` workspace carry.
+
+---
+
+## 5. Unified UI Extension (12 Panels + Subprocess Job Runner)
+
+> Additive extension honoring the same laws. The original six-panel table in §3.2 is the
+> historical core; the live implementation grew to nine panels (`sandbox`, `events`, `view`
+> for the live sandbox host) and now to **twelve** with the unified-UI contract
+> (`/home/yes/ui-unified-contract.md`): the whole ML / research / eval / play surface is
+> drivable from the one UI.
+
+### 5.1 New Panels (same chrome, same widget kit)
+
+| Panel | Workspace | Default rect (1280×760) | Contents |
+|---|---|---|---|
+| `train` | `4` "ml" (idx 3) | `(16, 56, 616, 688)` | Job selector chips (all 10 CLI subcommands), lifecycle card (phase / step / loss / pid + progress meter), start/stop transport, editable hyperparameters (sliders + choice chips, UI-local until `StartJob`), checkpoint list (`SelectCheckpoint`) |
+| `eval` | `4` "ml" (idx 3) | `(648, 56, 616, 688)` | Suite launcher (`bringup`, `g0-audit`, `calibrate-corpus`, `eval-t3-t4`, `verify-g1`, `graduate`), safe-corpus audit + dusk chips, checkpoint + seeds options, finished-job history with outcome badges, `results/G*.md` gate badges |
+| `research` | `5` "research" (idx 4) | `(16, 56, 1248, 688)` | Read-only file tree (`literature/`, `research/`, `spec/`, `results/*.md`) + sanitized lowercase text viewer (shell-local read; symlinks / traversal refused) |
+
+The first nine panels keep their **exact** original default rects; workspaces 1–3 are
+untouched. New intents (additive, all 23 originals kept): `SelectJob`, `StartJob`, `StopJob`,
+`SetJobOption` (shell-local), `RunEval`, `RunDusk`, `RunEscapeTests`, `SelectCheckpoint`,
+`OpenResearchFile` (shell-local).
+
+### 5.2 Job Runner Laws (`thrive-cli/src/jobs.rs`, option B: zero trainer changes)
+
+1. **One GPU job at a time:** further starts queue (bounded, 8); cancel kills the child;
+   the next queued job auto-starts after a finish/cancel.
+2. **KS-2 VRAM gate:** `nvidia-smi` free-VRAM check before every start; refusal emits a
+   visible `guard` event naming the shortfall.
+3. **Honest telemetry:** stdout/stderr lines flow into the bounded event ring; progress
+   parses `iter N/M` / `chunk N/M` / `loss=` lines; `results/live_telemetry.json` is
+   mtime-polled with the same `TelemetryFile` pattern as `cmd::ui`. Job lifecycle
+   (`idle / running / done / failed / cancelled`) surfaces in the train/eval panels, the
+   system stage, and events. No optimistic fakes: `rlbot_v5_connected` reflects the real
+   `thrive play` child; `training_active` reflects real training-family jobs.
+4. **LIVE top bar:** `btn-train` → `StartJob`/`StopJob`, `btn-dusk` → `RunDusk`
+   (a real `gpu-train --iterations 1 --dusk-every 1` consolidation pass), trap chips arm
+   `eval-t3-t4`, `btn-rlbot-bridge` launches/stops the `play` bridge job (or refuses with
+   a reason when no checkpoint is selected).
+5. **Purity unchanged:** `#![forbid(unsafe_code)]`, view/state/tokens zero-I/O; all
+   process/fs/GPU contact lives in `jobs.rs` + the host. Disabled chips never act; the
+   ergonomics audit covers all five workspaces.

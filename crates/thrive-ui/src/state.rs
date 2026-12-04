@@ -1,21 +1,24 @@
 #![forbid(unsafe_code)]
 
-//! Pure UI state for `thrive-ui`: nine floatable, draggable, resizable, minimizable panels,
-//! dynamic `Super+Alt+Arrow` workspaces, viewport clamping + Escape drag rollback,
-//! zero-alloc 3D `rune::Pixels` swap, live camera rig (follow / orbit / zoom / fov),
-//! persistent layout and intent emission.
+//! Pure UI state for `thrive-ui`: twelve floatable, draggable, resizable, minimizable
+//! panels (the original nine + `train`, `eval`, `research`), dynamic `Super+Alt+Arrow`
+//! workspaces, viewport clamping + Escape drag rollback, zero-alloc 3D `rune::Pixels`
+//! swap, live camera rig (follow / orbit / zoom / fov), persistent layout and intent
+//! emission.
 
 use crate::telemetry::{
-    BallLaunch, ControlPolicy, InspectorCameraMode, MotorProfileMode, PlantedTrap, SPEED_RANGE,
-    GRAVITY_RANGE, SimEventKind, TeamFormat, UiIntent, UiSnapshot,
+    BallLaunch, ControlPolicy, EvalSuite, InspectorCameraMode, JobKind, MotorProfileMode,
+    PlantedTrap, SPEED_RANGE, GRAVITY_RANGE, SimEventKind, TeamFormat, UiIntent, UiSnapshot,
 };
 use crate::tokens::{MIN_H, MIN_W, TOP_BAR_H, VIEWPORT_H, VIEWPORT_W};
 use rune::{Key, KeyEvent, Pixels};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thrive_math::Vec3;
 use thrive_render::{AttentionRay, FovFrustumSnapshot, RenderSceneSnapshot};
 
-/// The nine exact lowercase floating panels (`spec/06-sober-rune-ui.md §3.2` + sandbox tools).
+/// The twelve exact lowercase floating panels (`spec/06-sober-rune-ui.md §3.2` + sandbox
+/// tools + the unified ML / research panels `train`, `eval`, `research`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PanelKind {
@@ -28,10 +31,13 @@ pub enum PanelKind {
     Sandbox,
     Events,
     View,
+    Train,
+    Eval,
+    Research,
 }
 
 impl PanelKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::Arena,
         Self::Choice,
         Self::Population,
@@ -41,6 +47,9 @@ impl PanelKind {
         Self::Sandbox,
         Self::Events,
         Self::View,
+        Self::Train,
+        Self::Eval,
+        Self::Research,
     ];
 
     /// Exact lowercase panel title (single word, zero meta).
@@ -55,6 +64,9 @@ impl PanelKind {
             Self::Sandbox => "sandbox",
             Self::Events => "events",
             Self::View => "view",
+            Self::Train => "train",
+            Self::Eval => "eval",
+            Self::Research => "research",
         }
     }
 
@@ -69,6 +81,9 @@ impl PanelKind {
             Self::Sandbox => "panel-sandbox",
             Self::Events => "panel-events",
             Self::View => "panel-view",
+            Self::Train => "panel-train",
+            Self::Eval => "panel-eval",
+            Self::Research => "panel-research",
         }
     }
 }
@@ -209,7 +224,7 @@ impl Default for UiLayout {
             version: 1,
             dark: true,
             monochrome_3d: true,
-            workspace_count: 3,
+            workspace_count: 5,
             active_workspace: 0,
             panels: Vec::new(),
             camera_mode: InspectorCameraMode::BallCam,
@@ -263,6 +278,17 @@ pub struct ThriveUiState {
     pub league_tier: Option<String>,
     pub event_filter: u8,
 
+    // ---- unified ML / research controls (UI-owned until StartJob) ----
+    /// Job the train panel targets (`btn-train` starts / stops it).
+    pub selected_job: JobKind,
+    /// Edited hyperparameters / flags (shell-local until `StartJob`).
+    pub job_options: BTreeMap<String, String>,
+    /// Last eval suite launched from the eval panel.
+    pub selected_suite: EvalSuite,
+    /// Research viewer selection + sanitized text (shell-local file read).
+    pub research_selected: String,
+    pub research_text: String,
+
     /// Intents the shell successfully handed to the host queue (see `SandboxTelemetry::intents_applied`).
     pub intents_forwarded: u64,
     /// Last capture / layout status line shown in the `view` panel.
@@ -290,6 +316,11 @@ impl ThriveUiState {
     ///   center stadium viewport with zero pairwise overlap.
     /// - Workspace `2` (idx `1`): `league` (left) and `system` (right) with zero overlap.
     /// - Workspace `3` (idx `2`): `sandbox`, `events` and `view` side by side, zero overlap.
+    /// - Workspace `4` (idx `3`, "ml"): `train` (left) and `eval` (right), zero overlap.
+    /// - Workspace `5` (idx `4`, "research"): the full-width `research` reader.
+    ///
+    /// The first nine rects are frozen: they are the reference layout shared with the
+    /// unified-UI contract and asserted verbatim by the law tests.
     pub fn default_panels() -> Vec<FloatingPanel> {
         vec![
             FloatingPanel::new(PanelKind::Arena, 0, (16.0, 56.0, 316.0, 334.0), 1),
@@ -301,6 +332,9 @@ impl ThriveUiState {
             FloatingPanel::new(PanelKind::Sandbox, 2, (16.0, 56.0, 316.0, 688.0), 7),
             FloatingPanel::new(PanelKind::Events, 2, (948.0, 56.0, 316.0, 420.0), 8),
             FloatingPanel::new(PanelKind::View, 2, (948.0, 488.0, 316.0, 256.0), 9),
+            FloatingPanel::new(PanelKind::Train, 3, (16.0, 56.0, 616.0, 688.0), 10),
+            FloatingPanel::new(PanelKind::Eval, 3, (648.0, 56.0, 616.0, 688.0), 11),
+            FloatingPanel::new(PanelKind::Research, 4, (16.0, 56.0, 1248.0, 688.0), 12),
         ]
     }
 
@@ -321,11 +355,11 @@ impl ThriveUiState {
             dusk_active,
             motor_profile,
             monochrome_3d,
-            workspaces: vec![1, 2, 3],
+            workspaces: vec![1, 2, 3, 4, 5],
             active_workspace: 0,
             panels: Self::default_panels(),
             focused_panel: PanelKind::Arena,
-            next_z: 10,
+            next_z: 13,
             viewport_w: VIEWPORT_W,
             viewport_h: VIEWPORT_H,
             follow_car: 0,
@@ -339,6 +373,11 @@ impl ThriveUiState {
             league_sort: LeagueSort::Elo,
             league_tier: None,
             event_filter: EVENT_FILTER_ALL,
+            selected_job: JobKind::default(),
+            job_options: BTreeMap::new(),
+            selected_suite: EvalSuite::default(),
+            research_selected: String::new(),
+            research_text: String::new(),
             intents_forwarded: 0,
             status_note: String::new(),
             snapshot,
@@ -350,8 +389,9 @@ impl ThriveUiState {
         }
     }
 
-    /// Named scene state builders matching the 8 required test/snapshot scenes:
-    /// `dark`, `light`, `empty`, `training`, `veto`, `dusk`, `workspace`, `minimized`.
+    /// Named scene state builders matching the 8 required test/snapshot scenes
+    /// (`dark`, `light`, `empty`, `training`, `veto`, `dusk`, `workspace`, `minimized`)
+    /// plus the unified-UI scenes `ml` (workspace 4) and `research` (workspace 5).
     pub fn named_scene(name: &str) -> Self {
         match name {
             "dark" | "training" => Self::from_snapshot(UiSnapshot::training()),
@@ -375,6 +415,21 @@ impl ThriveUiState {
                 s.toggle_minimize(PanelKind::Choice);
                 s.toggle_minimize(PanelKind::Mind);
                 s.snapshot.arena.scene.camera.eye = Vec3::new(-1200.0, -2850.0, 860.0);
+                s
+            }
+            "ml" => {
+                let mut s = Self::from_snapshot(UiSnapshot::training());
+                s.switch_workspace(3);
+                s
+            }
+            "research" => {
+                let mut s = Self::from_snapshot(UiSnapshot::training());
+                s.switch_workspace(4);
+                s.research_selected = "spec/06-sober-rune-ui.md".into();
+                s.research_text = "# spec 06 — sober monochrome lowercase oklab rune ui\n\n\
+                     every panel floats over the open monochrome canvas.\n\
+                     zero chroma, zero chrome, zero middle-dots.\n"
+                    .into();
                 s
             }
             _ => Self::from_snapshot(UiSnapshot::training()),
@@ -709,13 +764,19 @@ impl ThriveUiState {
 
     // ---- Top-bar & panel control mutators (update local UI state + push host intent) ----
 
+    /// `btn-train`: starts / stops the selected training job in the live host's job
+    /// runner (LIVE). The local flag stays optimistic until the host reports back.
     pub fn toggle_training(&mut self) {
         self.training_active = !self.training_active;
         self.snapshot.training_active = self.training_active;
-        let active = self.training_active;
-        self.emit_intent(UiIntent::SetTraining(active));
+        if self.training_active {
+            self.emit_intent(UiIntent::StartJob);
+        } else {
+            self.emit_intent(UiIntent::StopJob);
+        }
     }
 
+    /// `btn-dusk`: requests a real dusk consolidation job (LIVE).
     pub fn trigger_dusk(&mut self) {
         self.dusk_active = !self.dusk_active;
         self.snapshot.mind.dusk_active = self.dusk_active;
@@ -724,7 +785,7 @@ impl ThriveUiState {
         } else {
             self.snapshot.mind.dusk_phase = "awake".into();
         }
-        self.emit_intent(UiIntent::TriggerDusk);
+        self.emit_intent(UiIntent::RunDusk);
     }
 
     pub fn toggle_motor_profile(&mut self) {
@@ -852,6 +913,65 @@ impl ThriveUiState {
         self.emit_intent(UiIntent::SaveAndVerifyCheckpoint);
     }
 
+    // ---- unified ML / research job controls ----
+
+    /// Picks which CLI job the train panel (and `btn-train`) targets.
+    pub fn select_job(&mut self, kind: JobKind) {
+        self.selected_job = kind;
+        self.emit_intent(UiIntent::SelectJob(kind));
+    }
+
+    /// Launches the selected job with the current options (the host queues it when
+    /// another job holds the GPU, or refuses it with a visible event).
+    pub fn start_job(&mut self) {
+        self.emit_intent(UiIntent::StartJob);
+    }
+
+    /// Cancels the running job (kill child) / clears the queue.
+    pub fn stop_job(&mut self) {
+        self.emit_intent(UiIntent::StopJob);
+    }
+
+    /// Edits one hyperparameter / flag. UI-local until `StartJob`; the shell mirrors it
+    /// into the shared options handle the job runner reads at spawn time.
+    pub fn set_job_option(&mut self, key: &str, value: String) {
+        if self.job_options.get(key) == Some(&value) {
+            return;
+        }
+        self.job_options.insert(key.to_owned(), value.clone());
+        self.emit_intent(UiIntent::SetJobOption { key: key.to_owned(), value });
+    }
+
+    /// Launches a research / eval suite (LIVE).
+    pub fn run_eval(&mut self, suite: EvalSuite) {
+        self.selected_suite = suite;
+        self.emit_intent(UiIntent::RunEval(suite));
+    }
+
+    /// Requests dusk consolidation (LIVE; same backend as `btn-dusk`).
+    pub fn run_dusk(&mut self) {
+        self.emit_intent(UiIntent::RunDusk);
+    }
+
+    /// thrive: the g0-audit safe-corpus suite (LIVE).
+    pub fn run_escape_tests(&mut self) {
+        self.emit_intent(UiIntent::RunEscapeTests);
+    }
+
+    /// Selects the checkpoint used by eval / play / resume jobs and the sha-256 verify
+    /// target. The sandbox brain itself stays as launched (documented host behavior).
+    pub fn select_checkpoint(&mut self, path: String) {
+        self.set_job_option("checkpoint", path.clone());
+        self.set_job_option("resume", path.clone());
+        self.emit_intent(UiIntent::SelectCheckpoint(path));
+    }
+
+    /// Research viewer selection (shell-local: the desktop shell reads + sanitizes the file).
+    pub fn open_research_file(&mut self, path: String) {
+        self.research_selected = path.clone();
+        self.emit_intent(UiIntent::OpenResearchFile(path));
+    }
+
     // ---- sandbox simulation controls ----
 
     pub fn toggle_sim_paused(&mut self) {
@@ -935,7 +1055,8 @@ impl ThriveUiState {
     }
 
     pub fn reset_layout(&mut self) {
-        let keep_ws = self.workspaces.len().max(3);
+        // The default layout spans 5 workspaces (live / analytics / sandbox / ml / research).
+        let keep_ws = self.workspaces.len().max(5);
         self.panels = Self::default_panels();
         self.workspaces = (1..=keep_ws).collect();
         self.next_z = 10;
@@ -1154,7 +1275,20 @@ impl ThriveUiState {
         self.dark = layout.dark;
         self.monochrome_3d = layout.monochrome_3d;
         let max_ws_used = layout.panels.iter().map(|p| p.workspace).max().unwrap_or(0);
-        let count = layout.workspace_count.max(max_ws_used + 1).clamp(1, 9);
+        // Panels absent from an older persisted layout keep their default workspace
+        // (e.g. the ml / research panels added after a 3-workspace layout was saved):
+        // make sure those workspaces exist so every panel stays reachable.
+        let missing_max_ws = Self::default_panels()
+            .iter()
+            .filter(|d| !layout.panels.iter().any(|pl| pl.kind == d.kind))
+            .map(|d| d.workspace)
+            .max()
+            .unwrap_or(0);
+        let count = layout
+            .workspace_count
+            .max(max_ws_used + 1)
+            .max(missing_max_ws + 1)
+            .clamp(1, 9);
         self.workspaces = (1..=count).collect();
         for pl in &layout.panels {
             if pl.workspace >= count {
