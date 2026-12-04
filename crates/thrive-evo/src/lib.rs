@@ -364,8 +364,7 @@ mod tests {
             }
         }
         println!(
-            "[GPU-Obs Parity] max_cpu_gpu_diff={:.3e} (at {:?}) | 4-way KS-5 GPU max_diff={:.3e}",
-            worst_cpu_gpu, worst_slot, worst_ks5
+            "[GPU-Obs Parity] max_cpu_gpu_diff={worst_cpu_gpu:.3e} (at {worst_slot:?}) | 4-way KS-5 GPU max_diff={worst_ks5:.3e}"
         );
         assert!(
             worst_cpu_gpu < 5e-4,
@@ -462,8 +461,7 @@ mod tests {
         let phys_ticks_s = (n_steps * n_agents * 8) as f64 / wall;
         let vram_mib = (sim.vram_allocated_bytes + vm_elite.vram_allocated_bytes) as f64 / (1024.0 * 1024.0);
         println!(
-            "[GPU E2E Pipeline] arenas={} agents={} K=1 (15Hz/8t): {:.0} neural agent-ev/s | {:.0} phys car-ticks/s | sim+vm VRAM={:.2} MiB",
-            n_arenas, n_agents, neural_ev_s, phys_ticks_s, vram_mib
+            "[GPU E2E Pipeline] arenas={n_arenas} agents={n_agents} K=1 (15Hz/8t): {neural_ev_s:.0} neural agent-ev/s | {phys_ticks_s:.0} phys car-ticks/s | sim+vm VRAM={vram_mib:.2} MiB"
         );
     }
 
@@ -675,7 +673,7 @@ mod tests {
         let g1 = env.stream.clone_dtoh(&sc1.actor_g_out).unwrap();
         let g2 = env.stream.clone_dtoh(&sc2.actor_g_out).unwrap();
         let max_ml_diff = g1.iter().zip(g2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
-        println!("[MergedLoopWeights Parity] max actor_g diff = {:.3e}", max_ml_diff);
+        println!("[MergedLoopWeights Parity] max actor_g diff = {max_ml_diff:.3e}");
         assert!(max_ml_diff < 5e-2, "MergedLoopWeights diverged: {max_ml_diff}");
 
         // 2. Full GPU-resident rollout + CT-PPO + RePPO + World Model on 256 mixed 70/20/10 arenas

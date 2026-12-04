@@ -1,5 +1,5 @@
-//! Strictly offline / local / LAN TCP & UDP bridges for RLBot v5 FlatBuffers (`-rlbot`)
-//! and `despair` local/LAN JSON-lines interop. Zero EAC / EOS / PsyNet code or interaction.
+//! Strictly offline / local / LAN TCP & UDP bridges for `RLBot` v5 `FlatBuffers` (`-rlbot`)
+//! and `despair` local/LAN JSON-lines interop. Zero EAC / EOS / `PsyNet` code or interaction.
 
 use crate::parity_adapter::{RlBridgeControlFrame, RlBridgeStateFrame};
 use crate::rlbot_flat::{
@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use thrive_sim::CarControls;
 
-/// Official local RLBot v5 `RLBotServer` default loopback address (`-rlbot` offline only).
+/// Official local `RLBot` v5 `RLBotServer` default loopback address (`-rlbot` offline only).
 pub const RLBOT_V5_DEFAULT_ADDR: &str = "127.0.0.1:23234";
 
 /// Official local `DefaultRLBot.ini` loopback address (`-rlbot` offline only).
@@ -92,7 +92,7 @@ pub struct BridgeTelemetry {
     pub last_status: String,
 }
 
-/// Non-blocking bidirectional local/LAN bridge supporting BOTH official RLBot v5 FlatBuffers TCP
+/// Non-blocking bidirectional local/LAN bridge supporting BOTH official `RLBot` v5 `FlatBuffers` TCP
 /// (`-rlbot`) AND `despair` JSON-lines (`RlBridgeStateFrame` <-> `RlBridgeControlFrame`).
 pub struct LocalInteropBridge {
     state_rx: mpsc::Receiver<RlBridgeStateFrame>,
@@ -104,7 +104,7 @@ pub struct LocalInteropBridge {
 
 impl LocalInteropBridge {
     /// Listen on a local/LAN TCP socket (e.g. `127.0.0.1:50000` or `127.0.0.1:0`), auto-detecting
-    /// RLBot v5 FlatBuffers vs `despair` JSON-lines per peer.
+    /// `RLBot` v5 `FlatBuffers` vs `despair` JSON-lines per peer.
     pub fn listen(bind_addr: SocketAddr, agent_id: &str) -> std::io::Result<(Self, SocketAddr)> {
         let listener = TcpListener::bind(bind_addr)?;
         let local_addr = listener.local_addr()?;
@@ -165,7 +165,7 @@ impl LocalInteropBridge {
         ))
     }
 
-    /// Connect as an RLBot v5 FlatBuffers TCP client to a local `-rlbot` endpoint.
+    /// Connect as an `RLBot` v5 `FlatBuffers` TCP client to a local `-rlbot` endpoint.
     pub fn connect_rlbot_v5(addr: SocketAddr, agent_id: &str) -> std::io::Result<Self> {
         let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))?;
         Self::from_stream(stream, addr.to_string(), true, agent_id)
@@ -227,7 +227,7 @@ impl LocalInteropBridge {
         self.state_rx.try_recv().ok()
     }
 
-    /// Send right-handed `thrive-sim` controls (automatically negating `pitch` for native RL / RLBot).
+    /// Send right-handed `thrive-sim` controls (automatically negating `pitch` for native RL / `RLBot`).
     pub fn send_controls(&self, player_index: u32, controls: CarControls) {
         let _ = self.cmd_tx.try_send(OutboundCommand::Controls(
             RlBridgeControlFrame::from_controls(player_index, controls),

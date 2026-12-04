@@ -1,5 +1,5 @@
 //! `FixedGridParityAdapter` bridging continuous-time `EventSimWorld` to `120 Hz` external
-//! RLBot v5 / `despair` wire packets with bit-exact coordinate, rotation, angular-velocity,
+//! `RLBot` v5 / `despair` wire packets with bit-exact coordinate, rotation, angular-velocity,
 //! boost-pad, and outgoing `pitch` negation parity (`Spec 01 §6`).
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use thrive_sim::{
     CarControls, CarState, EventSimWorld, HitboxPreset, MatchPhase, PARITY_DT, Team,
 };
 
-/// Wire state for one car in native Rocket League / RLBot left-handed coordinates (`+X = Blue's left`).
+/// Wire state for one car in native Rocket League / `RLBot` left-handed coordinates (`+X = Blue's left`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RlBridgeCar {
     pub index: u32,
@@ -30,14 +30,14 @@ pub struct RlBridgeCar {
     pub is_demolished: bool,
     #[serde(default)]
     pub has_wheel_contact: bool,
-    /// Official RLBot v5 `AirState`: `0=OnGround, 1=Jumping, 2=DoubleJumping, 3=Dodging, 4=InAir`.
+    /// Official `RLBot` v5 `AirState`: `0=OnGround, 1=Jumping, 2=DoubleJumping, 3=Dodging, 4=InAir`.
     #[serde(default)]
     pub air_state: u8,
     #[serde(default)]
     pub is_bot: bool,
 }
 
-/// Wire state for the ball in native Rocket League / RLBot left-handed coordinates.
+/// Wire state for the ball in native Rocket League / `RLBot` left-handed coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RlBridgeBall {
     pub pos: [f32; 3],
@@ -45,7 +45,7 @@ pub struct RlBridgeBall {
     pub ang_vel: [f32; 3],
 }
 
-/// Complete `120 Hz` external world snapshot exchanged with RLBot v5 or a local/LAN `despair` bridge.
+/// Complete `120 Hz` external world snapshot exchanged with `RLBot` v5 or a local/LAN `despair` bridge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RlBridgeStateFrame {
     pub tick: u64,
@@ -67,7 +67,7 @@ pub struct RlBridgeStateFrame {
 }
 
 impl RlBridgeStateFrame {
-    /// Synchronize a right-handed `EventSimWorld` to this left-handed RLBot / native RL frame using
+    /// Synchronize a right-handed `EventSimWorld` to this left-handed `RLBot` / native RL frame using
     /// exact `rl_to_thrive_vec`, `rl_to_thrive_ang_vel`, `rl_pyr_to_thrive_rot`, and `RL_TO_THRIVE_BOOST_PAD`.
     pub fn apply_to_world(&self, world: &mut EventSimWorld) {
         world.time = self.tick as f64 * PARITY_DT;
@@ -202,7 +202,7 @@ impl RlBridgeStateFrame {
         world.cars.retain(|c| seen_ids.contains(&c.id));
     }
 
-    /// Export a right-handed `EventSimWorld` into a wire-exact left-handed RLBot v5 state frame.
+    /// Export a right-handed `EventSimWorld` into a wire-exact left-handed `RLBot` v5 state frame.
     pub fn from_world(world: &EventSimWorld, tick: u64, local_player_index: u32) -> Self {
         let ball = RlBridgeBall {
             pos: thrive_to_rl_vec(world.ball.pos),
@@ -277,13 +277,13 @@ impl RlBridgeStateFrame {
     }
 }
 
-/// Outbound live player input frame sent to RLBot v5 or `despair` (`pitch` negated to match native RL).
+/// Outbound live player input frame sent to `RLBot` v5 or `despair` (`pitch` negated to match native RL).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RlBridgeControlFrame {
     pub player_index: u32,
     pub throttle: f32,
     pub steer: f32,
-    /// Native RL / RLBot pitch convention (`-1.0` = nose down / front-flip, `+1.0` = nose up / backflip).
+    /// Native RL / `RLBot` pitch convention (`-1.0` = nose down / front-flip, `+1.0` = nose up / backflip).
     pub pitch: f32,
     pub yaw: f32,
     pub roll: f32,
@@ -295,7 +295,7 @@ pub struct RlBridgeControlFrame {
 }
 
 impl RlBridgeControlFrame {
-    /// Convert right-handed `thrive-sim` [`CarControls`] into native Rocket League / RLBot v5
+    /// Convert right-handed `thrive-sim` [`CarControls`] into native Rocket League / `RLBot` v5
     /// `ControllerState` by negating `pitch` (`+1` thrive nose-down -> `-1` native RL nose-down).
     pub fn from_controls(player_index: u32, controls: CarControls) -> Self {
         let c = controls.sanitized();
@@ -313,7 +313,7 @@ impl RlBridgeControlFrame {
         }
     }
 
-    /// Convert a native RL / RLBot v5 control frame back into right-handed `thrive-sim` [`CarControls`].
+    /// Convert a native RL / `RLBot` v5 control frame back into right-handed `thrive-sim` [`CarControls`].
     pub fn to_controls(&self) -> CarControls {
         CarControls {
             throttle: self.throttle,
@@ -330,7 +330,7 @@ impl RlBridgeControlFrame {
 }
 
 /// `FixedGridParityAdapter` (`Spec 01 §6`): locks continuous `EventSimWorld` and `thrive-motor`
-/// splines cleanly onto external `120 Hz` (`PARITY_DT`) RLBot v5 / `despair` wire boundaries.
+/// splines cleanly onto external `120 Hz` (`PARITY_DT`) `RLBot` v5 / `despair` wire boundaries.
 #[derive(Debug, Clone, Default)]
 pub struct FixedGridParityAdapter {
     pub tick: u64,
@@ -351,7 +351,7 @@ impl FixedGridParityAdapter {
         frame.apply_to_world(world);
     }
 
-    /// Advance `world` by exactly one `120 Hz` parity tick (`PARITY_DT`) and export an RLBot v5 frame.
+    /// Advance `world` by exactly one `120 Hz` parity tick (`PARITY_DT`) and export an `RLBot` v5 frame.
     pub fn step_world_120hz(
         &mut self,
         world: &mut EventSimWorld,

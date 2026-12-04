@@ -190,7 +190,7 @@ pub fn entity_fa2_fwd_bwd_exact_cpu(
     (o, dq, dk, dv)
 }
 
-/// 2. CfC step forward (`f64`).
+/// 2. `CfC` step forward (`f64`).
 #[allow(clippy::too_many_arguments)]
 pub fn cfc_step_fwd_cpu(
     raw_tau: &[f64],
@@ -263,7 +263,7 @@ pub fn inkling_read_gate_fwd_cpu(
     out
 }
 
-/// 5. RMSNorm forward (`f64`).
+/// 5. `RMSNorm` forward (`f64`).
 pub fn rmsnorm_fwd_cpu(x: &[f64], w: &[f64], n: usize, d: usize, eps: f64) -> Vec<f64> {
     let mut out = vec![0.0; n * d];
     for row in 0..n {
@@ -277,7 +277,7 @@ pub fn rmsnorm_fwd_cpu(x: &[f64], w: &[f64], n: usize, d: usize, eps: f64) -> Ve
     out
 }
 
-/// 6. SwiGLU forward (`f64`): `silu(u) * v`.
+/// 6. `SwiGLU` forward (`f64`): `silu(u) * v`.
 pub fn swiglu_fwd_cpu(u: &[f64], v: &[f64]) -> Vec<f64> {
     u.iter()
         .zip(v.iter())
@@ -480,7 +480,7 @@ pub fn beta_bernoulli_ctppo_loss_cpu(
     (losses, logps, ents, clips)
 }
 
-/// 11. Single-step decoupled AdamW update (`f64`).
+/// 11. Single-step decoupled `AdamW` update (`f64`).
 #[allow(clippy::too_many_arguments)]
 pub fn adamw_step_cpu(
     param: &[f64],
@@ -568,7 +568,7 @@ pub fn jl_project_mirror_fwd_cpu(
     out
 }
 
-/// 13. Strictly read-only Difference-of-Means (DoM) obfuscation audit probe (`f64`).
+/// 13. Strictly read-only Difference-of-Means (`DoM`) obfuscation audit probe (`f64`).
 #[allow(clippy::too_many_arguments)]
 pub fn dom_audit_probe_cpu(
     h_e: &[f64],

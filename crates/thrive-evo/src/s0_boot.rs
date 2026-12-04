@@ -3,7 +3,7 @@
 //! 1. Harvests smooth continuous spline demonstrations from clean `/home/yes/mech` bots +
 //!    `SupersonicTacticalBot` running inside `thrive-sim` (`EventSimWorld`).
 //! 2. Pretrains live GPU `GpuBrain` (`actor_h`, `actor_g`, `critic_proxy`, `critic_canon`, and
-//!    Cerebellar Forward `world_model`) via exact full-BPTT + fused AdamW.
+//!    Cerebellar Forward `world_model`) via exact full-BPTT + fused `AdamW`.
 //! 3. Pretrains zero-leakage GPU-backed [`NeuralSelfMirror`] on detached `[B, 512]` `h_ego`
 //!    representations and verifies `G1` (`world_model` cosine `>= 0.94`, `std_min > 0.03`,
 //!    `NeuralSelfMirror` accuracy `>= 0.85`, AND `KS-5` shuffled-label chance `0.22..=0.28`!).

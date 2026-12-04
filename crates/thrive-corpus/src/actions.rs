@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use thrive_sim::CarControls;
 
-/// Total number of discrete actions in the canonical GigaLearn / RLGym `LookupAction` table.
+/// Total number of discrete actions in the canonical `GigaLearn` / `RLGym` `LookupAction` table.
 pub const NUM_LOOKUP_ACTIONS: usize = 90;
 /// Number of ground rows (`0..24`) in `make_lookup_table_90()`; rows `24..90` are aerial.
 pub const GROUND_ACTION_COUNT: usize = 24;
@@ -21,7 +21,7 @@ pub enum ActionMode {
 }
 
 /// Build the exact 90-entry `LookupAction` table (`[throttle, steer, pitch, yaw, roll, jump, boost, handbrake]`)
-/// in native Rocket League / RLGym / RLBot convention (`pitch = -1` nose down / forward dodge).
+/// in native Rocket League / `RLGym` / `RLBot` convention (`pitch = -1` nose down / forward dodge).
 pub fn make_lookup_table_90() -> [[f32; 8]; NUM_LOOKUP_ACTIONS] {
     let bins: [f32; 3] = [-1.0, 0.0, 1.0];
     let mut table = [[0.0_f32; 8]; NUM_LOOKUP_ACTIONS];
@@ -91,7 +91,7 @@ pub fn make_lookup_table_90() -> [[f32; 8]; NUM_LOOKUP_ACTIONS] {
     table
 }
 
-/// Convert an 8-float Rocket League / RLBot / GigaLearn action row
+/// Convert an 8-float Rocket League / `RLBot` / `GigaLearn` action row
 /// `[throttle, steer, pitch_rl, yaw, roll, jump, boost, handbrake]` into `thrive-sim` `CarControls`.
 ///
 /// Sign parity (`thrive-sim` matches `despair-physics`):
@@ -112,7 +112,7 @@ pub fn action_row_to_controls(row: [f32; 8]) -> CarControls {
     }
 }
 
-/// Convert `thrive-sim` `CarControls` back into native RLBot 8-float action convention
+/// Convert `thrive-sim` `CarControls` back into native `RLBot` 8-float action convention
 /// (`pitch_rl = -pitch_thrive`).
 #[inline]
 pub fn controls_to_rl_action_row(ctrl: CarControls) -> [f32; 8] {

@@ -1,6 +1,6 @@
 //! Headless simulation evaluation harness in `thrive-sim`:
 //! - `calibrate_activation_100_games`: symmetric `ReLU` vs `LeakyReLU(0.01)` self-calibration probe
-//!   mitigating GigaLearnCPP's LibTorch activation-stripping drift (`research/02`),
+//!   mitigating `GigaLearnCPP`'s `LibTorch` activation-stripping drift (`research/02`),
 //! - `run_elo_anchor_ladder`: Bradley-Terry MLE / Elo round-robin ladder across clean bots and
 //!   `SupersonicTacticalBot`,
 //! - `harvest_offline_demonstrations`: runs Tier 3–4 clean bots in `thrive-sim` (1v1/2v2) and

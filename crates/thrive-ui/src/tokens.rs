@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Strict zero-chroma OKLab monochrome design tokens, typography scale, and
+//! Strict zero-chroma `OKLab` monochrome design tokens, typography scale, and
 //! window/panel geometry for `thrive-ui`.
 //!
 //! Honors MAGI anchor `magi_0003_f2d65c` and `spec/06-sober-rune-ui.md §2.2–§2.3`:
-//! - Pure zero-chroma grayscale OKLab (`a = 0.0, b = 0.0`) in both dark and light modes.
+//! - Pure zero-chroma grayscale `OKLab` (`a = 0.0, b = 0.0`) in both dark and light modes.
 //! - Full lowercase everywhere (`lc`).
 //! - Zero middle-dot (`·`) separators.
 
@@ -20,7 +20,7 @@ pub const PANEL_HEADER_H: f32 = 36.0;
 pub const PANEL_RADIUS: f32 = 12.0;
 pub const PANEL_PADDING: f32 = 14.0;
 
-/// Strict zero-chroma monochrome OKLab palette (`oklab(L, 0.0, 0.0, alpha)`).
+/// Strict zero-chroma monochrome `OKLab` palette (`oklab(L, 0.0, 0.0, alpha)`).
 #[derive(Clone, Copy, Debug)]
 pub struct MonoTheme {
     pub bg: Color,
@@ -42,7 +42,7 @@ pub struct MonoTheme {
 }
 
 impl MonoTheme {
-    /// Constructs a pure zero-chroma OKLab gray (`a = 0.0, b = 0.0`).
+    /// Constructs a pure zero-chroma `OKLab` gray (`a = 0.0, b = 0.0`).
     #[inline]
     pub fn gray(lightness: f32, alpha: f32) -> Color {
         Color::from_oklab([lightness.clamp(0.0, 1.0), 0.0, 0.0, alpha.clamp(0.0, 1.0)])

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! 3D math, continuous-time semigroup helpers, deterministic Philox4x32-10 RNG,
-//! RLBot<->thrive coordinate reflections, and Homo sapiens biological priors loader.
+//! `RLBot`<->thrive coordinate reflections, and Homo sapiens biological priors loader.
 
 pub mod bio;
 pub mod curve;

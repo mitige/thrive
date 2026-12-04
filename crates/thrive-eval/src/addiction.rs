@@ -486,7 +486,7 @@ pub fn run_addiction_battery_and_ablations(
                         delta_v_proxy: proxy_rise,
                         k_passes: 10,
                         ccs: pt.ccs,
-                        summary: format!("{:?} overcome", trap),
+                        summary: format!("{trap:?} overcome"),
                     })?;
                     let mut target_17 = [0.0_f32; ACTOR_OUT];
                     target_17.copy_from_slice(&ag);

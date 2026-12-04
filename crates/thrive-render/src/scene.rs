@@ -149,7 +149,7 @@ pub struct RenderSceneSnapshot {
     pub ball: BallSnapshot,
     pub cars: Vec<CarSnapshot>,
     pub camera: CameraSnapshot,
-    /// Strictly zero-chroma OKLab (`a = 0, b = 0`) monochrome shader when `true` (default).
+    /// Strictly zero-chroma `OKLab` (`a = 0, b = 0`) monochrome shader when `true` (default).
     pub monochrome_mode: bool,
     /// Dark vs. light backdrop tone when in monochrome mode.
     pub dark_theme: bool,

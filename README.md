@@ -153,6 +153,12 @@ THRIVE_REQUIRE_CUDA=1 cargo run --release -p thrive-cli -- gpu-train \
   --resume checkpoints/stage_S1_g1.thrv \
   --out-ckpt checkpoints/stage_S2.thrv \
   --iterations 120 --n-arenas 192 --rollout-steps 128
+
+# Same run with hyperparameters from a JSON file (keys = flag names in snake_case,
+# e.g. {"stage": "S2", "iterations": 120, "lr": 0.0001}); explicit CLI flags win.
+THRIVE_REQUIRE_CUDA=1 cargo run --release -p thrive-cli -- gpu-train \
+  --resume checkpoints/stage_S1_g1.thrv --out-ckpt checkpoints/stage_S2.thrv \
+  --config configs/s2.json
 ```
 
 ### Environment Variables
@@ -186,7 +192,7 @@ All paths are portable and overridable via environment variables:
 - [x] Monochrome OKLab Rune desktop UI + headless `wgpu` 3D viewport + offline RLBot v5 / LAN `despair` bridges
 - [ ] Complete `S2 → S5_final` unbroken-lineage multi-billion-event GPU training campaign
 - [ ] Pass all 5 strict full 5-minute graduation gates (Tier 1–4 bots, `#1` apex boss, 1v1 specialists, 3 fresh anti-strategy exploiters, `T3` Turing & `T4` anti-addiction audits)
-- [ ] Workspace modularization & CUDA `.cu` kernel extraction (see [`REFACTORING.md`](REFACTORING.md))
+- [x] Workspace modularization & CUDA `.cu` kernel extraction (see [`REFACTORING.md`](REFACTORING.md))
 
 ---
 

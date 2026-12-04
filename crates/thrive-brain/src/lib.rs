@@ -1,5 +1,5 @@
 //! `thrive-brain`: Compact `6.21M`-parameter (`12.41 MiB` BF16) Event-Driven Entity-Set Looped
-//! Transformer + CfC + Cerebellar Forward World Model + Dual Actors/Critics (`Spec 02`).
+//! Transformer + `CfC` + Cerebellar Forward World Model + Dual Actors/Critics (`Spec 02`).
 
 pub mod checkpoint;
 pub mod es;
@@ -132,7 +132,7 @@ mod tests {
                 max_diff = max_diff.max((ag[j] - ag[sample * ACTOR_OUT + j]).abs());
             }
         }
-        println!("[KS-5][thrive-brain] 4-way Blue/Orange/Mirror max logit diff = {:.3e}", max_diff);
+        println!("[KS-5][thrive-brain] 4-way Blue/Orange/Mirror max logit diff = {max_diff:.3e}");
         assert!(max_diff < 1e-6, "KS-5 logit symmetry violated: max_diff={max_diff}");
 
         // Verify decoded actions unmirror equivariantly
@@ -295,7 +295,7 @@ mod tests {
             let ag_v = analytic_grad[*idx] as f64;
             let rel = (fd - ag_v).abs() / (fd.abs().max(ag_v.abs()).max(1e-6));
             worst_rel = worst_rel.max(rel);
-            println!("  [KS-4] {:<22} analytic={:+.6e} fd={:+.6e} rel={:.3e}", name, ag_v, fd, rel);
+            println!("  [KS-4] {name:<22} analytic={ag_v:+.6e} fd={fd:+.6e} rel={rel:.3e}");
             assert!(
                 rel < 1e-3,
                 "[KS-4] FD mismatch at {name} (idx={idx}): analytic={ag_v:.6e}, fd={fd:.6e}, rel={rel:.4e}"

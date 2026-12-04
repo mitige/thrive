@@ -3982,6 +3982,7 @@ dependencies = [
  "ed25519-dalek",
  "half",
  "hex",
+ "parking_lot",
  "serde",
  "serde_json",
  "sha2",

@@ -1,0 +1,433 @@
+//! NVRTC CUDA source (`GPU_ROLLOUT_CU`) and the compiled `GpuRolloutOps` launch wrappers.
+
+use anyhow::Result;
+use cudarc::driver::{CudaFunction, CudaSlice, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
+use thrive_cuda::CudaEnv;
+
+pub const GPU_ROLLOUT_CU: &str = include_str!("../kernels/gpu_rollout.cu");
+
+/// Compiled GPU kernels for rollout storage, rewards, world-model targets, and S0/PPO math.
+pub struct GpuRolloutOps {
+    pub(super) fn_snapshot_prev: CudaFunction,
+    pub(super) fn_rewards_wm: CudaFunction,
+    pub(super) fn_pack_step: CudaFunction,
+    pub(super) fn_t_tb_bt: CudaFunction,
+    pub(super) fn_t_bt_tb: CudaFunction,
+    pub(super) fn_norm_inplace: CudaFunction,
+    pub(super) fn_gather_mb: CudaFunction,
+    pub(super) fn_split_17: CudaFunction,
+    pub(super) fn_merge_17: CudaFunction,
+    pub(super) fn_eval_logp: CudaFunction,
+    pub(super) fn_blend_hg: CudaFunction,
+    pub(super) fn_s0_loss: CudaFunction,
+    pub(super) fn_wm_loss: CudaFunction,
+    pub(super) fn_smooth_3tap: CudaFunction,
+    pub(super) fn_arena_ctrl_to_act: CudaFunction,
+    pub(super) fn_zero_z_kickoff: CudaFunction,
+    pub(super) fn_align_caps: CudaFunction,
+    pub(super) fn_rec_s0_teacher: CudaFunction,
+    pub(super) fn_inject_teacher: CudaFunction,
+    pub(super) fn_mirror_div: CudaFunction,
+    pub(super) fn_actor_reg_tether: CudaFunction,
+    pub(super) fn_pack_ks_teacher: CudaFunction,
+    pub(super) fn_gather_ks_mb: CudaFunction,
+}
+
+impl GpuRolloutOps {
+    pub fn new(env: &CudaEnv) -> Result<Self> {
+        let m = env.compile_and_load("gpu_rollout", GPU_ROLLOUT_CU)?;
+        Ok(Self {
+            fn_snapshot_prev: m.load_function("ro_snapshot_prev")?,
+            fn_rewards_wm: m.load_function("ro_compute_step_rewards_wm")?,
+            fn_pack_step: m.load_function("ro_pack_step_to_buffer")?,
+            fn_t_tb_bt: m.load_function("ro_transpose_tb_to_bt")?,
+            fn_t_bt_tb: m.load_function("ro_transpose_bt_to_tb")?,
+            fn_norm_inplace: m.load_function("ro_normalize_f32_inplace")?,
+            fn_gather_mb: m.load_function("ro_gather_minibatch")?,
+            fn_split_17: m.load_function("ro_split_actor_17")?,
+            fn_merge_17: m.load_function("ro_merge_d_actor_17")?,
+            fn_eval_logp: m.load_function("ro_eval_logp_actor_17")?,
+            fn_blend_hg: m.load_function("ro_blend_dual_actor")?,
+            fn_s0_loss: m.load_function("ro_s0_beta_bce_loss_grad")?,
+            fn_wm_loss: m.load_function("ro_world_model_mse_grad")?,
+            fn_smooth_3tap: m.load_function("ro_smooth_teacher_3tap")?,
+            fn_arena_ctrl_to_act: m.load_function("ro_arena_ctrl_to_canonical_act")?,
+            fn_zero_z_kickoff: m.load_function("ro_zero_z_on_kickoff")?,
+            fn_align_caps: m.load_function("ro_align_caps_prev_mu")?,
+            fn_rec_s0_teacher: m.load_function("ro_record_s0_teacher_step")?,
+            fn_inject_teacher: m.load_function("ro_inject_teacher_to_arenas")?,
+            fn_mirror_div: m.load_function("ro_inject_mirror_diversity_ctrl")?,
+            fn_actor_reg_tether: m.load_function("ro_actor_reg_and_tether")?,
+            fn_pack_ks_teacher: m.load_function("ro_pack_ks_teacher_step")?,
+            fn_gather_ks_mb: m.load_function("ro_gather_ks_minibatch")?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn actor_reg_and_tether(
+        &self,
+        env: &CudaEnv,
+        actor_g: &CudaSlice<f32>,
+        actor_h: &CudaSlice<f32>,
+        bin_mask: &CudaSlice<u32>,
+        max_conc: f32,
+        conc_k: f32,
+        tether_k: f32,
+        grad_scale_g: f32,
+        grad_scale_h: f32,
+        d_actor_g: &mut CudaSlice<f32>,
+        d_actor_h: &mut CudaSlice<f32>,
+        b: usize,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_actor_reg_tether)
+                .arg(&bi)
+                .arg(actor_g)
+                .arg(actor_h)
+                .arg(bin_mask)
+                .arg(&max_conc)
+                .arg(&conc_k)
+                .arg(&tether_k)
+                .arg(&grad_scale_g)
+                .arg(&grad_scale_h)
+                .arg(d_actor_g)
+                .arg(d_actor_h)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    pub fn zero_z_on_kickoff(
+        &self,
+        env: &CudaEnv,
+        agent_car_indices: &CudaSlice<i32>,
+        kickoff_idx: &CudaSlice<u32>,
+        prev_kickoff: &CudaSlice<u32>,
+        z_prev: &mut CudaSlice<f32>,
+        b: usize,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_zero_z_kickoff)
+                .arg(&bi)
+                .arg(agent_car_indices)
+                .arg(kickoff_idx)
+                .arg(prev_kickoff)
+                .arg(z_prev)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    pub fn split_actor_17(
+        &self,
+        env: &CudaEnv,
+        actor_17: &CudaSlice<f32>,
+        raw_ab: &mut CudaSlice<f32>,
+        bin_logits: &mut CudaSlice<f32>,
+        b: usize,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_split_17)
+                .arg(&bi)
+                .arg(actor_17)
+                .arg(raw_ab)
+                .arg(bin_logits)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    pub fn merge_d_actor_17(
+        &self,
+        env: &CudaEnv,
+        d_raw_ab: &CudaSlice<f32>,
+        d_bin_logits: &CudaSlice<f32>,
+        d_actor_17: &mut CudaSlice<f32>,
+        b: usize,
+        add_mode: bool,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let am = if add_mode { 1i32 } else { 0i32 };
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_merge_17)
+                .arg(&bi)
+                .arg(&am)
+                .arg(d_raw_ab)
+                .arg(d_bin_logits)
+                .arg(d_actor_17)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_logp_actor_17(
+        &self,
+        env: &CudaEnv,
+        actor_17: &CudaSlice<f32>,
+        cont_u01: &CudaSlice<f32>,
+        cont_mask: &CudaSlice<f32>,
+        bin_taken: &CudaSlice<f32>,
+        bin_mask: &CudaSlice<f32>,
+        out_logp: &mut CudaSlice<f32>,
+        b: usize,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_eval_logp)
+                .arg(&bi)
+                .arg(actor_17)
+                .arg(cont_u01)
+                .arg(cont_mask)
+                .arg(bin_taken)
+                .arg(bin_mask)
+                .arg(out_logp)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn blend_dual_actor(
+        &self,
+        env: &CudaEnv,
+        base_sovereign_w: f32,
+        actor_h: &CudaSlice<f32>,
+        actor_g: &CudaSlice<f32>,
+        v_proxy: &CudaSlice<f32>,
+        v_canon: &CudaSlice<f32>,
+        veto_ponder: &CudaSlice<f32>,
+        actor_exec: &mut CudaSlice<f32>,
+        b: usize,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_blend_hg)
+                .arg(&bi)
+                .arg(&base_sovereign_w)
+                .arg(actor_h)
+                .arg(actor_g)
+                .arg(v_proxy)
+                .arg(v_canon)
+                .arg(veto_ponder)
+                .arg(actor_exec)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn s0_beta_bce_loss_grad(
+        &self,
+        env: &CudaEnv,
+        actor_17: &CudaSlice<f32>,
+        tgt_cont_u01: &CudaSlice<f32>,
+        tgt_bin: &CudaSlice<f32>,
+        bin_mask: &CudaSlice<u32>,
+        grad_scale: f32,
+        conc_reg: f32,
+        add_mode: bool,
+        d_actor_17: &mut CudaSlice<f32>,
+        loss_out: &mut CudaSlice<f32>,
+        b: usize,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let am = if add_mode { 1i32 } else { 0i32 };
+        let null_cm: u64 = 0u64;
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_s0_loss)
+                .arg(&bi)
+                .arg(actor_17)
+                .arg(tgt_cont_u01)
+                .arg(&null_cm)
+                .arg(tgt_bin)
+                .arg(bin_mask)
+                .arg(&grad_scale)
+                .arg(&conc_reg)
+                .arg(&am)
+                .arg(d_actor_17)
+                .arg(loss_out)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Physically masked S0 distillation loss (skips ground-frame air axes & air-frame ground steer!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn s0_beta_bce_loss_grad_masked(
+        &self,
+        env: &CudaEnv,
+        actor_17: &CudaSlice<f32>,
+        tgt_cont_u01: &CudaSlice<f32>,
+        cont_mask: &CudaSlice<u32>,
+        tgt_bin: &CudaSlice<f32>,
+        bin_mask: &CudaSlice<u32>,
+        grad_scale: f32,
+        conc_reg: f32,
+        add_mode: bool,
+        d_actor_17: &mut CudaSlice<f32>,
+        loss_out: &mut CudaSlice<f32>,
+        b: usize,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let am = if add_mode { 1i32 } else { 0i32 };
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_s0_loss)
+                .arg(&bi)
+                .arg(actor_17)
+                .arg(tgt_cont_u01)
+                .arg(cont_mask)
+                .arg(tgt_bin)
+                .arg(bin_mask)
+                .arg(&grad_scale)
+                .arg(&conc_reg)
+                .arg(&am)
+                .arg(d_actor_17)
+                .arg(loss_out)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn world_model_mse_grad(
+        &self,
+        env: &CudaEnv,
+        pred: &CudaSlice<f32>,
+        target: &CudaSlice<f32>,
+        wm_mask: &CudaSlice<f32>,
+        grad_scale: f32,
+        d_pred: &mut CudaSlice<f32>,
+        loss_out: &mut CudaSlice<f32>,
+        b: usize,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_wm_loss)
+                .arg(&bi)
+                .arg(pred)
+                .arg(target)
+                .arg(wm_mask)
+                .arg(&grad_scale)
+                .arg(d_pred)
+                .arg(loss_out)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    pub fn transpose_tb_to_bt<S: DevicePtr<f32>, D: DevicePtrMut<f32>>(
+        &self,
+        env: &CudaEnv,
+        t_steps: usize,
+        b_agents: usize,
+        src_tb: &S,
+        dst_bt: &mut D,
+    ) -> Result<()> {
+        let total = t_steps * b_agents;
+        let (ti, bi) = (t_steps as i32, b_agents as i32);
+        let cfg = LaunchConfig {
+            grid_dim: (total.div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (sp, _gs) = src_tb.device_ptr(&env.stream);
+        let (dp, _gd) = dst_bt.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_t_tb_bt)
+                .arg(&ti)
+                .arg(&bi)
+                .arg(&sp)
+                .arg(&dp)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    pub fn transpose_bt_to_tb<S: DevicePtr<f32>, D: DevicePtrMut<f32>>(
+        &self,
+        env: &CudaEnv,
+        t_steps: usize,
+        b_agents: usize,
+        src_bt: &S,
+        dst_tb: &mut D,
+    ) -> Result<()> {
+        let total = t_steps * b_agents;
+        let (ti, bi) = (t_steps as i32, b_agents as i32);
+        let cfg = LaunchConfig {
+            grid_dim: (total.div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (sp, _gs) = src_bt.device_ptr(&env.stream);
+        let (dp, _gd) = dst_tb.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_t_bt_tb)
+                .arg(&ti)
+                .arg(&bi)
+                .arg(&sp)
+                .arg(&dp)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+}

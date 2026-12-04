@@ -136,7 +136,7 @@ impl ProvenanceLedger {
     pub fn append(&self, entry: &ProvenanceEntry) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
-                .with_context(|| format!("creating ledger dir {:?}", parent))?;
+                .with_context(|| format!("creating ledger dir {parent:?}"))?;
         }
         // 16 MiB log rotation
         if let Ok(meta) = fs::metadata(&self.path)
