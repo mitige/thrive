@@ -4,29 +4,94 @@
 //! `UiIntentQueue`, and decoupled `HeadlessRenderer` (`rune::Pixels`) into `rune::App`,
 //! plus PNG snapshot export utilities.
 
-use crate::state::ThriveUiState;
-use crate::telemetry::{BoundedLatestSlot, UiIntentQueue, UiSnapshot};
+use crate::state::{ThriveUiState, UiLayout};
+use crate::telemetry::{BoundedLatestSlot, UiIntent, UiIntentQueue, UiSnapshot};
 use crate::tokens::{MIN_H, MIN_W, TOP_BAR_H, VIEWPORT_H, VIEWPORT_W};
 use crate::view::{UiHostState, view_for_state};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rune::{App, AppSpec, Cx, El, KeyEvent, Titlebar, Tx};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thrive_render::{HeadlessRenderer, RenderSceneSnapshot};
 
 struct PendingLaunch {
     telemetry: Arc<BoundedLatestSlot<UiSnapshot>>,
     intents: Arc<UiIntentQueue>,
     enable_renderer: bool,
+    layout_path: Option<PathBuf>,
+}
+
+/// Debounce between the last layout change and the write to disk.
+const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+
+/// `$THRIVE_UI_LAYOUT`, else `$XDG_CONFIG_HOME/thrive/ui_layout.json`,
+/// else `~/.config/thrive/ui_layout.json`.
+pub fn default_layout_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("THRIVE_UI_LAYOUT").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("thrive").join("ui_layout.json"))
+}
+
+/// Reads a persisted layout; `None` when absent or unreadable (never fatal).
+pub fn load_layout(path: &Path) -> Option<UiLayout> {
+    let raw = std::fs::read(path).ok()?;
+    match serde_json::from_slice::<UiLayout>(&raw) {
+        Ok(layout) => Some(layout),
+        Err(err) => {
+            eprintln!("thrive-ui: ignoring unreadable layout {} ({err})", path.display());
+            None
+        }
+    }
+}
+
+/// Atomic write (temp file + rename) so a crash never leaves a torn layout.
+pub fn save_layout(path: &Path, layout: &UiLayout) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_vec_pretty(layout).context("failed to encode layout")?;
+    std::fs::write(&tmp, json).with_context(|| format!("failed to write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to move layout into {}", path.display()))?;
+    Ok(())
+}
+
+/// Keeps only the last of each run of consecutive slider intents of the same kind
+/// (a drag emits one per frame; the host only needs the final value).
+pub fn coalesce_intents(intents: Vec<UiIntent>) -> Vec<UiIntent> {
+    let mut out: Vec<UiIntent> = Vec::with_capacity(intents.len());
+    for intent in intents {
+        let same_run = matches!(
+            (out.last(), &intent),
+            (Some(UiIntent::SetPlaybackSpeed(_)), UiIntent::SetPlaybackSpeed(_))
+                | (Some(UiIntent::SetGravity(_)), UiIntent::SetGravity(_))
+        );
+        if same_run {
+            out.pop();
+        }
+        out.push(intent);
+    }
+    out
 }
 
 static PENDING_LAUNCH: Mutex<Option<PendingLaunch>> = Mutex::new(None);
 
 fn init_desktop_shell() -> DesktopShell {
     if let Some(cfg) = PENDING_LAUNCH.lock().take() {
-        DesktopShell::new(cfg.telemetry, cfg.intents, cfg.enable_renderer)
+        let mut shell = DesktopShell::new(cfg.telemetry, cfg.intents, cfg.enable_renderer);
+        if let Some(path) = cfg.layout_path {
+            shell.enable_layout_persistence(path);
+        }
+        shell
     } else {
         DesktopShell::new(
             Arc::new(BoundedLatestSlot::with_initial(UiSnapshot::training())),
@@ -45,6 +110,10 @@ pub struct DesktopShell {
     last_telemetry_seq: u64,
     renderer: Option<HeadlessRenderer>,
     render_dirty: bool,
+    layout_path: Option<PathBuf>,
+    saved_layout: Option<UiLayout>,
+    layout_changed_at: Option<Instant>,
+    capture_dir: PathBuf,
 }
 
 impl UiHostState for DesktopShell {
@@ -94,7 +163,94 @@ impl DesktopShell {
             last_telemetry_seq,
             renderer,
             render_dirty: false,
+            layout_path: None,
+            saved_layout: None,
+            layout_changed_at: None,
+            capture_dir: PathBuf::from("results/ui_snapshots"),
         }
+    }
+
+    /// Loads the persisted layout from `path` (if any) and saves later changes there.
+    pub fn enable_layout_persistence(&mut self, path: PathBuf) {
+        if let Some(layout) = load_layout(&path) {
+            self.ui.apply_layout(&layout);
+            self.render_dirty = true;
+        }
+        self.saved_layout = Some(self.ui.layout());
+        self.layout_path = Some(path);
+    }
+
+    /// Directory receiving `capture-*.png` files.
+    pub fn set_capture_dir(&mut self, dir: PathBuf) {
+        self.capture_dir = dir;
+    }
+
+    fn gesture_active(&self) -> bool {
+        self.ui.orbit_drag_origin.is_some()
+            || self
+                .ui
+                .panels
+                .iter()
+                .any(|p| p.drag_origin.is_some() || p.resize_origin.is_some())
+    }
+
+    /// Writes the layout now if it differs from the last saved one.
+    pub fn flush_layout(&mut self) {
+        let Some(path) = self.layout_path.clone() else {
+            return;
+        };
+        let layout = self.ui.layout();
+        if self.saved_layout.as_ref() == Some(&layout) {
+            return;
+        }
+        match save_layout(&path, &layout) {
+            Ok(()) => self.saved_layout = Some(layout),
+            Err(err) => eprintln!("thrive-ui: layout not saved ({err:#})"),
+        }
+        self.layout_changed_at = None;
+    }
+
+    fn tick_layout_persistence(&mut self) {
+        if self.layout_path.is_none() {
+            return;
+        }
+        if std::mem::take(&mut self.ui.layout_reset_requested) {
+            self.flush_layout();
+            return;
+        }
+        if self.gesture_active() {
+            return;
+        }
+        let differs = self.saved_layout.as_ref() != Some(&self.ui.layout());
+        if !differs {
+            self.layout_changed_at = None;
+            return;
+        }
+        let since = *self.layout_changed_at.get_or_insert_with(Instant::now);
+        if since.elapsed() >= LAYOUT_SAVE_DEBOUNCE {
+            self.flush_layout();
+        }
+    }
+
+    /// Saves the current 3D scene as `capture-<unix ms>.png`; reports in `status_note`.
+    fn capture_viewport(&mut self) {
+        let Some(ref mut r) = self.renderer else {
+            self.ui.status_note = "capture unavailable: no 3d renderer on this host".into();
+            return;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = self.capture_dir.join(format!("capture-{stamp}.png"));
+        let mut scratch = Vec::new();
+        let result = save_headless_3d_snapshot(r, &self.ui.snapshot.arena.scene, &path, &mut scratch);
+        r.set_pipelined_readback(true);
+        self.ui.status_note = match result {
+            Ok(()) => format!("saved {}", path.display()),
+            Err(err) => format!("capture failed: {err:#}"),
+        };
+        self.render_dirty = true;
     }
 
     /// Synchronizes latest snapshot, flushes intents, and streams a 3D frame into `rune::Pixels`.
@@ -109,10 +265,30 @@ impl DesktopShell {
 
         let drained = self.ui.drain_intents();
         if !drained.is_empty() {
-            self.intents.push_batch(drained);
+            let (local, forward): (Vec<_>, Vec<_>) =
+                drained.into_iter().partition(UiIntent::is_shell_local);
+            for intent in local {
+                if intent == UiIntent::CaptureViewport {
+                    self.capture_viewport();
+                }
+            }
+            let forward = coalesce_intents(forward);
+            if !forward.is_empty() {
+                let n = forward.len() as u64;
+                let dropped = self.intents.push_batch(forward) as u64;
+                // Dropped intents will never be applied: keep the counters comparable.
+                self.ui.intents_forwarded = (self.ui.intents_forwarded + n).saturating_sub(dropped);
+            }
             self.render_dirty = true;
             changed = true;
         }
+
+        if std::mem::take(&mut self.ui.scene_dirty) {
+            self.render_dirty = true;
+            changed = true;
+        }
+
+        self.tick_layout_persistence();
 
         if let Some(ref mut r) = self.renderer {
             let (target_w, target_h) = (
@@ -146,6 +322,7 @@ fn render_shell(shell: &DesktopShell, _cx: &mut Cx<DesktopShell>) -> El {
 
 fn poll_shell(shell: &mut DesktopShell, _now: f64, tx: &mut Tx) -> bool {
     if shell.ui.quit_requested {
+        shell.flush_layout();
         tx.close_window();
         return false;
     }
@@ -163,6 +340,7 @@ fn on_key_shell(shell: &mut DesktopShell, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 /// Constructs the configured Rune `App<DesktopShell>` with all 8 named scenes registered.
+/// Layout persistence stays off here (tests); `run_desktop_ui` turns it on.
 pub fn build_desktop_app(
     telemetry: Arc<BoundedLatestSlot<UiSnapshot>>,
     intents: Arc<UiIntentQueue>,
@@ -172,6 +350,7 @@ pub fn build_desktop_app(
         telemetry,
         intents,
         enable_renderer,
+        layout_path: None,
     });
     let spec = AppSpec {
         min_size: Some((MIN_W, MIN_H)),
@@ -203,6 +382,9 @@ pub fn run_desktop_ui(
     intents: Arc<UiIntentQueue>,
 ) -> Result<()> {
     let app = build_desktop_app(telemetry, intents, true);
+    if let Some(cfg) = PENDING_LAUNCH.lock().as_mut() {
+        cfg.layout_path = default_layout_path();
+    }
     app.run();
     Ok(())
 }

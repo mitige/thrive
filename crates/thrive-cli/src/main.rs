@@ -1,6 +1,7 @@
 mod cmd;
 mod gpu_pipeline;
 mod paths;
+mod sandbox;
 mod telemetry;
 
 use anyhow::Result;

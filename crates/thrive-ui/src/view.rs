@@ -6,21 +6,25 @@
 //! Strictly enforces every MAGI law (`magi_0003_f2d65c`) and `spec/06-sober-rune-ui.md`:
 //! - Strict zero-chroma `OKLab` grayscale (`a = 0.0, b = 0.0`) in dark & light themes.
 //! - Full lowercase everywhere (`lc`), zero middle-dot (`·`) separators.
-//! - Zero hero sections, zero status footers (bottom-left `dock-bar` renders ONLY
+//! - Zero hero sections, zero status footers (the top-bar `dock-bar` renders ONLY
 //!   when >= 1 panel is minimized), zero double titles, zero eyebrows, zero panel meta.
 //! - Panel headers contain ONLY the single lowercase title + `–` diminish button.
 //! - Scrollable bodies explicitly bind `.w(panel.w - PANEL_PADDING * 2.0)`.
 
-use crate::state::{FloatingPanel, PanelKind, ThriveUiState};
+use crate::state::{
+    CAMERA_FOV_RANGE, FloatingPanel, LeagueSort, ORBIT_DIST_RANGE, PanelKind, PopulationSort,
+    ThriveUiState,
+};
 use crate::telemetry::{
-    ChoiceTelemetry, DriveReading, InspectorCameraMode, LeagueTelemetry, MindTelemetry,
-    MotorProfileMode, PlantedTrap, PopulationTelemetry, SystemTelemetry, TeamFormat,
+    BallLaunch, ChoiceTelemetry, ControlPolicy, DriveReading, GRAVITY_RANGE, InspectorCameraMode,
+    MindTelemetry, MotorProfileMode, PlantedTrap, PopulationTelemetry, SPEED_RANGE, SimEventKind,
+    SystemTelemetry, TeamFormat,
 };
 use crate::tokens::*;
 use rune::tok::motion;
 use rune::{
-    Align, Cursor, Drag, El, ImageFilter, Phase, ScrollSpec, Shape, SurfaceFit, Tx, canvas, col,
-    el, row, text,
+    Align, Cursor, Drag, El, ImageFilter, Phase, ScrollSpec, Shape, SurfaceFit, Tx, WheelEvent,
+    canvas, col, el, row, text,
 };
 
 /// Projection trait so both standalone `ThriveUiState` tests and desktop `Shell` hosts
@@ -158,6 +162,136 @@ fn format_clock(sec: f32) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+/// A chip that renders muted and ignores presses (feature unavailable on this host).
+fn disabled_chip(key: &str, label: &str, t: MonoTheme) -> El {
+    let txt = lc(label);
+    el().key(key.to_owned())
+        .role("button")
+        .label(txt.clone())
+        .disabled(true)
+        .h(24.0)
+        .px(9.0)
+        .radius(7.0)
+        .continuous_corners()
+        .center()
+        .cursor(Cursor::NotAllowed)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .child(text(txt).font(FONT_LABEL).color(t.ink_muted))
+}
+
+/// Section caption inside a panel body (micro, muted).
+fn caption(label: &str, t: MonoTheme) -> El {
+    text(lc(label)).font(FONT_MICRO).color(t.ink_muted)
+}
+
+/// Horizontal slider: press / drag anywhere on the track to set, wheel to nudge by `step`.
+/// `get` / `set` read and write the bound value on the live state.
+#[allow(clippy::too_many_arguments)]
+fn slider<S: UiHostState>(
+    key: &str,
+    label: &str,
+    shown: &str,
+    range: (f32, f32),
+    step: f32,
+    width: f32,
+    s: &ThriveUiState,
+    get: fn(&ThriveUiState) -> f32,
+    set: fn(&mut ThriveUiState, f32),
+    t: MonoTheme,
+) -> El {
+    let (lo, hi) = range;
+    let value = get(s);
+    let span = (hi - lo).max(f32::EPSILON);
+    let frac = if value.is_finite() {
+        ((value - lo) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let knob = 12.0;
+    let track_w = width.max(60.0);
+    let knob_x = (track_w - knob) * frac;
+    let snap = move |v: f32| ((v / step).round() * step).clamp(lo, hi);
+
+    let track = el()
+        .key(key.to_owned())
+        .role("slider")
+        .label(lc(label))
+        .range_value(f64::from(value), f64::from(lo), f64::from(hi))
+        .range_step(f64::from(step))
+        .w(track_w)
+        .h(24.0)
+        .cursor(Cursor::Pointer)
+        .child(el().absolute(0.0, 9.5).size(track_w, 5.0).radius(2.5).fill(t.track))
+        .child(
+            el().absolute(0.0, 9.5)
+                .size((knob_x + knob * 0.5).max(2.0), 5.0)
+                .radius(2.5)
+                .fill(t.fill_solid),
+        )
+        .child(
+            el().absolute(knob_x, 6.0)
+                .size(knob, knob)
+                .radius(knob * 0.5)
+                .fill(t.ink)
+                .border(1.0, t.surface),
+        )
+        .on_drag(move |st: &mut S, d: &mut Drag, _tx: &mut Tx| {
+            if matches!(d.phase, Phase::Down | Phase::Move) && !d.cancelled() {
+                let f = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+                set(st.ui_mut(), snap(lo + f * span));
+            }
+        })
+        .on_wheel(move |st: &mut S, w: WheelEvent, _tx: &mut Tx| {
+            let delta = if w.dy.abs() >= w.dx.abs() { w.dy } else { -w.dx };
+            if delta == 0.0 {
+                return false;
+            }
+            let ui = st.ui_mut();
+            let cur = get(ui);
+            set(ui, snap(cur + step * delta.signum()));
+            true
+        });
+
+    col()
+        .w(track_w)
+        .gap(3.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(text(lc(label)).font(FONT_MICRO).color(t.ink_secondary))
+                .child(text(lc(shown)).font(FONT_MONO).color(t.ink)),
+        )
+        .child(track)
+}
+
+fn car_label(blue: bool, ordinal: usize) -> String {
+    format!("{}{}", if blue { "b" } else { "o" }, ordinal + 1)
+}
+
+/// Short labels (`b1`, `b2`, `o1`, ...) for every scene car, in scene order.
+fn scene_car_labels(s: &ThriveUiState) -> Vec<String> {
+    let mut blue = 0;
+    let mut orange = 0;
+    s.snapshot
+        .arena
+        .scene
+        .cars
+        .iter()
+        .map(|c| {
+            if c.team == thrive_render::Team::Blue {
+                blue += 1;
+                car_label(true, blue - 1)
+            } else {
+                orange += 1;
+                car_label(false, orange - 1)
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------- Panel 1: arena
 
 fn panel_arena<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> El {
@@ -193,26 +327,61 @@ fn panel_arena<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) ->
         ));
     }
 
+    let paused = s.snapshot.sandbox.paused;
+    let transport = row()
+        .w_full()
+        .gap(5.0)
+        .flex_wrap()
+        .child(action::<S>(
+            chip("btn-play", if paused { "play" } else { "pause" }, false, t),
+            |st| st.toggle_sim_paused(),
+        ))
+        .child(action::<S>(chip("btn-step", "step", false, t), |st| st.step_sim()))
+        .child(action::<S>(chip("btn-kickoff", "kickoff", false, t), |st| {
+            st.reset_kickoff();
+        }))
+        .child(action::<S>(chip("btn-reset-match", "reset match", false, t), |st| {
+            st.reset_match();
+        }));
+
     let mut speed_row = row().w_full().gap(5.0).flex_wrap();
     for (key, lbl, val) in [
+        ("speed-025", "0.25x", 0.25_f32),
         ("speed-05", "0.5x", 0.5_f32),
-        ("speed-10", "1.0x", 1.0_f32),
-        ("speed-20", "2.0x", 2.0_f32),
+        ("speed-10", "1x", 1.0_f32),
+        ("speed-20", "2x", 2.0_f32),
+        ("speed-40", "4x", 4.0_f32),
     ] {
-        let active = (a.playback_speed - val).abs() < 0.05;
+        let active = (a.playback_speed - val).abs() < 0.01;
         speed_row = speed_row.child(action::<S>(chip(key, lbl, active, t), move |st| {
             st.set_playback_speed(val);
         }));
+    }
+    let speed_slider = slider::<S>(
+        "slider-speed",
+        "playback speed",
+        &format!("{:.2}x", a.playback_speed),
+        SPEED_RANGE,
+        0.05,
+        inner_w,
+        s,
+        |u| u.snapshot.arena.playback_speed,
+        ThriveUiState::set_playback_speed,
+        t,
+    );
+
+    let mut follow_row = row().w_full().gap(5.0).flex_wrap();
+    for (i, lbl) in scene_car_labels(s).into_iter().enumerate() {
+        follow_row = follow_row.child(action::<S>(
+            chip(&format!("follow-{i}"), &lbl, s.follow_car == i, t),
+            move |st| st.set_follow_car(i),
+        ));
     }
 
     let mut cam_row = row().w_full().gap(5.0).flex_wrap();
     for cam in InspectorCameraMode::ALL {
         let active = a.camera_mode == cam;
-        let k = match cam {
-            InspectorCameraMode::BallCam => "cam-ball",
-            InspectorCameraMode::CarCam => "cam-car",
-            InspectorCameraMode::Director => "cam-director",
-        };
+        let k = cam.key_id();
         cam_row = cam_row.child(action::<S>(chip(k, cam.label(), active, t), move |st| {
             st.set_camera_mode(cam);
         }));
@@ -272,12 +441,21 @@ fn panel_arena<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) ->
     col()
         .w(inner_w)
         .gap(8.0)
+        // Most-used live controls first so they sit above the fold of the default panel.
+        .child(transport)
+        .child(speed_slider)
+        .child(speed_row)
+        .child(hairline(t))
+        .child(caption("camera", t))
+        .child(cam_row)
+        .child(caption("overlays", t))
+        .child(ov_row)
+        .child(caption("follow car", t))
+        .child(follow_row)
+        .child(hairline(t))
+        .child(caption("arena slot", t))
         .child(slot_row)
         .child(fmt_row)
-        .child(speed_row)
-        .child(cam_row)
-        .child(ov_row)
-        .child(hairline(t))
         .child(metrics)
 }
 
@@ -535,7 +713,22 @@ fn panel_population<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoThem
             .child(text("id  co  elo   tur   ccs  k    role").font(FONT_MICRO).color(t.ink_muted)),
     );
 
-    if pop.minds.is_empty() {
+    let mut sort_row = row().w_full().gap(5.0).flex_wrap().center_y().child(caption("sort", t));
+    for sort in PopulationSort::ALL {
+        sort_row = sort_row.child(action::<S>(
+            chip(&format!("pop-sort-{}", sort.label()), sort.label(), s.population_sort == sort, t),
+            move |st| st.set_population_sort(sort),
+        ));
+    }
+    let mut minds: Vec<_> = pop.minds.iter().collect();
+    match s.population_sort {
+        PopulationSort::Id => minds.sort_by_key(|m| m.id),
+        PopulationSort::Elo => minds.sort_by(|a, b| b.elo.total_cmp(&a.elo)),
+        PopulationSort::Ccs => minds.sort_by(|a, b| b.ccs.total_cmp(&a.ccs)),
+        PopulationSort::Turing => minds.sort_by(|a, b| b.turing.total_cmp(&a.turing)),
+    }
+
+    if minds.is_empty() {
         table = table.child(
             el().w_full()
                 .px(8.0)
@@ -546,7 +739,7 @@ fn panel_population<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoThem
                 .child(text("p=16 pool awaiting boot").font(FONT_MICRO).color(t.ink_muted)),
         );
     } else {
-        for m in &pop.minds {
+        for m in minds {
             let mid = m.id;
             let is_sel = mid == selected;
             let co = if m.cohort == "fast" { "f" } else { "s" };
@@ -586,6 +779,7 @@ fn panel_population<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoThem
         .child(pareto_caption)
         .child(pareto_canvas(pop, inner_w, selected, t))
         .child(hairline(t))
+        .child(sort_row)
         .child(table)
 }
 
@@ -760,7 +954,8 @@ fn panel_mind(m: &MindTelemetry, inner_w: f32, t: MonoTheme) -> El {
 
 // ---------------------------------------------------------------- Panel 5: league
 
-fn panel_league<S: UiHostState>(l: &LeagueTelemetry, inner_w: f32, t: MonoTheme) -> El {
+fn panel_league<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> El {
+    let l = &s.snapshot.league;
     let clean_count = l.bots.iter().filter(|b| !b.historical).count();
 
     let bridge_row = row()
@@ -847,7 +1042,52 @@ fn panel_league<S: UiHostState>(l: &LeagueTelemetry, inner_w: f32, t: MonoTheme)
             ),
     );
 
-    for (idx, bot) in l.bots.iter().enumerate() {
+    let mut tiers: Vec<&str> = Vec::new();
+    for b in &l.bots {
+        if !tiers.contains(&b.tier.as_str()) {
+            tiers.push(b.tier.as_str());
+        }
+    }
+    let mut sort_row = row().w_full().gap(5.0).flex_wrap().center_y().child(caption("sort", t));
+    for sort in LeagueSort::ALL {
+        sort_row = sort_row.child(action::<S>(
+            chip(&format!("league-sort-{}", sort.label()), sort.label(), s.league_sort == sort, t),
+            move |st| st.set_league_sort(sort),
+        ));
+    }
+    let mut tier_row = row()
+        .w_full()
+        .gap(5.0)
+        .flex_wrap()
+        .center_y()
+        .child(caption("tier", t))
+        .child(action::<S>(
+            chip("league-tier-all", "all", s.league_tier.is_none(), t),
+            |st| st.set_league_tier(None),
+        ));
+    for (i, tier) in tiers.iter().enumerate() {
+        let owned = (*tier).to_owned();
+        let active = s.league_tier.as_deref() == Some(*tier);
+        tier_row = tier_row.child(action::<S>(
+            chip(&format!("league-tier-{i}"), tier, active, t),
+            move |st| st.set_league_tier(Some(owned.clone())),
+        ));
+    }
+
+    let mut bots: Vec<(usize, &crate::telemetry::LeagueBotEntry)> = l
+        .bots
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| s.league_tier.as_deref().is_none_or(|tier| b.tier == tier))
+        .collect();
+    match s.league_sort {
+        LeagueSort::Elo => bots.sort_by(|a, b| b.1.elo.total_cmp(&a.1.elo)),
+        LeagueSort::Winrate => bots.sort_by(|a, b| b.1.winrate.total_cmp(&a.1.winrate)),
+        LeagueSort::Games => bots.sort_by_key(|b| std::cmp::Reverse(b.1.games)),
+        LeagueSort::Name => bots.sort_by(|a, b| a.1.name.cmp(&b.1.name)),
+    }
+
+    for (idx, bot) in bots {
         ladder = ladder.child(
             row()
                 .key(format!("league-bot-{idx}"))
@@ -903,6 +1143,8 @@ fn panel_league<S: UiHostState>(l: &LeagueTelemetry, inner_w: f32, t: MonoTheme)
         .child(bridge_row)
         .child(quarantine_row)
         .child(hairline(t))
+        .child(sort_row)
+        .child(tier_row)
         .child(ladder)
 }
 
@@ -1049,6 +1291,369 @@ fn panel_system<S: UiHostState>(sys: &SystemTelemetry, inner_w: f32, t: MonoThem
         .child(ckpt_row)
 }
 
+// ---------------------------------------------------------------- Panel 7: sandbox
+
+fn no_host_note(t: MonoTheme) -> El {
+    el().w_full()
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(t.surface_alt)
+        .border(1.0, t.border_focus)
+        .child(
+            text("no live sandbox on this host: run thrive ui to drive the simulation")
+                .font(FONT_MICRO)
+                .color(t.ink_secondary)
+                .wrap(),
+        )
+}
+
+fn panel_sandbox<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> El {
+    let sb = &s.snapshot.sandbox;
+    let mut body = col().w(inner_w).gap(8.0);
+    if !sb.live {
+        body = body.child(no_host_note(t));
+    }
+
+    let stats = row()
+        .key("sandbox-stats")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(t.surface_alt)
+        .border(1.0, t.border)
+        .child(stat_cell("sb-time", "sim", &format!("{:.1}s", sb.sim_time), t))
+        .child(stat_cell("sb-ball-speed", "ball uu/s", &format!("{:.0}", sb.ball_speed), t))
+        .child(stat_cell("sb-ball-z", "ball z", &format!("{:.0}", sb.ball_height), t))
+        .child(stat_cell("sb-goals", "goals", &sb.goals.to_string(), t));
+
+    let transport = row()
+        .w_full()
+        .gap(5.0)
+        .flex_wrap()
+        .child(action::<S>(
+            chip("sb-play", if sb.paused { "play" } else { "pause" }, false, t),
+            |st| st.toggle_sim_paused(),
+        ))
+        .child(action::<S>(chip("sb-step", "step", false, t), |st| st.step_sim()))
+        .child(action::<S>(chip("sb-kickoff", "kickoff", false, t), |st| {
+            st.reset_kickoff();
+        }))
+        .child(action::<S>(chip("sb-reset-match", "reset match", false, t), |st| {
+            st.reset_match();
+        }));
+
+    let mut policy_row = row().w_full().gap(5.0).flex_wrap();
+    for policy in ControlPolicy::ALL {
+        let key = format!("policy-{}", policy.label());
+        let node = if policy == ControlPolicy::Brain && !sb.brain_available {
+            disabled_chip(&key, "brain (no checkpoint)", t)
+        } else {
+            action::<S>(chip(&key, policy.label(), sb.policy == policy, t), move |st| {
+                st.set_control_policy(policy);
+            })
+        };
+        policy_row = policy_row.child(node);
+    }
+
+    let gravity = slider::<S>(
+        "slider-gravity",
+        "gravity z",
+        &format!("{:.0} uu/s2", sb.gravity_z),
+        GRAVITY_RANGE,
+        10.0,
+        inner_w,
+        s,
+        |u| u.snapshot.sandbox.gravity_z,
+        ThriveUiState::set_gravity,
+        t,
+    );
+    let mut grav_row = row().w_full().gap(5.0).flex_wrap();
+    for (key, lbl, g) in [
+        ("grav-zero", "zero", 0.0_f32),
+        ("grav-moon", "moon", -108.0),
+        ("grav-default", "default", crate::telemetry::DEFAULT_GRAVITY_Z),
+        ("grav-heavy", "heavy", -1300.0),
+    ] {
+        let active = (sb.gravity_z - g).abs() < 0.5;
+        grav_row = grav_row.child(action::<S>(chip(key, lbl, active, t), move |st| st.set_gravity(g)));
+    }
+
+    let boost_row = row().w_full().gap(5.0).flex_wrap().child(action::<S>(
+        chip("sb-boost", "unlimited boost", sb.unlimited_boost, t),
+        |st| st.toggle_unlimited_boost(),
+    ));
+
+    let mut launch_row = row().w_full().gap(5.0).flex_wrap();
+    for launch in BallLaunch::ALL {
+        launch_row = launch_row.child(action::<S>(
+            chip(launch.key_id(), launch.label(), false, t),
+            move |st| st.launch_ball(launch),
+        ));
+    }
+
+    // Fixed column grid shared by the header and every row: label | speed bar + value |
+    // boost bar + value | state. Values sit right after their own bar.
+    const LABEL_W: f32 = 22.0;
+    const SPEED_NUM_W: f32 = 30.0;
+    const BOOST_NUM_W: f32 = 22.0;
+    let bar_w = (inner_w * 0.2).clamp(36.0, 110.0);
+    let speed_col = bar_w + 6.0 + SPEED_NUM_W;
+    let boost_col = bar_w + 4.0 + BOOST_NUM_W;
+    let header = row()
+        .w_full()
+        .px(7.0)
+        .gap(6.0)
+        .child(caption("car", t).w(LABEL_W))
+        .child(caption("speed uu/s", t).w(speed_col))
+        .child(caption("boost", t).w(boost_col))
+        .child(caption("state", t));
+    let mut cars = col().w_full().gap(3.0);
+    if sb.cars.is_empty() {
+        cars = cars.child(caption("no cars", t));
+    }
+    for (i, c) in sb.cars.iter().enumerate() {
+        let followed = s.follow_car == i;
+        let state = if c.demolished {
+            "demo"
+        } else if c.supersonic && !c.on_ground {
+            "air ss"
+        } else if c.supersonic {
+            "ss"
+        } else if !c.on_ground {
+            "air"
+        } else {
+            "ground"
+        };
+        cars = cars.child(action::<S>(
+            row()
+                .key(format!("car-row-{i}"))
+                .role("button")
+                .label(lc(&format!("follow car {}", c.label)))
+                .w_full()
+                .h(24.0)
+                .px(6.0)
+                .gap(6.0)
+                .radius(5.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .fill(if followed { t.surface_active } else { t.surface_alt })
+                .border(1.0, if followed { t.border_focus } else { t.border })
+                .hover(t.surface_hover)
+                .child(text(lc(&c.label)).w(LABEL_W).font(FONT_MONO).color(t.ink))
+                .child(
+                    row()
+                        .w(speed_col)
+                        .gap(6.0)
+                        .center_y()
+                        .child(meter_bar(bar_w, c.speed / 2300.0, Some(2200.0 / 2300.0), t))
+                        .child(
+                            text(format!("{:.0}", c.speed))
+                                .w(SPEED_NUM_W)
+                                .font(FONT_MICRO)
+                                .color(t.ink),
+                        ),
+                )
+                .child(
+                    row()
+                        .w(boost_col)
+                        .gap(4.0)
+                        .center_y()
+                        .child(meter_bar(bar_w, c.boost / 100.0, None, t))
+                        .child(
+                            text(format!("{:.0}", c.boost))
+                                .w(BOOST_NUM_W)
+                                .font(FONT_MICRO)
+                                .color(t.ink),
+                        ),
+                )
+                .child(text(state).font(FONT_MICRO).color(t.ink_secondary).truncate()),
+            move |st| st.set_follow_car(i),
+        ));
+    }
+
+    body.child(stats)
+        .child(transport)
+        .child(hairline(t))
+        .child(caption("control", t))
+        .child(policy_row)
+        .child(gravity)
+        .child(grav_row)
+        .child(boost_row)
+        .child(hairline(t))
+        .child(caption("ball", t))
+        .child(launch_row)
+        .child(hairline(t))
+        .child(header)
+        .child(cars)
+}
+
+// ---------------------------------------------------------------- Panel 8: events
+
+/// Most event lines rendered at once (the host keeps a larger ring).
+const EVENT_ROWS_MAX: usize = 120;
+
+fn panel_events<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> El {
+    let sb = &s.snapshot.sandbox;
+    let mut body = col().w(inner_w).gap(8.0);
+    if !sb.live {
+        body = body.child(no_host_note(t));
+    }
+
+    let mut filter_row = row().w_full().gap(5.0).flex_wrap();
+    for kind in SimEventKind::ALL {
+        let on = s.event_filter & kind.bit() != 0;
+        filter_row = filter_row.child(action::<S>(
+            chip(&format!("ev-filter-{}", kind.label()), kind.label(), on, t),
+            move |st| st.toggle_event_filter(kind),
+        ));
+    }
+
+    let shown: Vec<_> = sb
+        .events
+        .iter()
+        .rev()
+        .filter(|e| s.event_filter & e.kind.bit() != 0)
+        .take(EVENT_ROWS_MAX)
+        .collect();
+
+    let head = row()
+        .w_full()
+        .justify_between()
+        .center_y()
+        .child(
+            text(lc(&format!("{} shown  {} total", shown.len(), sb.total_events)))
+                .font(FONT_MICRO)
+                .color(t.ink_secondary),
+        )
+        .child(action::<S>(chip("ev-clear", "clear", false, t), |st| st.clear_events()));
+
+    let mut list = col().key("event-list").w_full().gap(2.0);
+    if shown.is_empty() {
+        list = list.child(caption("no events", t));
+    }
+    for e in shown {
+        list = list.child(
+            row()
+                .key(format!("ev-{}", e.seq))
+                .w_full()
+                .gap(6.0)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(if e.kind == SimEventKind::Goal { t.surface_active } else { t.surface_alt })
+                .child(text(format!("{:7.2}", e.time)).w(48.0).font(FONT_MICRO).color(t.ink_muted))
+                .child(text(e.kind.label()).w(48.0).font(FONT_MICRO).color(t.ink_secondary))
+                .child(text(lc(&e.text)).font(FONT_MICRO).color(t.ink).truncate()),
+        );
+    }
+
+    body.child(filter_row).child(head).child(hairline(t)).child(list)
+}
+
+// ---------------------------------------------------------------- Panel 9: view
+
+const SHORTCUTS: [(&str, &str); 16] = [
+    ("space", "play / pause"),
+    (".", "step one tick"),
+    ("r", "kickoff"),
+    ("shift+r", "reset match"),
+    ("[  ]", "slower / faster"),
+    ("c", "next camera"),
+    ("f", "follow next car"),
+    ("0", "reset orbit"),
+    ("drag 3d", "orbit"),
+    ("wheel 3d", "zoom"),
+    ("1  2  3", "fov / toi / attention"),
+    ("h", "hide panels"),
+    ("t  m", "theme / 3d mode"),
+    ("tab", "next panel"),
+    ("ctrl+1..9", "workspace"),
+    ("super+alt+arrow", "carry panel"),
+];
+
+fn panel_view<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> El {
+    let fov = slider::<S>(
+        "slider-fov",
+        "camera fov",
+        &format!("{:.0} deg", s.camera_fov),
+        CAMERA_FOV_RANGE,
+        1.0,
+        inner_w,
+        s,
+        |u| u.camera_fov,
+        ThriveUiState::set_camera_fov,
+        t,
+    );
+    let zoom = slider::<S>(
+        "slider-zoom",
+        "camera distance",
+        &format!("{:.0} uu", s.orbit_dist),
+        ORBIT_DIST_RANGE,
+        50.0,
+        inner_w,
+        s,
+        |u| u.orbit_dist,
+        |u, v| {
+            u.orbit_dist = v;
+            u.finalize_scene();
+        },
+        t,
+    );
+
+    let mut cam_row = row().w_full().gap(5.0).flex_wrap();
+    for cam in InspectorCameraMode::ALL {
+        cam_row = cam_row.child(action::<S>(
+            chip(&format!("view-{}", cam.key_id()), cam.label(), s.snapshot.arena.camera_mode == cam, t),
+            move |st| st.set_camera_mode(cam),
+        ));
+    }
+
+    let actions = row()
+        .w_full()
+        .gap(5.0)
+        .flex_wrap()
+        .child(action::<S>(chip("view-reset-orbit", "reset camera", false, t), |st| {
+            st.reset_orbit();
+        }))
+        .child(action::<S>(chip("view-follow-next", "follow next", false, t), |st| {
+            st.follow_next_car();
+        }))
+        .child(action::<S>(chip("view-capture", "capture png", false, t), |st| {
+            st.request_capture();
+        }))
+        .child(action::<S>(chip("view-hide-panels", "hide panels", false, t), |st| {
+            st.toggle_hide_workspace_panels();
+        }))
+        .child(action::<S>(chip("view-reset-layout", "reset layout", false, t), |st| {
+            st.reset_layout();
+        }));
+
+    let mut body = col()
+        .w(inner_w)
+        .gap(8.0)
+        .child(cam_row)
+        .child(fov)
+        .child(zoom)
+        .child(actions);
+    if !s.status_note.is_empty() {
+        body = body.child(
+            text(lc(&s.status_note))
+                .key("view-status")
+                .font(FONT_MICRO)
+                .color(t.ink_secondary)
+                .wrap(),
+        );
+    }
+    let mut keys = col().w_full().gap(2.0);
+    for (k, what) in SHORTCUTS {
+        keys = keys.child(kv_row(k, what, t));
+    }
+    body.child(hairline(t)).child(caption("shortcuts", t)).child(keys)
+}
+
 // ---------------------------------------------------------------- Floating Panel Chrome
 
 fn build_floating_panel<S: UiHostState>(
@@ -1098,14 +1703,19 @@ fn build_floating_panel<S: UiHostState>(
             let ui = state.ui_mut();
             match drag.phase {
                 Phase::Down => {
+                    if drag.clicks >= 2 {
+                        // Double-click on the header: maximize / restore.
+                        ui.toggle_maximize(kind);
+                        return;
+                    }
                     ui.focus_panel(kind);
                     let p = ui.panel_mut(kind);
+                    p.restore_rect = None;
                     p.drag_origin = Some((p.x, p.y));
                 }
                 Phase::Move => {
-                    let (ox, oy) = {
-                        let p = ui.panel(kind);
-                        p.drag_origin.unwrap_or((p.x, p.y))
+                    let Some((ox, oy)) = ui.panel(kind).drag_origin else {
+                        return;
                     };
                     if drag.cancelled() {
                         let p = ui.panel_mut(kind);
@@ -1141,8 +1751,11 @@ fn build_floating_panel<S: UiHostState>(
         PanelKind::Choice => panel_choice::<S>(s, inner_w, t),
         PanelKind::Population => panel_population::<S>(s, inner_w, t),
         PanelKind::Mind => panel_mind(&s.snapshot.mind, inner_w, t),
-        PanelKind::League => panel_league::<S>(&s.snapshot.league, inner_w, t),
+        PanelKind::League => panel_league::<S>(s, inner_w, t),
         PanelKind::System => panel_system::<S>(&s.snapshot.system, inner_w, t),
+        PanelKind::Sandbox => panel_sandbox::<S>(s, inner_w, t),
+        PanelKind::Events => panel_events::<S>(s, inner_w, t),
+        PanelKind::View => panel_view::<S>(s, inner_w, t),
     };
 
     let scrollable_body = col()
@@ -1153,6 +1766,55 @@ fn build_floating_panel<S: UiHostState>(
         .py(12.0)
         .scroll(ScrollSpec::default())
         .child(inner.w(inner_w));
+
+    // Bottom-right resize grip (inside the body area, never in the header).
+    let grip = el()
+        .key(format!("resize-{}", kind.title()))
+        .role("button")
+        .label(format!("resize {}", kind.title()))
+        .absolute(panel.w - 24.0, panel.h - 24.0)
+        .size(22.0, 22.0)
+        .cursor(Cursor::ResizeNwse)
+        .child(
+            canvas(
+                Shape::new()
+                    .line([20.0, 11.0], [11.0, 20.0], 1.0, rune::LineCap::Round, t.ink_muted)
+                    .line([20.0, 16.0], [16.0, 20.0], 1.0, rune::LineCap::Round, t.ink_muted)
+                    .view_box(22.0, 22.0),
+            )
+            .w_full()
+            .h_full(),
+        )
+        .on_drag(move |state: &mut S, drag: &mut Drag, _tx: &mut Tx| {
+            let ui = state.ui_mut();
+            match drag.phase {
+                Phase::Down => {
+                    ui.focus_panel(kind);
+                    let p = ui.panel_mut(kind);
+                    p.restore_rect = None;
+                    p.resize_origin = Some((p.w, p.h));
+                }
+                Phase::Move => {
+                    let Some((ow, oh)) = ui.panel(kind).resize_origin else {
+                        return;
+                    };
+                    let (w, h) = ui.clamp_panel_size(kind, ow + drag.dx, oh + drag.dy);
+                    let p = ui.panel_mut(kind);
+                    p.w = w;
+                    p.h = h;
+                }
+                Phase::Up => {
+                    let p = ui.panel_mut(kind);
+                    if drag.cancelled()
+                        && let Some((ow, oh)) = p.resize_origin
+                    {
+                        p.w = ow;
+                        p.h = oh;
+                    }
+                    p.resize_origin = None;
+                }
+            }
+        });
 
     col()
         .key(kind.key_id())
@@ -1167,6 +1829,7 @@ fn build_floating_panel<S: UiHostState>(
         .on_background_press(move |state: &mut S| state.ui_mut().focus_panel(kind))
         .child(header)
         .child(scrollable_body)
+        .child(grip)
 }
 
 // ---------------------------------------------------------------- Top-Level Pure View
@@ -1204,12 +1867,19 @@ pub fn view_for_state<S: UiHostState>(s: &ThriveUiState) -> El {
     controls = controls.child(action::<S>(
         chip(
             "btn-train",
-            if s.training_active { "pause" } else { "train" },
+            if s.training_active { "training on" } else { "training off" },
             s.training_active,
             t,
         ),
         |st| st.toggle_training(),
     ));
+    if s.snapshot.sandbox.live {
+        let paused = s.snapshot.sandbox.paused;
+        controls = controls.child(action::<S>(
+            chip("btn-sim", if paused { "sim paused" } else { "sim live" }, !paused, t),
+            |st| st.toggle_sim_paused(),
+        ));
+    }
     controls = controls.child(action::<S>(
         chip("btn-dusk", "dusk", s.dusk_active, t),
         |st| st.trigger_dusk(),
@@ -1275,6 +1945,46 @@ pub fn view_for_state<S: UiHostState>(s: &ThriveUiState) -> El {
 
     controls = controls.child(win_min_btn).child(win_close_btn);
 
+    // `dock-bar` of minimized panels lives in the top bar (next to the workspace strip) so it
+    // never covers the bottom of a floating panel; it renders ONLY when >= 1 panel on the
+    // active workspace is minimized.
+    let minimized_here: Vec<PanelKind> = s
+        .panels
+        .iter()
+        .filter(|p| p.workspace == s.active_workspace && p.minimized)
+        .map(|p| p.kind)
+        .collect();
+    let mut left = row()
+        .gap(12.0)
+        .center_y()
+        .child(text("thrive").font(FONT_PANEL).color(t.ink))
+        .child(ws_strip);
+    if !minimized_here.is_empty() {
+        let mut dock = row().key("dock-bar").gap(6.0).center_y();
+        for kind in minimized_here {
+            dock = dock.child(action::<S>(
+                el().key(format!("dock-{}", kind.title()))
+                    .role("button")
+                    .label(format!("restore {}", kind.title()))
+                    .h(24.0)
+                    .px(10.0)
+                    .gap(5.0)
+                    .radius(6.0)
+                    .continuous_corners()
+                    .center()
+                    .fill(t.surface_alt)
+                    .border(1.0, t.border_focus)
+                    .hover(t.surface_hover)
+                    .press(t.surface_active)
+                    .cursor(Cursor::Pointer)
+                    .child(text("+").font(FONT_MICRO).color(t.ink_secondary))
+                    .child(text(kind.title()).font(FONT_LABEL).color(t.ink)),
+                move |st| st.toggle_minimize(kind),
+            ));
+        }
+        left = left.child(el().size(1.0, 18.0).fill(t.border)).child(dock);
+    }
+
     let top_bar = row()
         .key("top-bar")
         .w_full()
@@ -1286,21 +1996,45 @@ pub fn view_for_state<S: UiHostState>(s: &ThriveUiState) -> El {
         .fill(t.surface)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .window_drag()
-        .child(
-            row()
-                .gap(12.0)
-                .center_y()
-                .child(text("thrive").font(FONT_PANEL).color(t.ink))
-                .child(ws_strip),
-        )
+        .child(left)
         .child(controls);
 
     // Full-bleed live 3D stadium viewport rendered behind floating frosted panels.
+    // Drag = orbit around the ball, wheel = zoom (every camera mode).
     let viewport = el()
         .key("viewport-3d")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .pixels_fit(&s.viewport_pixels, SurfaceFit::Fill)
-        .image_filter(ImageFilter::Linear);
+        .image_filter(ImageFilter::Linear)
+        .cursor(if s.orbit_drag_origin.is_some() {
+            Cursor::Grabbing
+        } else {
+            Cursor::Default
+        })
+        .on_drag(|state: &mut S, drag: &mut Drag, _tx: &mut Tx| {
+            let ui = state.ui_mut();
+            match drag.phase {
+                Phase::Down => ui.begin_orbit_drag(),
+                Phase::Move => {
+                    if !drag.cancelled() {
+                        ui.update_orbit_drag(drag.dx, drag.dy);
+                    }
+                }
+                Phase::Up => {
+                    if drag.cancelled() {
+                        ui.cancel_active_drag();
+                    }
+                    ui.end_orbit_drag();
+                }
+            }
+        })
+        .on_wheel(|state: &mut S, w: WheelEvent, _tx: &mut Tx| {
+            if w.dy == 0.0 {
+                return false;
+            }
+            state.ui_mut().zoom_camera(-w.dy);
+            true
+        });
 
     let mut stage = el()
         .key("workspace-stage")
@@ -1327,42 +2061,6 @@ pub fn view_for_state<S: UiHostState>(s: &ThriveUiState) -> El {
         stage = stage.child(build_floating_panel::<S>(s, &s.panels[idx], t));
     }
 
-    // Compact bottom-left `dock-bar`: renders ONLY when >= 1 panel on the active workspace
-    // is minimized; disappears completely when empty (zero bottom status footer!).
-    let minimized_here: Vec<PanelKind> = s
-        .panels
-        .iter()
-        .filter(|p| p.workspace == s.active_workspace && p.minimized)
-        .map(|p| p.kind)
-        .collect();
-
-    if !minimized_here.is_empty() {
-        let mut dock = row()
-            .key("dock-bar")
-            .gap(8.0)
-            .pin(Some(16.0), None, None, Some(16.0));
-        for kind in minimized_here {
-            dock = dock.child(action::<S>(
-                el().key(format!("dock-{}", kind.title()))
-                    .role("button")
-                    .label(format!("restore {}", kind.title()))
-                    .h(28.0)
-                    .px(12.0)
-                    .radius(8.0)
-                    .continuous_corners()
-                    .center()
-                    .backdrop_blur(20.0)
-                    .fill(t.surface)
-                    .border(1.0, t.border_focus)
-                    .hover(t.surface_hover)
-                    .press(t.surface_active)
-                    .cursor(Cursor::Pointer)
-                    .child(text(kind.title()).font(FONT_LABEL).color(t.ink)),
-                move |st| st.toggle_minimize(kind),
-            ));
-        }
-        stage = stage.child(dock);
-    }
 
     col().w_full().h_full().fill(t.bg).child(stage)
 }

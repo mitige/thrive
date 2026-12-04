@@ -4,10 +4,17 @@
 //! zero-chrome, floating panel drag/clamp/Escape-rollback, workspace carry,
 //! telemetry slot, and headless monochrome 3D PNG snapshot tests for `thrive-ui`.
 
-use crate::host::{DesktopShell, build_desktop_app, save_headless_3d_snapshot};
-use crate::state::{PanelKind, ThriveUiState};
+use crate::host::{
+    DesktopShell, build_desktop_app, coalesce_intents, load_layout, save_headless_3d_snapshot,
+    save_layout,
+};
+use crate::state::{
+    CAMERA_FOV_RANGE, EVENT_FILTER_ALL, ORBIT_DIST_RANGE, PANEL_MIN_H, PANEL_MIN_W, PanelKind,
+    ThriveUiState, UiLayout,
+};
 use crate::telemetry::{
-    BoundedLatestSlot, InspectorCameraMode, MotorProfileMode, PlantedTrap, TeamFormat, UiIntent,
+    BallLaunch, BoundedLatestSlot, CarTelemetry, ControlPolicy, GRAVITY_RANGE, InspectorCameraMode,
+    MotorProfileMode, PlantedTrap, SimEventEntry, SimEventKind, TeamFormat, UiIntent,
     UiIntentQueue, UiSnapshot,
 };
 use crate::tokens::{MonoTheme, TOP_BAR_H, VIEWPORT_H, VIEWPORT_W, lc};
@@ -151,8 +158,8 @@ fn lowercase_everywhere_and_zero_middle_dots_across_all_8_scenes() {
 
 #[test]
 fn zero_panel_meta_zero_double_titles_and_zero_status_footer() {
-    // Check both Workspace 1 (arena, choice, population, mind) and Workspace 2 (league, system).
-    for ws in [0usize, 1usize] {
+    // Workspace 1 (arena, choice, population, mind), 2 (league, system), 3 (sandbox, events, view).
+    for ws in [0usize, 1usize, 2usize] {
         let mut st = ThriveUiState::named_scene("training");
         st.switch_workspace(ws);
         let rt = runtime(st);
@@ -164,15 +171,15 @@ fn zero_panel_meta_zero_double_titles_and_zero_status_footer() {
         );
 
         let elements = rt.elements();
-        let expected_panels: &[PanelKind] = if ws == 0 {
-            &[
+        let expected_panels: &[PanelKind] = match ws {
+            0 => &[
                 PanelKind::Arena,
                 PanelKind::Choice,
                 PanelKind::Population,
                 PanelKind::Mind,
-            ]
-        } else {
-            &[PanelKind::League, PanelKind::System]
+            ],
+            1 => &[PanelKind::League, PanelKind::System],
+            _ => &[PanelKind::Sandbox, PanelKind::Events, PanelKind::View],
         };
 
         for &kind in expected_panels {
@@ -260,6 +267,10 @@ fn zero_pairwise_overlap_on_workspace_1_and_workspace_2_with_open_center_viewpor
             ],
         ),
         (1usize, vec![PanelKind::League, PanelKind::System]),
+        (
+            2usize,
+            vec![PanelKind::Sandbox, PanelKind::Events, PanelKind::View],
+        ),
     ] {
         let mut st = ThriveUiState::named_scene("training");
         st.switch_workspace(ws);
@@ -410,7 +421,7 @@ fn mouse_drag_clamping_escape_rollback_z_order_and_dock_minimize_restore() {
     assert!(rt.state.panel(PanelKind::Arena).minimized);
     assert!(rt.find("dock-arena").is_some());
 
-    // Restore both via bottom-left dock pills -> `dock-bar` disappears completely.
+    // Restore both via the top-bar dock pills -> `dock-bar` disappears completely.
     press(&mut rt, "dock-choice");
     assert!(!rt.state.panel(PanelKind::Choice).minimized);
     assert!(rt.find("panel-choice").is_some());
@@ -430,14 +441,14 @@ fn super_alt_arrow_and_fallback_create_workspace_3_and_carry_focused_panel() {
         .headless_runtime((VIEWPORT_W, VIEWPORT_H), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    // Default has Workspaces [1, 2]. Switch to Workspace 2 (idx 1) and focus `system`.
+    // Default has Workspaces [1, 2, 3]. Switch to Workspace 2 (idx 1) and focus `system`.
     rt.state.ui.switch_workspace(1);
     rt.state.ui.focus_panel(PanelKind::System);
     rt.frame(0.016);
-    assert_eq!(rt.state.ui.workspaces, vec![1, 2]);
+    assert_eq!(rt.state.ui.workspaces, vec![1, 2, 3]);
     assert_eq!(rt.state.ui.active_workspace, 1);
 
-    // Super + Alt + Right creates Workspace 3 and carries focused `system` panel!
+    // Super + Alt + Right carries focused `system` panel into Workspace 3.
     rt.key(KeyEvent {
         key: Key::Right,
         mods: Mods {
@@ -483,6 +494,19 @@ fn super_alt_arrow_and_fallback_create_workspace_3_and_carry_focused_panel() {
     rt.frame(0.064);
     assert_eq!(rt.state.ui.active_workspace, 2);
     assert_eq!(rt.state.ui.panel(PanelKind::System).workspace, 2);
+
+    // From the last workspace, Super + Alt + Right creates Workspace 4.
+    rt.key(KeyEvent {
+        key: Key::Right,
+        mods: Mods {
+            logo: true,
+            alt: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(0.080);
+    assert_eq!(rt.state.ui.workspaces, vec![1, 2, 3, 4]);
+    assert_eq!(rt.state.ui.panel(PanelKind::System).workspace, 3);
 }
 
 #[test]
@@ -494,10 +518,15 @@ fn top_bar_and_panel_controls_emit_intents_and_mutate_state() {
     press(&mut rt, "btn-motor");
     press(&mut rt, "btn-3d-mode");
     press(&mut rt, "btn-theme");
-    press(&mut rt, "arena-next");
-    press(&mut rt, "fmt-1v1");
+    // Live controls (camera, overlays) sit above the fold of the default arena panel.
     press(&mut rt, "cam-car");
     press(&mut rt, "ov-fov");
+    // The arena-slot section is below the fold: scroll the arena body to reach it.
+    let (bx, by) = rt.find("scroll-arena").expect("arena body");
+    rt.wheel_xy(bx, by, 0.0, -400.0);
+    settle(&mut rt);
+    press(&mut rt, "arena-next");
+    press(&mut rt, "fmt-1v1");
     press(&mut rt, "trap-rl-p1");
 
     assert!(!rt.state.training_active);
@@ -519,7 +548,8 @@ fn top_bar_and_panel_controls_emit_intents_and_mutate_state() {
     assert_eq!(rt.state.active_workspace, 1);
     press(&mut rt, "btn-rlbot-bridge");
     press(&mut rt, "btn-ckpt-verify");
-    assert!(rt.state.snapshot.league.rlbot_v5_connected);
+    // Only the host may report a live bridge or a verified checkpoint: no optimistic fake.
+    assert!(!rt.state.snapshot.league.rlbot_v5_connected);
 
     let intents = rt.state.drain_intents();
     assert!(intents.contains(&UiIntent::SetTraining(false)));
@@ -604,4 +634,655 @@ fn headless_monochrome_3d_stadium_snapshots_render_pngs_with_zero_chroma_pixels(
         ALL_NAMED_SCENES.len(),
         out_dir.display()
     );
+}
+
+
+// ---------------------------------------------------------------- sandbox / events / view
+
+/// Training snapshot plus a live sandbox readout (4 cars, mixed-case events).
+fn live_snapshot() -> UiSnapshot {
+    let mut snap = UiSnapshot::training();
+    let sb = &mut snap.sandbox;
+    sb.live = true;
+    sb.sim_time = 12.5;
+    sb.ball_speed = 1430.0;
+    sb.ball_height = 320.0;
+    sb.goals = 2;
+    sb.cars = ["b1", "b2", "o1", "o2"]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| CarTelemetry {
+            id: i as u32 + 1,
+            blue: i < 2,
+            label: (*l).into(),
+            speed: 400.0 * i as f32,
+            boost: 33.0,
+            supersonic: i == 3,
+            on_ground: i != 1,
+            demolished: false,
+            touches: i as u32,
+        })
+        .collect();
+    let kinds = SimEventKind::ALL;
+    sb.events = (0..20)
+        .map(|i| SimEventEntry {
+            seq: i,
+            time: i as f32 * 0.5,
+            kind: kinds[i as usize % kinds.len()],
+            text: format!("Event Number {i} With CAPS"),
+        })
+        .collect();
+    sb.total_events = 20;
+    snap
+}
+
+fn live_state_on_ws3() -> ThriveUiState {
+    let mut st = ThriveUiState::from_snapshot(live_snapshot());
+    st.switch_workspace(2);
+    st
+}
+
+fn rect_of(rt: &Runtime<ThriveUiState>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element `{key}`"))
+        .rect
+}
+
+#[test]
+fn workspace_3_panels_are_zero_chroma_and_lowercase_in_both_themes() {
+    for dark in [true, false] {
+        let mut st = live_state_on_ws3();
+        st.dark = dark;
+        st.status_note = "Saved Capture To /Tmp/X.PNG".into();
+        let rt = runtime(st);
+        for key in ["panel-sandbox", "panel-events", "panel-view", "slider-gravity", "slider-fov"] {
+            assert!(rt.find(key).is_some(), "missing `{key}` on workspace 3");
+        }
+        for e in rt.elements() {
+            assert_zero_chroma_color(e.fill, &format!("ws3 key={:?} fill", e.key));
+            if let Some(c) = e.border_color {
+                assert_zero_chroma_color(c, &format!("ws3 key={:?} border", e.key));
+            }
+            if let Some(c) = e.text_color {
+                assert_zero_chroma_color(c, &format!("ws3 key={:?} text", e.key));
+            }
+            for txt in [e.text.as_deref(), e.label.as_deref()].into_iter().flatten() {
+                assert!(
+                    !txt.chars().any(char::is_uppercase) && !txt.contains('·'),
+                    "ws3 text not sober (key={:?}): {txt:?}",
+                    e.key
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sandbox_panel_controls_emit_host_intents() {
+    let mut rt = runtime(live_state_on_ws3());
+    for key in [
+        "sb-play",
+        "sb-step",
+        "sb-kickoff",
+        "sb-reset-match",
+        "policy-idle",
+        "grav-moon",
+        "sb-boost",
+        "launch-popup",
+        "launch-random",
+        "car-row-2",
+        "policy-brain", // disabled: no checkpoint
+    ] {
+        press(&mut rt, key);
+    }
+    assert_eq!(rt.state.follow_car, 2);
+    assert_eq!(rt.state.snapshot.sandbox.policy, ControlPolicy::Idle);
+    assert!(rt.state.snapshot.sandbox.unlimited_boost);
+    let intents = rt.state.drain_intents();
+    for want in [
+        UiIntent::SetSimPaused(true),
+        UiIntent::StepSim,
+        UiIntent::ResetKickoff,
+        UiIntent::ResetMatch,
+        UiIntent::SetControlPolicy(ControlPolicy::Idle),
+        UiIntent::SetUnlimitedBoost(true),
+        UiIntent::LaunchBall(BallLaunch::PopUp),
+        UiIntent::LaunchBall(BallLaunch::Random),
+    ] {
+        assert!(intents.contains(&want), "missing {want:?} in {intents:?}");
+    }
+    assert!(intents.iter().any(|i| matches!(i, UiIntent::SetGravity(g) if (*g + 108.0).abs() < 1e-3)));
+    assert!(
+        !intents.contains(&UiIntent::SetControlPolicy(ControlPolicy::Brain)),
+        "brain must stay disabled without a checkpoint"
+    );
+}
+
+#[test]
+fn slider_drag_sets_value_across_its_track_and_wheel_nudges() {
+    let mut rt = runtime(live_state_on_ws3());
+    let r = rect_of(&rt, "slider-gravity");
+    let y = r[1] + r[3] * 0.5;
+    // Press at the far left = minimum, drag to the far right = maximum.
+    rt.pointer_move(r[0] + 1.0, y);
+    rt.pointer_down(r[0] + 1.0, y);
+    rt.frame(3.0);
+    let g_left = rt.state.snapshot.sandbox.gravity_z;
+    assert!((g_left - GRAVITY_RANGE.0).abs() < 25.0, "left end should be ~min, got {g_left}");
+    rt.pointer_move(r[0] + r[2] - 1.0, y);
+    rt.pointer_up(r[0] + r[2] - 1.0, y);
+    settle(&mut rt);
+    let g_right = rt.state.snapshot.sandbox.gravity_z;
+    assert!((g_right - GRAVITY_RANGE.1).abs() < 25.0, "right end should be ~max, got {g_right}");
+    let intents = rt.state.drain_intents();
+    assert!(intents.iter().all(|i| matches!(i, UiIntent::SetGravity(_))));
+    assert!(intents.len() >= 2);
+
+    // Wheel over the slider nudges by one step and never leaves the range.
+    let before = rt.state.snapshot.sandbox.gravity_z;
+    rt.wheel_xy(r[0] + r[2] * 0.5, y, 0.0, 40.0);
+    settle(&mut rt);
+    let after = rt.state.snapshot.sandbox.gravity_z;
+    assert!((after - before).abs() <= 10.0 + 1e-3 && after <= GRAVITY_RANGE.1);
+
+    // FOV slider is UI-local: changes the scene camera, emits nothing.
+    let r = rect_of(&rt, "slider-fov");
+    rt.pointer_move(r[0] + 1.0, r[1] + r[3] * 0.5);
+    rt.pointer_down(r[0] + 1.0, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + 1.0, r[1] + r[3] * 0.5);
+    settle(&mut rt);
+    assert!((rt.state.camera_fov - CAMERA_FOV_RANGE.0).abs() < 2.0);
+    assert!((rt.state.snapshot.arena.scene.camera.fov_deg - rt.state.camera_fov).abs() < 1e-3);
+}
+
+#[test]
+fn resize_grip_resizes_clamps_and_escape_rolls_back() {
+    let mut rt = runtime(live_state_on_ws3());
+    let (w0, h0) = {
+        let p = rt.state.panel(PanelKind::Events);
+        (p.w, p.h)
+    };
+    let (gx, gy) = rt.find("resize-events").expect("resize grip");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx - 40.0, gy + 30.0);
+    rt.pointer_up(gx - 40.0, gy + 30.0);
+    settle(&mut rt);
+    let p = rt.state.panel(PanelKind::Events);
+    assert!((p.w - (w0 - 40.0)).abs() < 2.0 && (p.h - (h0 + 30.0)).abs() < 2.0, "got {}x{}", p.w, p.h);
+
+    // Shrinking far below the minimum clamps.
+    let (gx, gy) = rt.find("resize-events").unwrap();
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx - 2000.0, gy - 2000.0);
+    rt.pointer_up(gx - 2000.0, gy - 2000.0);
+    settle(&mut rt);
+    let p = rt.state.panel(PanelKind::Events);
+    assert!((p.w - PANEL_MIN_W).abs() < 1.0 && (p.h - PANEL_MIN_H).abs() < 1.0);
+
+    // Escape mid-resize restores the size from before the gesture.
+    let (w1, h1) = (p.w, p.h);
+    let (gx, gy) = rt.find("resize-events").unwrap();
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx + 120.0, gy + 80.0);
+    rt.frame(5.0);
+    assert!(rt.state.panel(PanelKind::Events).w > w1 + 50.0);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.pointer_up(gx + 120.0, gy + 80.0);
+    settle(&mut rt);
+    let p = rt.state.panel(PanelKind::Events);
+    assert!((p.w - w1).abs() < 1.0 && (p.h - h1).abs() < 1.0);
+    assert!(p.resize_origin.is_none());
+}
+
+#[test]
+fn maximize_toggle_restores_the_exact_rect() {
+    let mut st = live_state_on_ws3();
+    let before = {
+        let p = st.panel(PanelKind::Sandbox);
+        (p.x, p.y, p.w, p.h)
+    };
+    st.toggle_maximize(PanelKind::Sandbox);
+    let p = st.panel(PanelKind::Sandbox);
+    assert!(p.w > before.2 + 200.0 && p.h > before.3);
+    assert!(p.x >= 0.0 && p.y >= TOP_BAR_H && p.x + p.w <= VIEWPORT_W && p.y + p.h <= VIEWPORT_H);
+    st.toggle_maximize(PanelKind::Sandbox);
+    let p = st.panel(PanelKind::Sandbox);
+    assert_eq!((p.x, p.y, p.w, p.h), before);
+}
+
+#[test]
+fn viewport_drag_orbits_and_wheel_zooms_the_camera() {
+    let mut rt = runtime(live_state_on_ws3());
+    // Workspace 3 keeps the center open: the viewport receives the gesture.
+    let (cx, cy) = (VIEWPORT_W * 0.5, VIEWPORT_H * 0.5);
+    let yaw0 = rt.state.orbit_yaw;
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_move(cx + 120.0, cy + 40.0);
+    rt.pointer_up(cx + 120.0, cy + 40.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.snapshot.arena.camera_mode, InspectorCameraMode::Orbit);
+    assert!((rt.state.orbit_yaw - yaw0).abs() > 0.1, "drag must orbit");
+    assert!(rt.state.orbit_drag_origin.is_none());
+
+    let d0 = rt.state.orbit_dist;
+    rt.wheel_xy(cx, cy, 0.0, 120.0);
+    settle(&mut rt);
+    let d1 = rt.state.orbit_dist;
+    assert!((d1 - d0).abs() > 10.0, "wheel must zoom ({d0} -> {d1})");
+    rt.wheel_xy(cx, cy, 0.0, -120.0);
+    settle(&mut rt);
+    assert!((rt.state.orbit_dist - d0).abs() < 1.0, "opposite wheel must undo the zoom");
+
+    // The orbit eye sits orbit_dist away from its target.
+    let cam = &rt.state.snapshot.arena.scene.camera;
+    let dist = (cam.eye - cam.target).length();
+    assert!((dist - rt.state.orbit_dist).abs() < 1.0, "eye distance {dist} vs {}", rt.state.orbit_dist);
+    for _ in 0..200 {
+        rt.state.zoom_camera(500.0);
+    }
+    assert!(rt.state.orbit_dist <= ORBIT_DIST_RANGE.1);
+}
+
+#[test]
+fn keyboard_shortcuts_drive_sandbox_camera_and_workspaces() {
+    let mut st = ThriveUiState::from_snapshot(live_snapshot());
+    let k = |t: &str| KeyEvent {
+        key: Key::Text(t.into()),
+        mods: Mods::default(),
+    };
+    assert!(st.handle_key_event(&k(" ")));
+    assert!(st.snapshot.sandbox.paused);
+    assert!(st.handle_key_event(&k(".")));
+    assert!(st.handle_key_event(&k("r")));
+    assert!(st.handle_key_event(&KeyEvent {
+        key: Key::Text("R".into()),
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    }));
+    let speed0 = st.snapshot.arena.playback_speed;
+    assert!(st.handle_key_event(&k("]")));
+    assert!(st.snapshot.arena.playback_speed > speed0);
+    let cam0 = st.snapshot.arena.camera_mode;
+    assert!(st.handle_key_event(&k("c")));
+    assert_ne!(st.snapshot.arena.camera_mode, cam0);
+    assert!(st.handle_key_event(&k("f")));
+    assert_eq!(st.follow_car, 1);
+    assert!(st.handle_key_event(&KeyEvent {
+        key: Key::Command('3'),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    }));
+    assert_eq!(st.active_workspace, 2);
+    assert!(!st.handle_key_event(&k("z")), "unbound keys are not swallowed");
+    let intents = st.drain_intents();
+    assert_eq!(
+        &intents[..4],
+        &[
+            UiIntent::SetSimPaused(true),
+            UiIntent::StepSim,
+            UiIntent::ResetKickoff,
+            UiIntent::ResetMatch
+        ]
+    );
+    assert!(intents.iter().any(|i| matches!(i, UiIntent::SetPlaybackSpeed(_))));
+}
+
+#[test]
+fn events_panel_filters_newest_first_and_clears() {
+    let mut rt = runtime(live_state_on_ws3());
+    // Newest first: seq 19 is listed above seq 18.
+    let y19 = rect_of(&rt, "ev-19")[1];
+    let y18 = rect_of(&rt, "ev-18")[1];
+    assert!(y19 < y18);
+    press(&mut rt, "ev-filter-hit");
+    assert_eq!(rt.state.event_filter & SimEventKind::Hit.bit(), 0);
+    for e in &rt.state.snapshot.sandbox.events {
+        let shown = rt.find(&format!("ev-{}", e.seq)).is_some();
+        assert_eq!(shown, e.kind != SimEventKind::Hit, "filter mismatch for {:?}", e.kind);
+    }
+    press(&mut rt, "ev-filter-hit");
+    assert_eq!(rt.state.event_filter, EVENT_FILTER_ALL);
+    press(&mut rt, "ev-clear");
+    assert!(rt.state.drain_intents().contains(&UiIntent::ClearEvents));
+}
+
+#[test]
+fn optimistic_values_survive_until_the_host_applies_the_intents() {
+    let mut st = ThriveUiState::from_snapshot(live_snapshot());
+    st.set_gravity(-100.0);
+    st.set_playback_speed(2.0);
+    st.intents_forwarded = 2;
+
+    // Host has not applied them yet: its stale values must not snap the controls back.
+    let mut stale = live_snapshot();
+    stale.sandbox.intents_applied = 0;
+    stale.sandbox.gravity_z = -650.0;
+    st.apply_snapshot(stale);
+    assert_eq!(st.snapshot.sandbox.gravity_z, -100.0);
+    assert_eq!(st.snapshot.arena.playback_speed, 2.0);
+
+    // Host caught up: its values win (even if it clamped differently).
+    let mut fresh = live_snapshot();
+    fresh.sandbox.intents_applied = 2;
+    fresh.sandbox.gravity_z = -120.0;
+    st.apply_snapshot(fresh);
+    assert_eq!(st.snapshot.sandbox.gravity_z, -120.0);
+
+    // UI-owned presentation state is never overwritten by the host.
+    st.set_camera_mode(InspectorCameraMode::Orbit);
+    st.toggle_toi_arc();
+    let shown = st.snapshot.arena.show_toi_arc;
+    st.apply_snapshot(live_snapshot());
+    assert_eq!(st.snapshot.arena.camera_mode, InspectorCameraMode::Orbit);
+    assert_eq!(st.snapshot.arena.show_toi_arc, shown);
+}
+
+#[test]
+fn finalize_scene_follows_the_selected_car() {
+    let mut st = ThriveUiState::from_snapshot(UiSnapshot::training());
+    let n = st.snapshot.arena.scene.cars.len();
+    assert!(n >= 2);
+    st.set_follow_car(1);
+    let car = st.snapshot.arena.scene.cars[1].pos;
+    if st.snapshot.arena.show_fov_cone {
+        let f = st.snapshot.arena.scene.fov_frustum.as_ref().expect("frustum");
+        assert!((f.origin - car).length() < 120.0, "frustum must start at the followed car's eye");
+    }
+    if st.snapshot.arena.show_attention_rays {
+        assert!(st.snapshot.arena.scene.attention_rays.iter().all(|r| (r.origin - car).length() < 60.0));
+    }
+    st.set_camera_mode(InspectorCameraMode::CarCam);
+    let cam = &st.snapshot.arena.scene.camera;
+    assert!((cam.eye - car).length() < 1500.0, "car cam must sit near the followed car");
+    st.set_follow_car(99);
+    assert!(st.follow_car < n);
+}
+
+#[test]
+fn layout_roundtrips_through_disk_and_rejects_garbage() {
+    let mut st = live_state_on_ws3();
+    st.panel_mut(PanelKind::Events).x = 700.0;
+    st.panel_mut(PanelKind::View).w = 400.0;
+    st.toggle_minimize(PanelKind::Sandbox);
+    st.set_camera_fov(90.0);
+    st.toggle_event_filter(SimEventKind::Bounce);
+    st.toggle_dark();
+    let layout = st.layout();
+
+    let dir = std::env::temp_dir().join(format!("thrive-ui-layout-{}", std::process::id()));
+    let path = dir.join("ui_layout.json");
+    save_layout(&path, &layout).unwrap();
+    let loaded = load_layout(&path).expect("layout reads back");
+    assert_eq!(loaded, layout);
+
+    let mut fresh = ThriveUiState::from_snapshot(live_snapshot());
+    fresh.apply_layout(&loaded);
+    assert_eq!(fresh.layout(), layout);
+
+    // Garbage: unreadable file is ignored, absurd values are clamped / skipped.
+    std::fs::write(&path, b"{not json").unwrap();
+    assert!(load_layout(&path).is_none());
+    let mut bad: UiLayout = layout.clone();
+    bad.camera_fov = f32::NAN;
+    bad.orbit_dist = 1e9;
+    bad.workspace_count = 999;
+    bad.panels[0].x = f32::INFINITY;
+    let mut st2 = ThriveUiState::from_snapshot(live_snapshot());
+    let fov_before = st2.camera_fov;
+    st2.apply_layout(&bad);
+    assert_eq!(st2.camera_fov, fov_before);
+    assert!(st2.orbit_dist <= ORBIT_DIST_RANGE.1);
+    assert!(st2.workspaces.len() <= 9);
+    assert!(st2.panels.iter().all(|p| p.x.is_finite()));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shell_coalesces_slider_intents_counts_forwards_and_handles_capture_locally() {
+    assert_eq!(
+        coalesce_intents(vec![
+            UiIntent::SetGravity(-1.0),
+            UiIntent::SetGravity(-2.0),
+            UiIntent::StepSim,
+            UiIntent::SetPlaybackSpeed(1.0),
+            UiIntent::SetPlaybackSpeed(2.0),
+            UiIntent::SetGravity(-3.0),
+        ]),
+        vec![
+            UiIntent::SetGravity(-2.0),
+            UiIntent::StepSim,
+            UiIntent::SetPlaybackSpeed(2.0),
+            UiIntent::SetGravity(-3.0),
+        ]
+    );
+
+    let slot = Arc::new(BoundedLatestSlot::with_initial(live_snapshot()));
+    let queue = Arc::new(UiIntentQueue::new(64));
+    let mut shell = DesktopShell::new(Arc::clone(&slot), Arc::clone(&queue), false);
+    for g in [-10.0, -20.0, -30.0] {
+        shell.ui.set_gravity(g);
+    }
+    shell.ui.request_capture();
+    shell.ui.step_sim();
+    assert!(shell.poll_step());
+    let forwarded = queue.drain();
+    assert_eq!(
+        forwarded,
+        vec![UiIntent::SetGravity(-30.0), UiIntent::SetSimPaused(true), UiIntent::StepSim]
+    );
+    assert_eq!(shell.ui.intents_forwarded, 3, "count what the host will apply");
+    assert!(
+        shell.ui.status_note.contains("capture unavailable"),
+        "capture is shell-local and reports why it failed: {:?}",
+        shell.ui.status_note
+    );
+    assert!(shell.ui.host_lagging());
+
+    // Host applies the three intents: no longer lagging.
+    let mut snap = live_snapshot();
+    snap.sandbox.intents_applied = 3;
+    slot.publish(snap);
+    shell.poll_step();
+    assert!(!shell.ui.host_lagging());
+
+    // UI-local scene edits (camera) request a redraw without any intent.
+    shell.ui.set_camera_fov(50.0);
+    assert!(shell.poll_step());
+    assert!(!shell.ui.scene_dirty);
+    assert!(queue.drain().is_empty());
+}
+
+
+// ---------------------------------------------------------------- ergonomics audit
+
+/// Everything a press can change that a person would notice (focus excluded: every press focuses).
+fn effect_digest(st: &ThriveUiState) -> String {
+    format!(
+        "{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{}",
+        st.snapshot,
+        st.layout(),
+        st.pending_intents,
+        st.status_note,
+        st.follow_car,
+        st.workspaces,
+        st.league_tier,
+        st.quit_requested,
+    )
+}
+
+#[derive(Default)]
+struct AuditReport {
+    hard: Vec<String>,
+    soft: Vec<String>,
+    checked: usize,
+}
+
+fn audit_workspace(make: &dyn Fn() -> ThriveUiState, tag: &str, report: &mut AuditReport) {
+    use rune::Pick;
+    let rt = runtime(make());
+    let solid = MonoTheme::for_appearance(rt.state.dark).fill_solid;
+    let elements = rt.elements();
+    let controls: Vec<_> = elements
+        .iter()
+        .filter(|e| (e.role == "button" || e.role == "slider") && e.key.is_some() && !e.exiting)
+        .collect();
+    for e in &controls {
+        let key = e.key.clone().unwrap();
+        report.checked += 1;
+        let [x, y, w, h] = e.rect;
+        let [vx, vy, vw, vh] = e.visible;
+        if vw < 1.0 || vh < 1.0 {
+            report.soft.push(format!("{tag}: `{key}` hidden at rest (scroll needed) rect={:?}", e.rect));
+            continue;
+        }
+        if vw < w - 0.5 || vh < h - 0.5 {
+            report.soft.push(format!("{tag}: `{key}` partly clipped ({vw:.0}x{vh:.0} of {w:.0}x{h:.0})"));
+        }
+        if w < 20.0 || h < 20.0 {
+            report.hard.push(format!("{tag}: `{key}` target too small {w:.0}x{h:.0}"));
+        }
+        if !(x >= -0.5 && y >= -0.5 && x + w <= VIEWPORT_W + 0.5 && y + h <= VIEWPORT_H + 0.5) {
+            report.hard.push(format!("{tag}: `{key}` off-window rect={:?}", e.rect));
+        }
+        let named = e.label.as_deref().is_some_and(|l| !l.trim().is_empty());
+        if !named {
+            report.hard.push(format!("{tag}: `{key}` has no accessible label"));
+        }
+        let disabled = e.label.as_deref().is_some_and(|l| l.contains("no checkpoint"));
+        let (cx, cy) = (vx + vw * 0.5, vy + vh * 0.5);
+        if disabled {
+            continue;
+        }
+        match rt.element_at_with(cx, cy, Pick::new().interactive(true)) {
+            Some(p) if p.path().starts_with(&e.path) || p.key() == Some(key.as_str()) => {}
+            other => report.hard.push(format!(
+                "{tag}: `{key}` occluded at its center by {:?}",
+                other.as_ref().and_then(|p| p.key().map(str::to_owned))
+            )),
+        }
+    }
+    // Every press must do something visible (state change or host intent), except disabled chips.
+    for e in controls.iter().filter(|e| e.role == "button") {
+        let key = e.key.clone().unwrap();
+        // Window chrome acts on the OS window (no headless effect); an already active chip
+        // re-selecting itself is a deliberate no-op.
+        let active = (e.fill.r - solid.r).abs() < 1e-3 && e.fill.a > 0.99;
+        if key.starts_with("resize-")
+            || key.starts_with("win-")
+            || active
+            || e.visible[2] < 1.0
+            || e.visible[3] < 1.0
+        {
+            continue;
+        }
+        let mut rt2 = runtime(make());
+        let before = effect_digest(&rt2.state);
+        let Some((px, py)) = rt2.find(&key) else { continue };
+        rt2.pointer_move(px, py);
+        rt2.pointer_down(px, py);
+        rt2.pointer_up(px, py);
+        settle(&mut rt2);
+        let disabled = e.label.as_deref().is_some_and(|l| l.contains("no checkpoint"));
+        let changed = effect_digest(&rt2.state) != before;
+        if changed == disabled {
+            report.hard.push(format!(
+                "{tag}: `{key}` press {} (label {:?})",
+                if disabled { "acted although disabled" } else { "had no effect" },
+                e.label
+            ));
+        }
+    }
+}
+
+type MakeState = Box<dyn Fn() -> ThriveUiState>;
+
+fn audit_states() -> Vec<(String, MakeState)> {
+    let mut out: Vec<(String, MakeState)> = Vec::new();
+    for dark in [true, false] {
+        for ws in 0..3 {
+            out.push((
+                format!("{}-ws{}", if dark { "dark" } else { "light" }, ws + 1),
+                Box::new(move || {
+                    let mut st = ThriveUiState::from_snapshot(live_snapshot());
+                    st.dark = dark;
+                    st.switch_workspace(ws);
+                    st
+                }),
+            ));
+        }
+    }
+    out.push((
+        "empty-ws3".into(),
+        Box::new(|| {
+            let mut st = ThriveUiState::from_snapshot(UiSnapshot::empty());
+            st.switch_workspace(2);
+            st
+        }),
+    ));
+    out.push((
+        "minimized-ws1".into(),
+        Box::new(|| {
+            let mut st = ThriveUiState::from_snapshot(live_snapshot());
+            st.toggle_minimize(PanelKind::Arena);
+            st
+        }),
+    ));
+    out
+}
+
+#[test]
+fn ergonomics_audit_every_control_is_reachable_labeled_and_effective() {
+    let mut report = AuditReport::default();
+    for (tag, st) in audit_states() {
+        audit_workspace(&*st, &tag, &mut report);
+    }
+    eprintln!("audited {} controls", report.checked);
+    for s in &report.soft {
+        eprintln!("SOFT {s}");
+    }
+    for s in &report.hard {
+        eprintln!("HARD {s}");
+    }
+    assert!(report.hard.is_empty(), "{} hard ergonomics issues", report.hard.len());
+}
+
+/// Renders the full GUI (3D viewport + panels) to PNGs for a visual review:
+/// `THRIVE_UI_SHOTS=/some/dir cargo test -p thrive-ui render_gui_screens -- --ignored`.
+#[test]
+#[ignore = "writes review screenshots; run on demand"]
+fn render_gui_screens() {
+    use rune::render::{Gpu, Offscreen, Renderer, OFFSCREEN_FORMAT, write_png};
+    let dir = PathBuf::from(std::env::var("THRIVE_UI_SHOTS").expect("set THRIVE_UI_SHOTS"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gpu = Gpu::headless();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let (w, h) = (VIEWPORT_W as u32, VIEWPORT_H as u32);
+    let target = Offscreen::new(&gpu.device, w, h);
+    let mut scene_r = HeadlessRenderer::new(w, h).expect("3d renderer");
+    scene_r.set_pipelined_readback(false);
+    for (tag, make) in audit_states() {
+        let mut st = make();
+        let mut rgba = Vec::new();
+        if scene_r.render_into(&st.snapshot.arena.scene, &mut rgba) {
+            st.upload_rgba_frame(scene_r.width(), scene_r.height(), rgba);
+        }
+        let mut rt = runtime(st);
+        settle(&mut rt);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let px = target.read(&gpu.device);
+        write_png(&dir.join(format!("{tag}.png")), w, h, &px).unwrap();
+    }
 }
