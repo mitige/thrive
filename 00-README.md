@@ -1,7 +1,7 @@
 # thrive — Specification, Research, and Implementation Suite
 
 > **what thrives, chooses.**
-> Complete research synthesis, cognitive-evolutionary architecture, event-driven CUDA/Rust simulation specification, anti-addiction self-determination design, and monochrome Rune UI blueprint for **thrive** — a compact desktop-trainable brain aiming simultaneously for **Slater-level SSL continuous-action Rocket League mastery** and **indistinguishable human-likeness**, running 100% in **Rust + CUDA** on a single **NVIDIA RTX 3060 12 GB**.
+> **thrive** is a compact desktop-trainable brain with two simultaneous targets: **Slater-level SSL continuous-action Rocket League mastery** and **indistinguishable human-likeness**, running 100% in **Rust + CUDA** on a single **NVIDIA RTX 3060 12 GB**. This suite is its complete research synthesis, cognitive-evolutionary architecture, event-driven CUDA/Rust simulation specification, anti-addiction self-determination design, and monochrome Rune UI blueprint.
 
 **Status:** Specification v1.0 (`2026-12-02`) · **Code mark:** `THRV` · **Target workspace:** `/home/yes/mech/thrive/` (spec only; implementation begins at Round `R00`).
 
@@ -73,4 +73,4 @@ Read in this order to move from binding thesis and verified evidence to engineer
 
 ## Scientific Honesty Covenant
 
-Nothing in `/home/yes/mech/thrive/` claims an unexecuted training result. Every scientific claim is graded **A** (peer-reviewed / replicated), **B** (preprint with empirical results), **C** (theory / analysis / engineering measurement), or **D** (conjecture). Every local baseline number (`24.15 TFLOPS` BF16 on this RTX 3060, `9.1 µs/tick` in `despair-physics`, `1397.48` 2v2 Elo for `glaze 2s`, `95.8–100%` winrates in `faith 5.0`) was directly verified on disk on `2026-12-02`. Every breakthrough `T1–T4` carries an explicit falsification gate and kill-switch.
+Nothing in `/home/yes/mech/thrive/` claims an unexecuted training result. Every scientific claim is graded **A** (peer-reviewed / replicated), **B** (preprint with empirical results), **C** (theory / analysis / engineering measurement), or **D** (conjecture). Every local baseline number — `24.15 TFLOPS` BF16 on this RTX 3060, `9.1 µs/tick` in `despair-physics`, `1397.48` 2v2 Elo for `glaze 2s`, `95.8–100%` winrates in `faith 5.0` — was directly verified on disk on `2026-12-02`. Every breakthrough `T1–T4` carries an explicit falsification gate and kill-switch.

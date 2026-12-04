@@ -99,6 +99,8 @@ pub struct CarState {
 
     // Continuous-time `ExtraForce` cooldown timestamp (`Spec 01 §3.3`)
     pub extra_force_ready_at: f64,
+    /// RocketSim `BUMP_COOLDOWN_TIME = 0.25 s` per-attacker bump cooldown timestamp.
+    pub bump_ready_at: f64,
     pub last_time: f64,
     pub controls: CarControls,
 }
@@ -144,6 +146,7 @@ impl CarState {
             is_demolished: false,
             respawn_at: 0.0,
             extra_force_ready_at: 0.0,
+            bump_ready_at: 0.0,
             last_time: 0.0,
             controls: CarControls::default(),
         }
@@ -184,6 +187,7 @@ impl CarState {
         self.is_demolished = false;
         self.respawn_at = 0.0;
         self.extra_force_ready_at = 0.0;
+        self.bump_ready_at = 0.0;
         self.last_time = now;
     }
 
@@ -298,8 +302,13 @@ impl CarState {
                 );
             }
         }
-        if self.is_supersonic && self.vel.length() < CAR_SUPERSONIC_ENTER && self.supersonic_timer > 0.0 {
-            consider(self.supersonic_timer, EventKind::SupersonicGraceEnd);
+        // RocketSim count-up hysteresis: the 2100-maintain window ends when the supersonic
+        // timer reaches CAR_SUPERSONIC_GRACE_TIME (1 s), not a countdown from entry.
+        if self.is_supersonic
+            && self.vel.length() < CAR_SUPERSONIC_ENTER
+            && self.supersonic_timer < CAR_SUPERSONIC_GRACE_TIME
+        {
+            consider(CAR_SUPERSONIC_GRACE_TIME - self.supersonic_timer, EventKind::SupersonicGraceEnd);
         }
         if self.auto_flip_timer > 0.0 {
             consider(self.auto_flip_timer, EventKind::AutoFlipEnd);
@@ -507,8 +516,8 @@ impl CarState {
             self.can_flip = true;
         }
 
-        // 2. Handbrake blend
-        let hb_rate = if ctrl.handbrake { 6.0 } else { -2.0 };
+        // 2. Handbrake blend (RocketSim POWERSLIDE_RISE_RATE = 5, FALL_RATE = 2)
+        let hb_rate = if ctrl.handbrake { POWERSLIDE_RISE_RATE } else { -POWERSLIDE_FALL_RATE };
         self.handbrake_blend = clamp(self.handbrake_blend + hb_rate * dt, 0.0, 1.0);
 
         // 3. Jump / Hold-Jump / FlipCar / Double Jump / Directional Dodge
@@ -574,22 +583,24 @@ impl CarState {
                 }
             }
 
-            if roof_or_side_near_floor && jump_pressed && self.auto_flip_timer <= 0.0 {
-                self.vel.z = self.vel.z.max(0.0) + 280.0;
-                self.pos.z += 5.0;
+            // RocketSim `Car::_UpdateAutoFlip`: chassis world contact (near-floor proxy) +
+            // nearly upside-down (|roll| > 2.8 rad) + jump press → impulse 200 along -up,
+            // timer 0.4 * |roll| / π, constant 50 rad/s^2 roll torque back toward upright.
+            let roll_now = self.left().z.atan2(self.up().z);
+            if roof_or_side_near_floor
+                && jump_pressed
+                && self.auto_flip_timer <= 0.0
+                && roll_now.abs() > CAR_AUTOFLIP_ROLL_THRESH
+            {
+                self.vel -= self.up() * CAR_AUTOFLIP_IMPULSE;
                 self.is_flipping = false;
                 self.flip_time = 0.0;
                 self.is_holding_jump = false;
-                self.auto_flip_timer = CAR_AUTOFLIP_TIME;
-                self.auto_flip_torque_scale = if ctrl.roll.abs() > 0.1 {
-                    ctrl.roll.signum()
-                } else if ctrl.steer.abs() > 0.1 {
-                    ctrl.steer.signum()
-                } else if self.right().z.abs() > 0.05 {
-                    if self.right().z > 0.0 { 1.0 } else { -1.0 }
-                } else {
-                    1.0
-                };
+                self.auto_flip_timer =
+                    CAR_AUTOFLIP_TIME * (roll_now.abs() as f64 / core::f64::consts::PI);
+                // thrive frame is Y-left: positive local roll rate lifts the LEFT side,
+                // so correcting roll θ needs local_ang.x of sign -θ (RocketSim uses +θ in Y-right).
+                self.auto_flip_torque_scale = if roll_now > 0.0 { -1.0 } else { 1.0 };
                 did_jump = true;
             } else if jump_pressed
                 && self.auto_flip_timer <= 0.0
@@ -665,15 +676,22 @@ impl CarState {
             }
         }
 
-        // 4. Gravity + sticky force
+        // 4. Gravity + RocketSim sticky force:
+        //    scale = 0.5 + (full_stick ? (1 - |n.z|) : 0); accel = gravity_z * scale along n.
+        //    full_stick = effective throttle != 0 (boost forces throttle 1) OR |forward speed| > 25.
+        //    Floor/ceiling: 325 uu/s^2; vertical wall at speed/throttle: 975 uu/s^2.
         let old_vel = self.vel;
         if self.on_ground {
             let grav = Vec3::new(0.0, 0.0, gravity_z);
-            let sticky_mag = if self.surface_normal.z > 0.5 {
-                STICKY_FORCE_FLOOR
-            } else {
-                STICKY_FORCE_WALL
-            };
+            let boosting_with_fuel = (ctrl.boost
+                || (self.is_boosting && self.boost_time < CAR_BOOST_MIN_TIME))
+                && (unlimited_boost || self.boost > 0.05);
+            let real_throttle = if boosting_with_fuel { 1.0 } else { ctrl.throttle };
+            let full_stick = real_throttle.abs() > 0.01
+                || self.vel.dot(self.forward()).abs() > STICKY_FULL_STICK_SPEED;
+            let sticky_scale = STICKY_BASE_SCALE
+                + if full_stick { 1.0 - self.surface_normal.z.abs() } else { 0.0 };
+            let sticky_mag = -gravity_z * sticky_scale;
             self.vel += (grav - self.surface_normal * sticky_mag) * dt;
         } else {
             self.vel.z += gravity_z * dt;
@@ -734,9 +752,9 @@ impl CarState {
                 self.vel = vel_rot.mul_vec3(self.vel);
             }
         } else {
-            self.vel += fwd * (ctrl.throttle * CAR_THROTTLE_AIR_ACCEL * dt);
             let mut local_ang = self.rot.transpose_mul_vec3(self.ang_vel);
-            let mut max_ang_vel = CAR_MAX_ANG_VEL;
+            let max_ang_vel = CAR_MAX_ANG_VEL;
+            let was_auto_flipping = self.auto_flip_timer > 0.0;
 
             let roll_in = if ctrl.roll.abs() > 0.05 {
                 ctrl.roll
@@ -752,19 +770,14 @@ impl CarState {
             };
 
             let flip_total_time = CAR_DODGE_TORQUE_TIME + CAR_FLIP_PITCHLOCK_EXTRA_TIME;
+            // RocketSim: stick air control & air throttle only run with ZERO wheels in contact
+            // (`updateAirControl = numWheelsInContact == 0`); flip dodge torque is exempt.
+            let air_control_ok = contact_count == 0;
             if self.auto_flip_timer > 0.0 {
+                // RocketSim: constant 50 rad/s^2 roll torque for the full timer, no air control,
+                // no early exit, standard 5.5 rad/s clamp.
                 self.auto_flip_timer = (self.auto_flip_timer - dt_f64).max(0.0);
-                if self.up().z > 0.88 && self.auto_flip_timer < 0.42 {
-                    self.auto_flip_timer = 0.0;
-                    local_ang.x *= 0.25;
-                } else {
-                    let target_roll = self.auto_flip_torque_scale * 7.8;
-                    let blend = 1.0 - (-36.0 * dt).exp();
-                    local_ang.x += (target_roll - local_ang.x) * blend;
-                    local_ang.y *= (-10.0 * dt).exp();
-                    local_ang.z *= (-10.0 * dt).exp();
-                    max_ang_vel = 8.2;
-                }
+                local_ang.x += self.auto_flip_torque_scale * CAR_AUTOFLIP_TORQUE * dt;
             } else if self.has_flipped && self.flip_time < flip_total_time {
                 self.flip_time += dt_f64;
                 self.is_flipping = self.flip_time < CAR_DODGE_TORQUE_TIME;
@@ -808,39 +821,51 @@ impl CarState {
                     let flip_dir = self.flip_torque_local;
                     let is_stall = flip_dir.length_sq() < 0.01;
                     if is_stall {
-                        local_ang.x = Self::exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
-                        local_ang.y = Self::exp_axis(local_ang.y, ctrl.pitch * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0 - ctrl.pitch.abs()), dt);
-                        local_ang.z = Self::exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0 - yaw_in.abs()), dt);
+                        // Stall = full normal air control (still gated on zero wheel contact).
+                        if air_control_ok {
+                            local_ang.x = Self::exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
+                            local_ang.y = Self::exp_axis(local_ang.y, ctrl.pitch * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0 - ctrl.pitch.abs()), dt);
+                            local_ang.z = Self::exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0 - yaw_in.abs()), dt);
+                        }
                     } else if self.is_flipping {
                         let cancel = Self::flip_cancel_scale(flip_dir.y, ctrl.pitch);
+                        // Dodge torque applies regardless of wheel contact (RocketSim).
                         if flip_dir.x.abs() > 0.05 {
                             local_ang.x += flip_dir.x * 260.0 * dt;
-                        } else {
+                        } else if air_control_ok {
                             local_ang.x = Self::exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
                         }
                         if flip_dir.y.abs() > 0.05 {
                             if cancel < 0.05 {
-                                local_ang.y *= (-36.0 * dt).exp();
+                                if air_control_ok {
+                                    local_ang.y *= (-36.0 * dt).exp();
+                                }
                             } else {
                                 local_ang.y += flip_dir.y * 224.0 * cancel * dt;
                             }
-                        } else {
+                        } else if air_control_ok {
                             local_ang.y = Self::exp_axis(local_ang.y, ctrl.pitch * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0 - ctrl.pitch.abs()), dt);
                         }
-                        local_ang.z = Self::exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0 - yaw_in.abs()), dt);
+                        if air_control_ok {
+                            local_ang.z = Self::exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0 - yaw_in.abs()), dt);
+                        }
                     } else {
-                        local_ang.x = Self::exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
-                        if flip_dir.y.abs() > 0.05 {
+                        if air_control_ok {
+                            local_ang.x = Self::exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
+                        }
+                        if flip_dir.y.abs() > 0.05 && air_control_ok {
                             let cancel = Self::flip_cancel_scale(flip_dir.y, ctrl.pitch);
                             if cancel < 0.25 {
                                 local_ang.y *= (-24.0 * dt).exp();
                             } else {
                                 local_ang.y *= (-AIR_DAMP_PITCH * dt).exp();
                             }
-                        } else {
+                        } else if air_control_ok {
                             local_ang.y = Self::exp_axis(local_ang.y, ctrl.pitch * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0 - ctrl.pitch.abs()), dt);
                         }
-                        local_ang.z = Self::exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0 - yaw_in.abs()), dt);
+                        if air_control_ok {
+                            local_ang.z = Self::exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0 - yaw_in.abs()), dt);
+                        }
                     }
                 }
             } else {
@@ -848,9 +873,11 @@ impl CarState {
                 if roof_or_side_near_floor && self.up().z < -0.7 && roll_in.abs() > 0.1 && self.vel.z < 12.0 {
                     self.vel.z += 160.0 * dt;
                 }
-                local_ang.x = Self::exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
-                local_ang.y = Self::exp_axis(local_ang.y, ctrl.pitch * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0 - ctrl.pitch.abs()), dt);
-                local_ang.z = Self::exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0 - yaw_in.abs()), dt);
+                if air_control_ok {
+                    local_ang.x = Self::exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
+                    local_ang.y = Self::exp_axis(local_ang.y, ctrl.pitch * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0 - ctrl.pitch.abs()), dt);
+                    local_ang.z = Self::exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0 - yaw_in.abs()), dt);
+                }
 
                 let wheel_on_floor = contact_count >= 1 && avg_normal.normalized_or(Vec3::ZERO).z > 0.75;
                 let chassis_touching_floor = pre_obb.center.z <= pre_eff_z + 3.0 && self.vel.z < 60.0;
@@ -863,6 +890,13 @@ impl CarState {
                         local_ang.y += (self.forward().z * 2.8).clamp(-1.0, 1.0) * 24.0 * dt;
                     }
                 }
+            }
+
+            // RocketSim applies air throttle inside the `doAirControl` block: zero wheel
+            // contact, no auto-flip, and no active non-stall flip torque phase.
+            let active_flip_torque = self.is_flipping && self.flip_torque_local.length_sq() >= 0.01;
+            if air_control_ok && !was_auto_flipping && !active_flip_torque {
+                self.vel += fwd * (ctrl.throttle * CAR_THROTTLE_AIR_ACCEL * dt);
             }
 
             let step_ang_world = self.rot.mul_vec3(local_ang);
@@ -895,22 +929,21 @@ impl CarState {
             self.boost_time = 0.0;
         }
 
-        // 7. Speed cap & supersonic hysteresis
+        // 7. Speed cap & supersonic hysteresis (exact RocketSim `_PostTickUpdate`):
+        // during the FIRST second of supersonic time the maintain threshold is 2100 uu/s;
+        // afterwards (or when not supersonic) the entry threshold 2200 uu/s applies.
+        // The timer counts UP while supersonic and resets to 0 on exit.
         self.vel = self.vel.clamp_length(CAR_MAX_SPEED);
         let speed = self.vel.length();
-        if speed >= CAR_SUPERSONIC_ENTER {
-            self.is_supersonic = true;
-            self.supersonic_timer = CAR_SUPERSONIC_GRACE_TIME;
-        } else if self.is_supersonic {
-            if speed < CAR_SUPERSONIC_EXIT {
-                self.is_supersonic = false;
-                self.supersonic_timer = 0.0;
-            } else {
-                self.supersonic_timer -= dt_f64;
-                if self.supersonic_timer <= 0.0 {
-                    self.is_supersonic = false;
-                }
-            }
+        if self.is_supersonic && self.supersonic_timer < CAR_SUPERSONIC_GRACE_TIME {
+            self.is_supersonic = speed >= CAR_SUPERSONIC_EXIT;
+        } else {
+            self.is_supersonic = speed >= CAR_SUPERSONIC_ENTER;
+        }
+        if self.is_supersonic {
+            self.supersonic_timer += dt_f64;
+        } else {
+            self.supersonic_timer = 0.0;
         }
 
         // 8. Position integration: midpoint quadrature for multi-tick ballistic jumps, semi-implicit on 120Hz parity
@@ -937,26 +970,22 @@ impl CarState {
                 self.pos += hit.normal * exact_pen;
                 let vn = self.vel.dot(hit.normal);
                 if vn < 0.0 && !driving_surface {
-                    self.vel -= hit.normal * vn;
+                    // RocketSim `CARWORLD_COLLISION_RESTITUTION = 0.3` (was wrongly 0.0):
+                    // cars bounce slightly off walls/roof/floor on hard airborne impacts.
+                    let impact = -vn;
+                    self.vel -= hit.normal * (vn * (1.0 + CAR_WORLD_RESTITUTION));
                     if !self.on_ground {
-                        let in_flip_window = self.has_flipped
-                            && self.flip_time < CAR_DODGE_TORQUE_TIME + CAR_FLIP_PITCHLOCK_EXTRA_TIME;
-                        let floor_graze = hit.normal.z > 0.7;
-                        let impact = -vn;
+                        // Coulomb sliding friction with combined `CARWORLD_COLLISION_FRICTION = 0.3`
+                        // (was heuristic 0.04 / 0.10 / 0.28). The 0.65 tangential cap and the
+                        // impact angular damping remain as documented Bullet-solver substitutes.
                         let v_tan = self.vel - hit.normal * self.vel.dot(hit.normal);
                         let tan_spd = v_tan.length();
                         if tan_spd > 1e-4 {
-                            let mu = if in_flip_window && floor_graze {
-                                0.04
-                            } else if floor_graze {
-                                0.10
-                            } else {
-                                0.28
-                            };
-                            let j_fric = (mu * impact).min(tan_spd * 0.65);
+                            let j_n = (1.0 + CAR_WORLD_RESTITUTION) * impact;
+                            let j_fric = (CAR_WORLD_FRICTION * j_n).min(tan_spd * 0.65);
                             self.vel -= (v_tan / tan_spd) * j_fric;
                         }
-                        if !(in_flip_window && floor_graze) && impact > 60.0 {
+                        if impact > 60.0 {
                             let damp = ((impact - 60.0) / 1400.0).clamp(0.0, 0.35);
                             self.ang_vel *= 1.0 - damp;
                         }

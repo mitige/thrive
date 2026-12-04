@@ -1,6 +1,6 @@
 # Spec 01 — `thrive-sim`: Event-Driven (*Événement*) Full-CUDA / Full-Rust Rocket League Physics
 
-> Replaces fixed `120 Hz` tick-stepping with a **semigroup-exact Hybrid Continuous-Time Event-Driven Physics Engine** running both as a bit-exact serial CPU reference (`tesseract-ai` discipline) and as a **4,096-arena GPU-resident CUDA engine** (`< 180 MiB` VRAM on RTX 3060 12 GB), lifted directly from the verified constants, C1 arena SDF, and REA-validated mechanics of [`/home/yes/rlrust/crates/despair-physics/`](file:///home/yes/rlrust/crates/despair-physics).
+> Replaces fixed `120 Hz` tick-stepping with a **semigroup-exact Hybrid Continuous-Time Event-Driven Physics Engine**. The engine runs in two forms: a bit-exact serial CPU reference (`tesseract-ai` discipline) and a **4,096-arena GPU-resident CUDA engine** (`< 180 MiB` VRAM on RTX 3060 12 GB). Its verified constants, C1 arena SDF, and REA-validated mechanics are lifted directly from [`/home/yes/rlrust/crates/despair-physics/`](file:///home/yes/rlrust/crates/despair-physics).
 
 ---
 
@@ -141,7 +141,7 @@ pub struct SimEvent {
 
 ## 6. Exact `120 Hz` Parity Adapter & Live RLBot v5 / `despair` Bridge
 
-To guarantee `thrive`'s event-driven brain transfers seamlessly to official Rocket League physics (`120 Hz` servers) and `despair`:
+Two boundaries keep `thrive`'s event-driven brain compatible with official Rocket League physics (`120 Hz` servers) and `despair`:
 1. **`FixedGridParityAdapter` (`KS-3` Verification):** Injects `ExternalParitySync` barriers at `t = k / 120.0` and verifies `< 1.0 uu` positional error and `< 0.5°` rotational error against `despair-physics` across 100 deterministic 10 s canonical test traces (kickoffs, wall climbs at `2300 uu/s`, ceiling drops, speedflips, 4-wheel flip resets, wavedashes, power shots, corner bounces).
 2. **Live `RLBot v5` & `despair` Interop (`thrive-interop`):** Reuses [`despair-net/src/rlbot_flat.rs`](file:///home/yes/rlrust/crates/despair-net/src/rlbot_flat.rs) and [`rl_interop.rs`](file:///home/yes/rlrust/crates/despair-net/src/rl_interop.rs):
    - Ingests `120 Hz` `CorePacket::GamePacket` snapshots as `ExternalStateSync` events (with exact `rl_to_despair_vec`, `rl_pyr_to_despair_rot`, and `RL_TO_DESPAIR_BOOST_PAD` mapping).

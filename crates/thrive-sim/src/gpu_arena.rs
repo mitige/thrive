@@ -499,6 +499,7 @@ impl GpuArenaBatch {
             csc[sb + 12] = car.extra_force_ready_at as f32;
             csc[sb + 13] = car.dodge_deadzone;
             csc[sb + 14] = world.time as f32;
+            csc[sb + 15] = car.bump_ready_at as f32;
 
             let tb = slot * CAR_TIMERS_STRIDE;
             ctm[tb] = car.jump_time;

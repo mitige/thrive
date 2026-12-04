@@ -1,6 +1,6 @@
 # Spec 06 — `thrive-ui` & `thrive-render`: Sober Monochrome Lowercase OKLab Rune UI
 
-> Strictly honors the founder's persistent UI anchor in MAGI memory (`magi_0003_f2d65c`: *"pure zero-chroma black and white oklab theme in light and dark modes, full lowercase everywhere, zero hero sections, zero status lines, zero double titles, zero eyebrow labels, zero panel meta, zero middle-dot separators, floatable draggable minimizable panels, super+alt+arrow workspace creation and carry"*) and directly adopts the battle-tested `rune @ 4525bf1` + `wgpu 30.0.2` architecture verified in [`faith-console` 5.0](file:///home/yes/WindowsBackup/Projects/ai/face/faith/rune-console/src/tokens.rs) and [`despair-client`](file:///home/yes/rlrust/crates/despair-client/src/tokens.rs).
+> Strictly honors the founder's persistent UI anchor in MAGI memory (`magi_0003_f2d65c`: *"pure zero-chroma black and white oklab theme in light and dark modes, full lowercase everywhere, zero hero sections, zero status lines, zero double titles, zero eyebrow labels, zero panel meta, zero middle-dot separators, floatable draggable minimizable panels, super+alt+arrow workspace creation and carry"*). The implementation directly adopts the battle-tested `rune @ 4525bf1` + `wgpu 30.0.2` architecture verified in [`faith-console` 5.0](file:///home/yes/WindowsBackup/Projects/ai/face/faith/rune-console/src/tokens.rs) and [`despair-client`](file:///home/yes/rlrust/crates/despair-client/src/tokens.rs).
 
 ---
 

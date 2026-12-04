@@ -273,7 +273,9 @@ impl EventSimWorld {
                 }
             }
             let r = if pad.is_big { BOOST_PAD_BIG_RADIUS } else { BOOST_PAD_SMALL_RADIUS };
-            if (car_pos - pad.pos).length_xy() < r && (car_pos.z - pad.pos.z).abs() < 120.0 {
+            if (car_pos - pad.pos).length_xy() < r
+                && (car_pos.z - pad.pos.z).abs() < BOOST_PAD_CYL_HEIGHT
+            {
                 let amt = if pad.is_big { BOOST_PAD_BIG_AMOUNT } else { BOOST_PAD_SMALL_AMOUNT };
                 self.cars[car_idx].boost = (self.cars[car_idx].boost + amt).min(CAR_BOOST_MAX);
                 pad.is_active = false;
@@ -328,52 +330,61 @@ impl EventSimWorld {
                         self.cars[i].pos -= sep_dir * (overlap * 0.5);
                         self.cars[j].pos += sep_dir * (overlap * 0.5);
 
-                        let same_team = self.cars[i].team == self.cars[j].team;
-                        let i_hits_j = self.cars[i].forward().dot(normal) > 0.55 && self.cars[i].is_supersonic;
-                        let j_hits_i = self.cars[j].forward().dot(-normal) > 0.55 && self.cars[j].is_supersonic;
-                        if !same_team && (i_hits_j || j_hits_i) {
-                            if i_hits_j {
-                                let att = self.cars[i].id;
-                                let vic = self.cars[j].id;
-                                self.cars[j].is_demolished = true;
-                                self.cars[j].respawn_at = self.time + DEMO_RESPAWN_TIME;
-                                self.bump_car_gen(j);
+                        // RocketSim `_BtCallback_OnCarCarCollision`: test both directions.
+                        // Attacker must move toward the victim faster than the victim flees,
+                        // contact must be on the front bumper (local x > 64.5 uu), and the
+                        // attacker has a 0.25 s bump cooldown. Supersonic + opposing team = demo;
+                        // otherwise the victim receives the bump velocity curves impulse.
+                        for (att_idx, vic_idx) in [(i, j), (j, i)] {
+                            if self.cars[att_idx].is_demolished || self.cars[vic_idx].is_demolished {
+                                continue;
+                            }
+                            if self.cars[att_idx].bump_ready_at > self.time {
+                                continue;
+                            }
+                            let delta = self.cars[vic_idx].pos - self.cars[att_idx].pos;
+                            if self.cars[att_idx].vel.dot(delta) <= 0.0 {
+                                continue;
+                            }
+                            let vel_dir = self.cars[att_idx].vel.normalized_or(Vec3::ZERO);
+                            let dir_to_other = delta.normalized_or(Vec3::ZERO);
+                            if vel_dir.length_sq() < 1e-8 || dir_to_other.length_sq() < 1e-8 {
+                                continue;
+                            }
+                            let speed_towards = self.cars[att_idx].vel.dot(dir_to_other);
+                            let other_away = self.cars[vic_idx].vel.dot(vel_dir);
+                            if speed_towards <= other_away {
+                                continue;
+                            }
+                            // Front-bumper check via the attacker OBB support point along
+                            // `dir_to_other` (local x of the contact region).
+                            let att = &self.cars[att_idx];
+                            let h = att.hitbox.half_extents();
+                            let support_x = if dir_to_other.dot(att.forward()) >= 0.0 { h.x } else { -h.x };
+                            let contact_local_x = att.hitbox.hitbox_offset().x + support_x;
+                            if contact_local_x <= BUMP_MIN_FORWARD_DIST {
+                                continue;
+                            }
+                            let att_id = self.cars[att_idx].id;
+                            let vic_id = self.cars[vic_idx].id;
+                            let same_team = self.cars[att_idx].team == self.cars[vic_idx].team;
+                            if self.cars[att_idx].is_supersonic && !same_team {
+                                self.cars[vic_idx].is_demolished = true;
+                                self.cars[vic_idx].respawn_at = self.time + DEMO_RESPAWN_TIME;
+                                self.bump_car_gen(vic_idx);
                                 self.outcomes.push(SimOutcomeEvent::Demolition {
                                     time: self.time,
-                                    attacker_id: att,
-                                    victim_id: vic,
+                                    attacker_id: att_id,
+                                    victim_id: vic_id,
                                 });
+                            } else {
+                                let vic_ground = self.cars[vic_idx].on_ground;
+                                let base = bump_vel_curve(speed_towards, vic_ground);
+                                let up_amt = bump_up_curve(speed_towards);
+                                let hit_up = if vic_ground { self.cars[vic_idx].up() } else { Vec3::Z };
+                                self.cars[vic_idx].vel += vel_dir * base + hit_up * up_amt;
                             }
-                            if j_hits_i {
-                                let att = self.cars[j].id;
-                                let vic = self.cars[i].id;
-                                self.cars[i].is_demolished = true;
-                                self.cars[i].respawn_at = self.time + DEMO_RESPAWN_TIME;
-                                self.bump_car_gen(i);
-                                self.outcomes.push(SimOutcomeEvent::Demolition {
-                                    time: self.time,
-                                    attacker_id: att,
-                                    victim_id: vic,
-                                });
-                            }
-                        } else {
-                            let rel = self.cars[i].vel - self.cars[j].vel;
-                            let vn = rel.dot(sep_dir);
-                            if vn > 0.0 {
-                                let j_imp = vn * 0.90;
-                                self.cars[i].vel -= sep_dir * (j_imp * 0.5);
-                                self.cars[j].vel += sep_dir * (j_imp * 0.5);
-                                if vn > 320.0 {
-                                    let lift = ((vn - 320.0) * 0.14).clamp(0.0, 175.0);
-                                    let i_spd = self.cars[i].vel.length_sq();
-                                    let j_spd = self.cars[j].vel.length_sq();
-                                    if i_spd >= j_spd && self.cars[j].vel.z < 110.0 {
-                                        self.cars[j].vel.z += lift;
-                                    } else if j_spd > i_spd && self.cars[i].vel.z < 110.0 {
-                                        self.cars[i].vel.z += lift;
-                                    }
-                                }
-                            }
+                            self.cars[att_idx].bump_ready_at = self.time + BUMP_COOLDOWN_SECS;
                         }
                     }
                 }
@@ -660,5 +671,38 @@ impl EventSimWorld {
 
     pub fn is_valid_event_helper(&self, ev: &SimEvent) -> bool {
         self.is_event_valid(ev)
+    }
+}
+
+/// RocketSim `BUMP_VEL_AMOUNT_GROUND_CURVE` {0: 5/6, 1400: 1100, 2200: 1530} /
+/// `BUMP_VEL_AMOUNT_AIR_CURVE` {0: 5/6, 1400: 1390, 2200: 1945}: bump speed imparted
+/// to the victim along the attacker's velocity direction.
+#[inline]
+fn bump_vel_curve(speed: f32, victim_on_ground: bool) -> f32 {
+    let (mid, hi) = if victim_on_ground { (1100.0, 1530.0) } else { (1390.0, 1945.0) };
+    let lo = 5.0 / 6.0;
+    if speed <= 0.0 {
+        lo
+    } else if speed < 1400.0 {
+        lo + (mid - lo) * (speed / 1400.0)
+    } else if speed < 2200.0 {
+        mid + (hi - mid) * ((speed - 1400.0) / 800.0)
+    } else {
+        hi
+    }
+}
+
+/// RocketSim `BUMP_UPWARD_VEL_AMOUNT_CURVE` {0: 2/6, 1400: 278, 2200: 417}.
+#[inline]
+fn bump_up_curve(speed: f32) -> f32 {
+    let lo = 2.0 / 6.0;
+    if speed <= 0.0 {
+        lo
+    } else if speed < 1400.0 {
+        lo + (278.0 - lo) * (speed / 1400.0)
+    } else if speed < 2200.0 {
+        278.0 + (417.0 - 278.0) * ((speed - 1400.0) / 800.0)
+    } else {
+        417.0
     }
 }

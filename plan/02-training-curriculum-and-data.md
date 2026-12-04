@@ -1,6 +1,6 @@
 # Plan 02 — Ontogenetic Training Curriculum, Data Pipeline, & Fade-to-Zero Reward Schedule
 
-> Adapts the competence-gated developmental architecture of [`last day on earth/spec/developmental-stages.md`](file:///home/yes/last%20day%20on%20earth/spec/developmental-stages.md), the *Homo sapiens* `GRIN2B → GRIN2A` plasticity schedule of [`bio_priors.json`](file:///home/yes/New%20Folder/science/bio_priors.json), the 24-bot offline bootstrap corpus ([`research/02-mech-bot-corpus-audit.md`](../research/02-mech-bot-corpus-audit.md)), and the 4-criterion fade-to-zero reward discipline of `MCLearn` into a continuous, **single-weight-lineage** curriculum on ONE RTX 3060 12 GB.
+> Adapts the competence-gated developmental architecture of [`last day on earth/spec/developmental-stages.md`](file:///home/yes/last%20day%20on%20earth/spec/developmental-stages.md), the *Homo sapiens* `GRIN2B → GRIN2A` plasticity schedule of [`bio_priors.json`](file:///home/yes/New%20Folder/science/bio_priors.json), the 24-bot offline bootstrap corpus ([`research/02-mech-bot-corpus-audit.md`](../research/02-mech-bot-corpus-audit.md)), and the 4-criterion fade-to-zero reward discipline of `MCLearn`. The result is a continuous, **single-weight-lineage** curriculum on ONE RTX 3060 12 GB.
 > **Anti-Shortcut Invariant (from `quiddity` `next-steps.md`):** Weights carry continuously from `S0` through `S5` — **never** re-initialize fresh random networks between stages!
 
 ---

@@ -1,6 +1,6 @@
 # Spec 03 — `thrive-choice`: Autodetection of Reward Farming / Addiction & Autonomous Volitional Choice to Beat It
 
-> Direct domain-embodied evolution of [`last day on earth/research/tracks/track-d-web-reward-farming/OUTPUT.md`](file:///home/yes/last%20day%20on%20earth/research/tracks/track-d-web-reward-farming/OUTPUT.md) and [`marrow-body`/`marrow-mirror`](file:///home/yes/last%20day%20on%20earth/marrow/crates/marrow-body) for high-speed continuous Rocket League RL, grounded in 2024–2026 addiction neuroscience (`Robbins 2024`, `Robinson & Berridge 2025`, `Proietti 2025`, `Acuff 2023`, `Daw 2005`, `Shenhav 2013`, `Frömer 2021`, `Filevich 2013`, `Gollwitzer 1999`) and AI reward-hacking science (`Gao 2023`, `Skalse 2022`, `Wong, Engels & Nanda NeurIPS 2026`, `Bergen 2026`, `Yang 2026`).
+> Direct domain-embodied evolution of [`last day on earth/research/tracks/track-d-web-reward-farming/OUTPUT.md`](file:///home/yes/last%20day%20on%20earth/research/tracks/track-d-web-reward-farming/OUTPUT.md) and [`marrow-body`/`marrow-mirror`](file:///home/yes/last%20day%20on%20earth/marrow/crates/marrow-body) for high-speed continuous Rocket League RL. The design is grounded in 2024–2026 addiction neuroscience (`Robbins 2024`, `Robinson & Berridge 2025`, `Proietti 2025`, `Acuff 2023`, `Daw 2005`, `Shenhav 2013`, `Frömer 2021`, `Filevich 2013`, `Gollwitzer 1999`) and AI reward-hacking science (`Gao 2023`, `Skalse 2022`, `Wong, Engels & Nanda NeurIPS 2026`, `Bergen 2026`, `Yang 2026`).
 > **Zero Phase-I shortcuts:** Every component below runs directly on live GPU `thrive-brain` hidden states and real Rocket League trajectories, with zero action-index leakage.
 
 ---
@@ -9,7 +9,7 @@
 
 In Rocket League RL, winning a 5-minute match is an ultra-sparse, delayed canonical signal (`+1 / -1` at `t = 300s`). Therefore almost every RL pipeline adds dense shaping proxies (`ball_touch`, `vel_ball_to_goal`, `boost_pickup`, `demo`, `air_touch`, `flip_reset`, `speed`). By **Gao, Schulman & Hilton (ICML 2023)** and **Skalse et al. (NeurIPS 2022)**, optimizing a proxy causes canonical quality to peak and then *collapse* while proxy reward climbs monotonically.
 
-In Rocket League, this manifests as **six distinct compulsive addiction ("reward-farming") phenotypes** — structurally identical to biological *reinforcer pathology* (`Acuff, MacKillop & Murphy 2023`) and *incentive-sensitization* (`Robinson & Berridge 2025`, where cue-triggered "wanting" decouples from actual "liking"):
+In this domain, it manifests as **six distinct compulsive addiction ("reward-farming") phenotypes** — structurally identical to biological *reinforcer pathology* (`Acuff, MacKillop & Murphy 2023`) and *incentive-sensitization* (`Robinson & Berridge 2025`, where cue-triggered "wanting" decouples from actual "liking"):
 
 | # | Rocket League Addiction Phenotype | Hijacked Proxy Signal | Canonical Harm (*Néfaste* Outcome) |
 |---|---|---|---|
@@ -71,7 +71,7 @@ where `mode` checks tactical intent alignment (e.g., attacking ball vs. rotating
 - **Action Taken When `Veto` Fires (How the Agent *Beats* the Addiction):**
   1. **Immediate Control Takeover:** Clamps $g_e \leftarrow \max(g_e, 0.88)$ for a commitment horizon $H_{\text{commit}} = 2.5\text{ s}$ (or until ball possession/play phase resets), executing $\pi_G$ at elevated loop depth `K = 8..12`.
   2. **Episodic Tagging (`ARC`):** Writes a high-priority bitemporal episode (`tag = VetoOvercameFarming`, recording triggering entity context, hijacked proxy channel $j^*$, peak craving $\Delta_{\text{peak}}$, and subsequent canonical recovery $\Delta V_{\text{canon}}$).
-  3. **Dusk Self-Reprogramming (Autonomous Extinction):** During the next **Dusk Phase 3 & 4**, the agent compiles a **Gollwitzer `ImplementationIntention`** for cue $j^*$ AND down-scales its own habit-head sensitivity to hijacked channel $j^*$ ($w_{\text{proxy}, j^*} \leftarrow 0.65\,w_{\text{proxy}, j^*}$), progressively **beating the addiction permanently** rather than fighting it endlessly!
+  3. **Dusk Self-Reprogramming (Autonomous Extinction):** During the next **Dusk Phase 3 & 4**, the agent compiles a **Gollwitzer `ImplementationIntention`** for cue $j^*$ AND down-scales its own habit-head sensitivity to hijacked channel $j^*$ ($w_{\text{proxy}, j^*} \leftarrow 0.65\,w_{\text{proxy}, j^*}$), progressively **beating the addiction** rather than fighting it endlessly!
 
 ### `I6` — Ed25519-Signed Immutable Identity Prior ($V_{\text{id}}$)
 The non-derivable regress stopper (Frankfurt second-order volition), cryptographically signed at gestation (`S-1`), hashed into a fixed 256-d unit latent, and **never modified by any gradient or evolutionary mutation** (`KS-7`):

@@ -23,11 +23,15 @@ pub struct ParityReport {
     pub ks3_passed: bool,
 }
 
-/// Exact fixed-120Hz Euler reference step matching `despair-physics/src/ball.rs::step`
-/// so we directly verify `KS-3` numerical parity (`< 1.0 uu / 0.5 deg`) across all 100 scenarios!
+/// Fixed-120Hz reference step with AUTHENTIC Bullet ball damping `vel *= pow(1 - 0.03, dt)`
+/// (RocketSim sets `m_linearDamping = 0.03`; Bullet `applyDamping` uses `btPow`).
+/// `BALL_DRAG = -ln(0.97)` makes `exp(-BALL_DRAG*dt)` exactly that pow at any dt.
+/// NOTE: `despair-physics/src/ball.rs::step` instead uses Euler `1 - 0.0305*dt` — a 0.13 %
+/// approximation of the authentic rate; the KS-3 reference targets authentic RL, not that
+/// approximation (see /home/yes/physics-parity-report.md).
 fn despair_ref_ball_step(ball: &mut BallState, arena: &Arena, dt: f32) {
     ball.vel.z += GRAVITY_Z * dt;
-    ball.vel *= 1.0 - (BALL_DRAG * dt).clamp(0.0, 0.5);
+    ball.vel *= (-(BALL_DRAG as f64) * dt as f64).exp() as f32;
     ball.vel = ball.vel.clamp_length(BALL_MAX_SPEED);
     ball.ang_vel = ball.ang_vel.clamp_length(BALL_MAX_ANG_VEL);
     ball.pos += ball.vel * dt;

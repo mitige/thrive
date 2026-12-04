@@ -178,13 +178,15 @@ impl Arena {
     }
 
     /// Check if ball crossed goal plane; returns scoring team.
+    /// RocketSim `IsBallScored`: |ball_y| > `SOCCAR_GOAL_SCORE_BASE_THRESHOLD_Y` (5124.25)
+    /// + ball radius — the scoring plane sits 4.25 uu behind the back-wall plane.
     #[inline]
     pub fn check_goal_scored(&self, ball_pos: Vec3, ball_radius: f32) -> Option<Team> {
         if ball_pos.x.abs() < self.goal_half_width && ball_pos.z < self.goal_height {
-            if ball_pos.y > self.half_length + ball_radius {
+            if ball_pos.y > GOAL_SCORE_THRESHOLD_Y + ball_radius {
                 return Some(Team::Blue);
             }
-            if ball_pos.y < -(self.half_length + ball_radius) {
+            if ball_pos.y < -(GOAL_SCORE_THRESHOLD_Y + ball_radius) {
                 return Some(Team::Orange);
             }
         }

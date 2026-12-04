@@ -255,7 +255,7 @@ impl BallState {
                 let v_tangent = self.vel - v_normal;
                 let surface_vel = v_tangent + self.ang_vel.cross(-hit.normal * self.radius);
                 let surf_spd = surface_vel.length();
-                let eff_restitution = if impact < 35.0 { 0.0 } else { restitution };
+                let eff_restitution = if impact < BALL_REST_IMPACT_THRESHOLD { 0.0 } else { restitution };
                 let j_n = (1.0 + eff_restitution) * impact;
                 if surf_spd > 1e-4 {
                     let j_t_mag = ((2.0 / 7.0) * surf_spd).min(BALL_COULOMB_MU * j_n);
@@ -327,9 +327,12 @@ impl BallState {
         let approaching = (car_contact_vel - self.vel).dot(normal);
 
         if approaching > 0.0 {
-            let base_j = approaching * 0.857;
+            // Bullet car-ball: restitution 0, mass ratio 180/(180+30) = 0.857 (6/7).
+            let base_j = approaching * (CAR_MASS / (CAR_MASS + BALL_MASS));
             self.vel += normal * base_j;
-            let mut car_recoil = normal * (base_j * (BALL_MASS / CAR_MASS) * 0.14);
+            // Full momentum-conserving car recoil (was damped by a non-RL 0.14 factor).
+            // Grounded downward recoil is still absorbed by the suspension substitute.
+            let mut car_recoil = normal * (base_j * (BALL_MASS / CAR_MASS));
             if car.on_ground && car_recoil.z < 0.0 {
                 car_recoil.z = 0.0;
             }
@@ -338,13 +341,17 @@ impl BallState {
 
         let extra_ready = now + 1e-6 >= car.extra_force_ready_at;
         let mut extra_vel = 0.0_f32;
-        if extra_ready && approaching > 5.0 {
+        // RocketSim `Ball::_OnHit`: extra impulse fires whenever the capped relative COM speed
+        // is positive and the per-car cooldown elapsed (no `approaching > 5` gate).
+        if extra_ready && rel_speed > 0.0 {
+            // Exact RocketSim order: z-scale the raw direction, normalize, THEN remove the
+            // forward projection and renormalize (was: project first, z-scale after).
             let raw_dir = self.pos - car.pos;
-            let fwd_proj =
-                car.forward() * (raw_dir.dot(car.forward()) * (1.0 - BALL_EXTRA_IMPULSE_FORWARD_SCALE));
-            let mut flattened = raw_dir - fwd_proj;
-            flattened.z *= BALL_EXTRA_IMPULSE_Z_SCALE;
-            let dir_to_ball = flattened.normalized_or(normal);
+            let scaled = Vec3::new(raw_dir.x, raw_dir.y, raw_dir.z * BALL_EXTRA_IMPULSE_Z_SCALE);
+            let hit_dir = scaled.normalized_or(normal);
+            let fwd_adj =
+                car.forward() * (hit_dir.dot(car.forward()) * (1.0 - BALL_EXTRA_IMPULSE_FORWARD_SCALE));
+            let dir_to_ball = (hit_dir - fwd_adj).normalized_or(normal);
 
             let factor = curves.ball_extra_hit_factor.eval(rel_speed);
             extra_vel = rel_speed * factor;

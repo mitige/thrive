@@ -2,7 +2,7 @@
 
 > **what thrives, chooses.**
 
-**Zero-Python Rust + CUDA cognitive-evolutionary Rocket League AI framework** — built from scratch in **18 Rust Edition 2024 crates** with header-free NVRTC CUDA kernels, BF16 Tensor-Core training, continuous-time event-driven GPU physics, biologically grounded active vision and neuromuscular motor control, autonomous anti-addiction choice verification, and a monochrome OKLab desktop UI — engineered to train end-to-end on a single **NVIDIA RTX 3060 12 GB** GPU.
+A cognitive-evolutionary Rocket League AI framework with zero Python: built from scratch as **18 Rust Edition 2024 crates**, trained end-to-end on a single **NVIDIA RTX 3060 12 GB** GPU. The stack covers header-free NVRTC CUDA kernels, BF16 Tensor-Core training, continuous-time event-driven GPU physics, biologically grounded active vision and neuromuscular motor control, autonomous anti-addiction choice verification, and a monochrome OKLab desktop UI.
 
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-black)](#architecture)
 [![CUDA SM 8.6](https://img.shields.io/badge/cuda-NVRTC%20%2B%20cuBLAS%20BF16-black)](#verified-v010-benchmarks)
@@ -13,13 +13,13 @@
 
 ## Why `thrive`?
 
-Most Rocket League RL stacks rely on Python/PyTorch wrappers, fixed-tick CPU/C++ stepping, full-arena omniscient state tensors, and 90-action discrete lookup tables. `thrive` takes a different systems and scientific approach:
+Most Rocket League RL stacks wrap Python/PyTorch around fixed-tick CPU/C++ stepping, feed the policy full-arena omniscient state tensors, and select from 90-action discrete lookup tables. `thrive` departs from that on both the systems and the scientific side:
 
-1. **100% Rust + CUDA End-to-End Pipeline (Zero Python, Zero `nvcc`):** Physics (`GpuArenaBatch` & `GpuSimBatch`), 28-entity canonical tokenization, `110°` FOV occlusion + neuromuscular motor filtering, BF16 Tensor-Core forward/backward passes, rollout buffers, CT-PPO/RePPO updates, EGGROLL low-rank ES bursts, and multi-boss GPU sparring (`cublasGemmEx`) all execute natively in VRAM with zero per-step CPU↔GPU roundtrips.
-2. **Compact `6.205M`-Parameter Looped Transformer + CfC Brain (`11.83 MiB` BF16):** An Entity-Set Looped Transformer with Expected-Value-of-Control (EVC) adaptive thinking depth (`K = 1..12`), Closed-form Continuous-time (CfC) recurrence, Cerebellar World Model, bitemporal episodic/intention memory, and 5-phase live GPU `Dusk` sleep consolidation.
-3. **Human-Indistinguishable Sensorimotor Constraints (`Profile::elite()`):** Enforces a `110°` active camera FOV (ball-cam / car-cam switching with line-of-sight occlusion and object permanence), SCAN dual-channel visuomotor reaction delay (`85–135 ms`), minimum-jerk continuous analog stick kinematics, physiological `8–12 Hz` tremor, and continuous `Beta + Bernoulli` actions with causal ground/air+jump action masking.
-4. **Anti-Addiction & Sovereign Choice (`T4`):** Includes a prediction-only, gradient-detached `NeuralSelfMirror` (audited via shuffled-label `KS-5` leakage tests) and unrewarded volitional veto (`Free Won't`) evaluated on planted reward-hacking traps (`RL-P1..P7` + causal ablations `A1–A5`).
-5. **Strict Security & Scientific Honesty (`KS-1..KS-10`):** Zero-pickle ZIP/tensor archive parser (`#![forbid(unsafe_code)]`) with SHA-256 quarantine for trojanized third-party bot files, Ed25519-signed immutable `IdentityPrior`, finite-difference CUDA gradient checks across all 20 custom kernel subsystems (`KS-4`), NVML VRAM/energy provenance logging (`KS-2` hard cap at `10,752 MiB`), and unbroken SHA-256 checkpoint lineage across training stages.
+1. **100% Rust + CUDA end-to-end (zero Python, zero `nvcc`).** Physics (`GpuArenaBatch` & `GpuSimBatch`), 28-entity canonical tokenization, `110°` FOV occlusion, neuromuscular motor filtering, BF16 Tensor-Core forward/backward passes, rollout buffers, CT-PPO/RePPO updates, EGGROLL low-rank ES bursts, and multi-boss GPU sparring (`cublasGemmEx`) all run natively in VRAM, with zero per-step CPU↔GPU roundtrips.
+2. **A compact `6.205M`-parameter looped Transformer + CfC brain (`11.83 MiB` BF16).** The Entity-Set Looped Transformer adapts its thinking depth via Expected-Value-of-Control (EVC, `K = 1..12`) and carries Closed-form Continuous-time (CfC) recurrence, a Cerebellar World Model, bitemporal episodic/intention memory, and 5-phase live GPU `Dusk` sleep consolidation.
+3. **Human-likeness sensorimotor constraints (`Profile::elite()`).** The profile enforces a `110°` active camera FOV (ball-cam / car-cam switching with line-of-sight occlusion and object permanence), SCAN dual-channel visuomotor reaction delay (`85–135 ms`), minimum-jerk continuous analog stick kinematics, physiological `8–12 Hz` tremor, and continuous `Beta + Bernoulli` actions with causal ground/air+jump action masking. These are human-like bounds on the policy; whether play actually passes as human is left to the Turing-discriminator audit rather than claimed up front.
+4. **Anti-addiction and sovereign choice (`T4`).** A prediction-only, gradient-detached `NeuralSelfMirror` (audited via shuffled-label `KS-5` leakage tests) plus an unrewarded volitional veto (`Free Won't`), evaluated on planted reward-hacking traps (`RL-P1..P7` + causal ablations `A1–A5`).
+5. **Security and scientific honesty (`KS-1..KS-10`).** A zero-pickle ZIP/tensor archive parser (`#![forbid(unsafe_code)]`) with SHA-256 quarantine for trojanized third-party bot files, an Ed25519-signed immutable `IdentityPrior`, finite-difference CUDA gradient checks across all 20 custom kernel subsystems (`KS-4`), NVML VRAM/energy provenance logging (`KS-2` hard cap at `10,752 MiB`), and unbroken SHA-256 checkpoint lineage across training stages.
 
 ---
 

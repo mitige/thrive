@@ -5,29 +5,35 @@
 #define FIELD_CEIL_Z 2044.0f
 #define CORNER_BEVEL 1152.0f
 #define COVE_R 256.0f
-#define GOAL_HALF_W 893.0f
+#define GOAL_HALF_W 892.755f
 #define GOAL_H 642.775f
 #define GOAL_DEPTH 880.0f
 #define POST_R 22.0f
+#define GOAL_SCORE_Y 5124.25f
 
 #define BALL_R 91.25f
 #define BALL_MAX_SPD 6000.0f
 #define BALL_MAX_ANG 6.0f
-#define BALL_DRAG 0.0305
+// -ln(0.97): exact rate of Bullet pow(0.97, dt) damping (RocketSim BALL_DRAG = 0.03)
+#define BALL_DRAG 0.030459207
 #define BALL_REST 0.60f
+#define BALL_REST_THRESH 20.0f
 #define BALL_MU 0.21f
 #define GRAV_Z -650.0
 
 #define CAR_MAX_SPD 2300.0f
 #define CAR_MAX_THROT_SPD 1410.0f
-#define CAR_BOOST_ACCEL_GND 991.666f
-#define CAR_BOOST_ACCEL_AIR 1058.333f
-#define CAR_BOOST_BURN 33.333f
+#define CAR_BOOST_ACCEL_GND (2975.0f / 3.0f)
+#define CAR_BOOST_ACCEL_AIR (3175.0f / 3.0f)
+#define CAR_BOOST_BURN (100.0f / 3.0f)
 #define CAR_REST_H 17.01f
 #define CAR_HX 59.005f
 #define CAR_HY 42.10f
 #define CAR_HZ 18.08f
-#define CAR_JUMP_VEL 291.66666f
+#define CAR_JUMP_VEL (875.0f / 3.0f)
+#define CAR_JUMP_ACCEL (4375.0f / 3.0f)
+#define CAR_JUMP_PRE_MIN_SCALE 0.62f
+#define CAR_WORLD_REST 0.3f
 #define CAR_DODGE_IMP 500.0f
 #define ZENO_LIMIT 16u
 #define ZENO_EPS 1e-5
@@ -60,6 +66,37 @@ __device__ __forceinline__ Vec3f vclamp_len(Vec3f a, float m) {
 }
 __device__ __forceinline__ float clampf_dev(float v, float lo, float hi) {
     return fminf(fmaxf(v, lo), hi);
+}
+
+// Exact RL lookup curves (identical to gpu_arena_3d.cu / constants.rs)
+__device__ __forceinline__ float curve_throttle_accel(float spd) {
+    if (spd <= 0.0f) return 1600.0f;
+    if (spd < 1400.0f) return 1600.0f + (160.0f - 1600.0f) * (spd / 1400.0f);
+    if (spd < 1410.0f) return 160.0f * (1.0f - (spd - 1400.0f) / 10.0f);
+    return 0.0f;
+}
+__device__ __forceinline__ float curve_steer_curv(float spd) {
+    if (spd <= 0.0f) return 0.0069f;
+    if (spd < 500.0f)  return 0.0069f   + (0.00398f  - 0.0069f)   * (spd / 500.0f);
+    if (spd < 1000.0f) return 0.00398f  + (0.00235f  - 0.00398f)  * ((spd - 500.0f)  / 500.0f);
+    if (spd < 1500.0f) return 0.00235f  + (0.001375f - 0.00235f)  * ((spd - 1000.0f) / 500.0f);
+    if (spd < 1750.0f) return 0.001375f + (0.0011f   - 0.001375f) * ((spd - 1500.0f) / 250.0f);
+    if (spd < 2300.0f) return 0.0011f   + (0.00088f  - 0.0011f)   * ((spd - 1750.0f) / 550.0f);
+    return 0.00088f;
+}
+__device__ __forceinline__ float curve_drift_curv(float spd) {
+    if (spd <= 0.0f) return 0.0092f;
+    if (spd < 500.0f)  return 0.0092f + (0.0060f - 0.0092f) * (spd / 500.0f);
+    if (spd < 1000.0f) return 0.0060f + (0.0041f - 0.0060f) * ((spd - 500.0f)  / 500.0f);
+    if (spd < 1500.0f) return 0.0041f + (0.0028f - 0.0041f) * ((spd - 1000.0f) / 500.0f);
+    if (spd < 2300.0f) return 0.0028f + (0.0021f - 0.0028f) * ((spd - 1500.0f) / 800.0f);
+    return 0.0021f;
+}
+__device__ __forceinline__ float curve_ball_extra_hit(float rel_spd) {
+    if (rel_spd <= 500.0f) return 0.65f;
+    if (rel_spd < 2300.0f) return 0.65f + (0.55f - 0.65f) * ((rel_spd - 500.0f) / 1800.0f);
+    if (rel_spd < 4600.0f) return 0.55f + (0.30f - 0.55f) * ((rel_spd - 2300.0f) / 2300.0f);
+    return 0.30f;
 }
 
 // Exact C1-smooth perimeter clearance matching CPU Arena::perimeter_wall_clearance_xy
@@ -216,7 +253,7 @@ __device__ __forceinline__ int resolve_ball_bounce_gpu(Vec3f& p, Vec3f& v, Vec3f
         Vec3f v_t = vsub(v, v_n);
         Vec3f surf_v = vadd(v_t, vcross(w, vmul(n, -BALL_R)));
         float surf_spd = vlen(surf_v);
-        float eff_e = (impact < 35.0f) ? 0.0f : BALL_REST;
+        float eff_e = (impact < BALL_REST_THRESH) ? 0.0f : BALL_REST;
         float j_n = (1.0f + eff_e) * impact;
         if (surf_spd > 1e-4f) {
             float j_t_mag = fminf((2.0f / 7.0f) * surf_spd, BALL_MU * j_n);
@@ -295,7 +332,7 @@ extern "C" __global__ void pdes_init_arenas(
         car_vel[idx * 3 + 1] = aerial ? (sinf(syaw[c]) * 900.0f) : 0.0f;
         car_vel[idx * 3 + 2] = aerial ? 260.0f : 0.0f;
         car_yaw[idx] = syaw[c];
-        car_boost[idx] = 33.333f;
+        car_boost[idx] = 100.0f / 3.0f;
         car_flags[idx] = aerial ? 2u : 3u; // bit0=on_ground, bit1=has_flip
         next_car_t[idx] = aerial ? 0.032 : 0.008333333;
     }
@@ -389,13 +426,13 @@ extern "C" __global__ void pdes_step_wavefront(
                 }
                 last_coll_t = t_now;
             }
-            // Goal check
+            // Goal check (RocketSim scoring plane 5124.25 + ball radius)
             if (fabsf(bp.x) < GOAL_HALF_W && bp.z < GOAL_H) {
-                if (bp.y > FIELD_HALF_L + BALL_R) {
+                if (bp.y > GOAL_SCORE_Y + BALL_R) {
                     scores[a * 2 + 0] += 1;
                     bp = v3(0.0f, 0.0f, BALL_R); bv = v3(0.0f, 0.0f, 0.0f); bw = v3(0.0f, 0.0f, 0.0f);
                     woke = 1u;
-                } else if (bp.y < -(FIELD_HALF_L + BALL_R)) {
+                } else if (bp.y < -(GOAL_SCORE_Y + BALL_R)) {
                     scores[a * 2 + 1] += 1;
                     bp = v3(0.0f, 0.0f, BALL_R); bv = v3(0.0f, 0.0f, 0.0f); bw = v3(0.0f, 0.0f, 0.0f);
                     woke = 1u;
@@ -431,21 +468,28 @@ extern "C" __global__ void pdes_step_wavefront(
                 if (fabsf(eff_th) > 0.01f) {
                     if (fspd * eff_th < -50.0f) {
                         cv = vadd(cv, vmul(fwd, (eff_th > 0.0f ? 3500.0f : -3500.0f) * dt_step));
-                    } else if (fabsf(fspd) < CAR_MAX_THROT_SPD) {
-                        float acc = (fabsf(fspd) < 1400.0f) ? (1600.0f - (1440.0f / 1400.0f) * fabsf(fspd)) : 160.0f;
-                        cv = vadd(cv, vmul(fwd, eff_th * acc * dt_step));
+                    } else if (fabsf(fspd) < CAR_MAX_THROT_SPD || (fspd * eff_th < 0.0f)) {
+                        float acc = curve_throttle_accel(fabsf(fspd));
+                        float next_f = fspd + eff_th * acc * dt_step;
+                        float clamped = (eff_th > 0.0f)
+                            ? fminf(next_f, fmaxf(CAR_MAX_THROT_SPD, fspd))
+                            : fmaxf(next_f, fminf(-CAR_MAX_THROT_SPD, fspd));
+                        cv = vadd(cv, vmul(fwd, clamped - fspd));
                     }
+                } else {
+                    float decel = fminf(525.0f * dt_step, fabsf(fspd));
+                    cv = vsub(cv, vmul(fwd, (fspd >= 0.0f ? 1.0f : -1.0f) * decel));
                 }
                 // Semigroup-exact lateral grip exp(-26*(1-0.88*hb)*dt)
                 float grip = 26.0f * (1.0f - (hb_in > 0.5f ? 0.88f : 0.0f));
                 float lnew = lspd * expf(-grip * dt_step);
                 cv = vadd(cv, vmul(left, lnew - lspd));
 
-                float curv = (hb_in > 0.5f) ? 0.0045f : 0.0024f;
+                float curv = (hb_in > 0.5f) ? curve_drift_curv(fabsf(fspd)) : curve_steer_curv(fabsf(fspd));
                 float dyaw = clampf_dev(-st * curv * fminf(fabsf(fspd), CAR_MAX_SPD), -5.5f, 5.5f);
                 yaw += dyaw * dt_step;
                 if (jump_in > 0.5f) {
-                    cv.z += CAR_JUMP_VEL;
+                    cv.z += CAR_JUMP_VEL + CAR_JUMP_ACCEL * CAR_JUMP_PRE_MIN_SCALE * dt_step;
                     on_gnd = 0;
                     woke = 1u;
                 }
@@ -467,7 +511,8 @@ extern "C" __global__ void pdes_step_wavefront(
             if (cd < CAR_REST_H) {
                 cp = vadd(cp, vmul(cn, CAR_REST_H - cd));
                 float vn = vdot(cv, cn);
-                if (vn < 0.0f) cv = vsub(cv, vmul(cn, vn));
+                // RocketSim CARWORLD_COLLISION_RESTITUTION = 0.3
+                if (vn < 0.0f) cv = vsub(cv, vmul(cn, vn * (1.0f + CAR_WORLD_REST)));
                 if (cn.z > 0.5f) on_gnd = 1;
             }
 
@@ -488,7 +533,10 @@ extern "C" __global__ void pdes_step_wavefront(
                     bp = vadd(bp, vmul(n, min_d - dist + 0.5f));
                     float closing = vdot(vsub(cv, bv), n);
                     if (closing > 0.0f) {
-                        bv = vadd(bv, vmul(n, closing * 0.857f + fminf(vlen(vsub(cv, bv)), 4600.0f) * 0.55f));
+                        // Bullet mass ratio 180/210 + RocketSim extra-hit factor curve (was fixed 0.55)
+                        float rel_spd = fminf(vlen(vsub(cv, bv)), 4600.0f);
+                        float extra = rel_spd * curve_ball_extra_hit(rel_spd);
+                        bv = vadd(bv, vmul(n, closing * (180.0f / 210.0f) + extra));
                         bv = vclamp_len(bv, BALL_MAX_SPD);
                         b_toi = t_now + fmax(1e-4, predict_ball_toi_gpu(bp, bv, 2.0));
                         woke = 1u;

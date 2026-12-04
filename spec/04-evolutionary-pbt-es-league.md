@@ -1,6 +1,6 @@
 # Spec 04 — `thrive-evo`: Hybrid Evolutionary Framework (CT-PPO + RePPO Soft-QD + EGGROLL Low-Rank GPU ES + MO-MF-PBT + PFSP League)
 
-> Designs a **three-tier GPU-resident evolutionary engine** in pure Rust + CUDA that overcomes the classic failure modes of single-agent PPO (local optima, reward farming, behavioral collapse, robotic convergence, hyperparameter myopia) while running an active population of **`P = 16` minds** across **`4,096` concurrent event-driven 2v2 arenas** inside ONE **RTX 3060 12 GB**.
+> Designs a **three-tier GPU-resident evolutionary engine** in pure Rust + CUDA that overcomes the classic failure modes of single-agent PPO (local optima, reward farming, behavioral collapse, robotic convergence, hyperparameter myopia). The engine runs an active population of **`P = 16` minds** across **`4,096` concurrent event-driven 2v2 arenas** inside ONE **RTX 3060 12 GB**.
 
 ---
 

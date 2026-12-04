@@ -11,16 +11,19 @@
 #define CORNER_BEVEL 1152.0f
 #define FLOOR_COVE_R 256.0f
 #define CEIL_COVE_R 256.0f
-#define GOAL_HALF_W 893.0f
+#define GOAL_HALF_W 892.755f
 #define GOAL_H 642.775f
 #define GOAL_DEPTH 880.0f
 #define GOAL_POST_R 22.0f
+#define GOAL_SCORE_Y 5124.25f
 
 #define BALL_R 91.25f
 #define BALL_MAX_SPD 6000.0f
 #define BALL_MAX_ANG 6.0f
-#define BALL_DRAG 0.0305f
+// -ln(0.97): exact continuous rate of Bullet pow(0.97, dt) linear damping (RocketSim BALL_DRAG=0.03)
+#define BALL_DRAG 0.030459207f
 #define BALL_REST 0.60f
+#define BALL_REST_THRESH 20.0f
 #define BALL_MU 0.21f
 #define BALL_MASS 30.0f
 
@@ -34,13 +37,13 @@
 
 #define CAR_BRAKE_ACCEL 3500.0f
 #define CAR_COAST_DECEL 525.0f
-#define CAR_BOOST_ACCEL_GND 991.666f
-#define CAR_BOOST_ACCEL_AIR 1058.333f
-#define CAR_BOOST_BURN 33.333f
+#define CAR_BOOST_ACCEL_GND (2975.0f / 3.0f)
+#define CAR_BOOST_ACCEL_AIR (3175.0f / 3.0f)
+#define CAR_BOOST_BURN (100.0f / 3.0f)
 #define CAR_BOOST_MAX 100.0f
-#define CAR_BOOST_START 33.333f
+#define CAR_BOOST_START (100.0f / 3.0f)
 #define CAR_BOOST_MIN_TIME 0.1f
-#define CAR_THROTTLE_AIR_ACCEL 66.666664f
+#define CAR_THROTTLE_AIR_ACCEL (200.0f / 3.0f)
 
 #define CAR_JUMP_VEL 291.666656f
 #define CAR_JUMP_ACCEL 1458.333374f
@@ -62,22 +65,34 @@
 #define FLIP_BACK_MAX_SCALE 2.5f
 #define FLIP_BACK_SCALE_X 1.0666667f
 
-#define CAR_AUTOFLIP_TIME 0.48f
+#define CAR_AUTOFLIP_TIME 0.4f
+#define CAR_AUTOFLIP_IMPULSE 200.0f
+#define CAR_AUTOFLIP_TORQUE 50.0f
+#define CAR_AUTOFLIP_ROLL_THRESH 2.8f
 #define EXTRA_FORCE_COOLDOWN 0.025f
 #define BALL_EXTRA_Z_SCALE 0.35f
 #define BALL_EXTRA_FWD_SCALE 0.65f
 #define BALL_EXTRA_MAX_DV 4600.0f
 
-#define AIR_ACCEL_PITCH 12.46f
-#define AIR_ACCEL_YAW 9.11f
-#define AIR_ACCEL_ROLL 38.34f
-#define AIR_DAMP_PITCH 2.796f
-#define AIR_DAMP_YAW 1.886f
-#define AIR_DAMP_ROLL 4.47f
+// Exact RocketSim RLConst torque units: (130,95,400) / (30,20,50) x 2pi/65536*1000
+#define AIR_TORQUE_SCALE (2.0f * 3.14159265358979323846f / 65536.0f * 1000.0f)
+#define AIR_ACCEL_PITCH (130.0f * AIR_TORQUE_SCALE)
+#define AIR_ACCEL_YAW (95.0f * AIR_TORQUE_SCALE)
+#define AIR_ACCEL_ROLL (400.0f * AIR_TORQUE_SCALE)
+#define AIR_DAMP_PITCH (30.0f * AIR_TORQUE_SCALE)
+#define AIR_DAMP_YAW (20.0f * AIR_TORQUE_SCALE)
+#define AIR_DAMP_ROLL (50.0f * AIR_TORQUE_SCALE)
 
 #define RAY_HEADROOM 24.0f
-#define STICKY_FLOOR 487.5f
-#define STICKY_WALL 325.0f
+#define STICKY_BASE_SCALE 0.5f
+#define STICKY_FULL_SPEED 25.0f
+
+#define POWERSLIDE_RISE 5.0f
+#define POWERSLIDE_FALL 2.0f
+#define CAR_WORLD_REST 0.3f
+#define CAR_WORLD_FRIC 0.3f
+#define BUMP_COOLDOWN 0.25f
+#define BUMP_MIN_FWD 64.5f
 
 #define DEMO_RESPAWN_TIME 3.0f
 #define PAD_BIG_AMT 100.0f
@@ -86,6 +101,7 @@
 #define PAD_SMALL_CD 4.0f
 #define PAD_BIG_R 208.0f
 #define PAD_SMALL_R 144.0f
+#define PAD_CYL_H 95.0f
 
 // Octane hitbox constants
 #define OCT_HX 59.005f
@@ -130,7 +146,7 @@
 #define CS_EXTRA_FORCE_AT 12
 #define CS_DODGE_DEADZONE 13
 #define CS_LAST_TIME 14
-#define CS_PAD_RESERVE 15
+#define CS_BUMP_READY_AT 15
 #define CS_STRIDE 16
 
 // Car f64 timer offsets (stride 10, exact bit-parity with CarState f64 timers)
@@ -605,7 +621,7 @@ __device__ __forceinline__ void spawn_car_clean(
     sc[CS_EXTRA_FORCE_AT] = 0.0f;
     sc[CS_DODGE_DEADZONE] = CAR_DODGE_DEADZONE;
     sc[CS_LAST_TIME] = now;
-    sc[CS_PAD_RESERVE] = 0.0f;
+    sc[CS_BUMP_READY_AT] = 0.0f;
 
     tm[CT_JUMP_TIME] = 0.0;
     tm[CT_FLIP_TIMER] = -1.0;
@@ -621,11 +637,7 @@ __device__ __forceinline__ void spawn_car_clean(
     unsigned int fl = CF_CAN_FLIP;
     if (grounded) fl |= CF_ON_GROUND | (4u << 16);
     if (active) fl |= CF_ACTIVE;
-    if (vlen(vel) >= CAR_SUPERSONIC_ENTER) {
-        fl |= CF_IS_SUPERSONIC;
-        sc[CS_SUPERSONIC_TIMER] = CAR_SUPERSONIC_GRACE;
-        tm[CT_SUPERSONIC_TIMER] = 1.0;
-    }
+    // CPU spawn_at never pre-sets supersonic; the first tick's hysteresis decides.
     car_flags[cidx] = fl;
 }
 
@@ -1126,8 +1138,8 @@ extern "C" __global__ void arena3d_step_cars(
         can_flip = 1;
     }
 
-    // 2. Handbrake blend
-    float hb_rate = ctrl_hb ? 6.0f : -2.0f;
+    // 2. Handbrake blend (RocketSim rise 5 / fall 2)
+    float hb_rate = ctrl_hb ? POWERSLIDE_RISE : -POWERSLIDE_FALL;
     hb_blend = clampf(hb_blend + hb_rate * dt, 0.0f, 1.0f);
 
     // 3. Jump / Hold-Jump / AutoFlip / Double Jump / Directional Dodge
@@ -1140,11 +1152,15 @@ extern "C" __global__ void arena3d_step_cars(
         && pre_obb_c.z <= pre_eff_z + 4.5f && fabsf(vel.z) < 45.0f
         && (!has_jumped || !can_flip || air_time_jump > 0.25f || rot.c2.z < -0.35f)) ? 1 : 0;
 
+    int jump_fired = 0;
     if (on_ground) {
         if (jump_pressed) {
             vel = vadd(vel, vmul(rot.c2, CAR_JUMP_VEL + CAR_JUMP_ACCEL * CAR_JUMP_PRE_MIN_SCALE * dt));
             on_ground = 0;
-            contact_count = 0;
+            // NOTE: keep `contact_count` at its tick-start value for the air-control gate
+            // (RocketSim computes air torque from tick-start wheel contacts, before the jump);
+            // only the reported wheels_on_surface becomes 0, matching CPU car.rs.
+            jump_fired = 1;
             has_jumped = 1;
             is_holding_jump = 1;
             jump_time = dt_d;
@@ -1173,18 +1189,18 @@ extern "C" __global__ void arena3d_step_cars(
             if (flip_timer > 1.25) can_flip = 0;
         }
 
-        if (roof_near_floor && jump_pressed && autoflip_timer <= 0.0f) {
-            vel.z = fmaxf(vel.z, 0.0f) + 280.0f;
-            pos.z += 5.0f;
+        // RocketSim _UpdateAutoFlip: near-floor chassis contact + |roll| > 2.8 rad + jump press
+        // -> impulse 200 along -up, timer 0.4*|roll|/pi, constant 50 rad/s^2 roll torque.
+        float roll_now = atan2f(rot.c1.z, rot.c2.z);
+        if (roof_near_floor && jump_pressed && autoflip_timer <= 0.0f
+            && fabsf(roll_now) > CAR_AUTOFLIP_ROLL_THRESH) {
+            vel = vsub(vel, vmul(rot.c2, CAR_AUTOFLIP_IMPULSE));
             is_flipping = 0;
             flip_time = 0.0f;
             is_holding_jump = 0;
-            autoflip_timer = CAR_AUTOFLIP_TIME;
-            float right_z = -rot.c1.z;
-            if (fabsf(ctrl_ro) > 0.1f) autoflip_scale = signumf(ctrl_ro);
-            else if (fabsf(ctrl_st) > 0.1f) autoflip_scale = signumf(ctrl_st);
-            else if (fabsf(right_z) > 0.05f) autoflip_scale = (right_z > 0.0f) ? 1.0f : -1.0f;
-            else autoflip_scale = 1.0f;
+            autoflip_timer = (double)CAR_AUTOFLIP_TIME * ((double)fabsf(roll_now) / 3.14159265358979323846);
+            // Y-left frame: correcting roll theta needs local roll rate of sign -theta.
+            autoflip_scale = (roll_now > 0.0f) ? -1.0f : 1.0f;
         } else if (jump_pressed && autoflip_timer <= 0.0f && can_flip && !has_double_jumped && !has_flipped) {
             is_holding_jump = 0;
             has_flip_reset = 0;
@@ -1229,9 +1245,16 @@ extern "C" __global__ void arena3d_step_cars(
         }
     }
 
-    // 4. Gravity + sticky force
+    // 4. Gravity + RocketSim sticky force: scale = 0.5 + (full_stick ? (1-|n.z|) : 0)
     if (on_ground) {
-        float sticky = (surf_n.z > 0.5f) ? STICKY_FLOOR : STICKY_WALL;
+        int boost_fuel_sticky = ((ctrl_boost || (is_boosting && boost_time < 0.1))
+            && (unlimited_boost || boost > 0.05f)) ? 1 : 0;
+        float real_th = boost_fuel_sticky ? 1.0f : ctrl_th;
+        int full_stick = (fabsf(real_th) > 0.01f
+            || fabsf(vdot(vel, rot.c0)) > STICKY_FULL_SPEED) ? 1 : 0;
+        float sticky_scale = STICKY_BASE_SCALE
+            + (full_stick ? (1.0f - fabsf(surf_n.z)) : 0.0f);
+        float sticky = -GRAVITY_Z * sticky_scale;
         V3 acc = vsub(v3(0.0f, 0.0f, GRAVITY_Z), vmul(surf_n, sticky));
         vel = vadd(vel, vmul(acc, dt));
     } else {
@@ -1287,27 +1310,19 @@ extern "C" __global__ void arena3d_step_cars(
             vel = m3_mul_v(vel_rot, vel);
         }
     } else {
-        vel = vadd(vel, vmul(fwd, ctrl_th * CAR_THROTTLE_AIR_ACCEL * dt));
         V3 local_ang = m3_tmul_v(rot, ang_vel);
         float max_ang_vel = CAR_MAX_ANG;
+        int was_auto_flipping = (autoflip_timer > 0.0) ? 1 : 0;
 
         float roll_in = (fabsf(ctrl_ro) > 0.05f) ? ctrl_ro : (ctrl_hb ? ctrl_ya : 0.0f);
         float yaw_in = (ctrl_hb && fabsf(ctrl_ro) <= 0.05f) ? 0.0f : ctrl_ya;
 
         double flip_total = 0.65 + 0.30;
+        // RocketSim: stick air control & air throttle require ZERO wheels in contact.
+        int air_control_ok = (contact_count == 0) ? 1 : 0;
         if (autoflip_timer > 0.0) {
             autoflip_timer = fmax(0.0, autoflip_timer - dt_d);
-            if (rot.c2.z > 0.88f && autoflip_timer < 0.42) {
-                autoflip_timer = 0.0;
-                local_ang.x *= 0.25f;
-            } else {
-                float tgt_roll = autoflip_scale * 7.8f;
-                float blend = 1.0f - expf(-36.0f * dt);
-                local_ang.x += (tgt_roll - local_ang.x) * blend;
-                local_ang.y *= expf(-10.0f * dt);
-                local_ang.z *= expf(-10.0f * dt);
-                max_ang_vel = 8.2f;
-            }
+            local_ang.x += autoflip_scale * CAR_AUTOFLIP_TORQUE * dt;
         } else if (has_flipped && flip_time < flip_total) {
             flip_time += dt_d;
             is_flipping = (flip_time < 0.65) ? 1 : 0;
@@ -1346,31 +1361,36 @@ extern "C" __global__ void arena3d_step_cars(
             if (!wavedash_arrested) {
                 int is_stall = (vlen_sq(flip_tq) < 0.01f) ? 1 : 0;
                 if (is_stall) {
-                    local_ang.x = exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
-                    local_ang.y = exp_axis(local_ang.y, ctrl_pi * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0f - fabsf(ctrl_pi)), dt);
-                    local_ang.z = exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0f - fabsf(yaw_in)), dt);
+                    if (air_control_ok) {
+                        local_ang.x = exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
+                        local_ang.y = exp_axis(local_ang.y, ctrl_pi * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0f - fabsf(ctrl_pi)), dt);
+                        local_ang.z = exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0f - fabsf(yaw_in)), dt);
+                    }
                 } else if (is_flipping) {
                     float cancel = flip_cancel_scale(flip_tq.y, ctrl_pi);
                     if (fabsf(flip_tq.x) > 0.05f) local_ang.x += flip_tq.x * 260.0f * dt;
-                    else local_ang.x = exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
+                    else if (air_control_ok) local_ang.x = exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
 
                     if (fabsf(flip_tq.y) > 0.05f) {
-                        if (cancel < 0.05f) local_ang.y *= expf(-36.0f * dt);
-                        else local_ang.y += flip_tq.y * 224.0f * cancel * dt;
-                    } else {
+                        if (cancel < 0.05f) {
+                            if (air_control_ok) local_ang.y *= expf(-36.0f * dt);
+                        } else {
+                            local_ang.y += flip_tq.y * 224.0f * cancel * dt;
+                        }
+                    } else if (air_control_ok) {
                         local_ang.y = exp_axis(local_ang.y, ctrl_pi * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0f - fabsf(ctrl_pi)), dt);
                     }
-                    local_ang.z = exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0f - fabsf(yaw_in)), dt);
+                    if (air_control_ok) local_ang.z = exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0f - fabsf(yaw_in)), dt);
                 } else {
-                    local_ang.x = exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
-                    if (fabsf(flip_tq.y) > 0.05f) {
+                    if (air_control_ok) local_ang.x = exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
+                    if (fabsf(flip_tq.y) > 0.05f && air_control_ok) {
                         float cancel = flip_cancel_scale(flip_tq.y, ctrl_pi);
                         if (cancel < 0.25f) local_ang.y *= expf(-24.0f * dt);
                         else local_ang.y *= expf(-AIR_DAMP_PITCH * dt);
-                    } else {
+                    } else if (air_control_ok) {
                         local_ang.y = exp_axis(local_ang.y, ctrl_pi * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0f - fabsf(ctrl_pi)), dt);
                     }
-                    local_ang.z = exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0f - fabsf(yaw_in)), dt);
+                    if (air_control_ok) local_ang.z = exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0f - fabsf(yaw_in)), dt);
                 }
             }
         } else {
@@ -1378,9 +1398,11 @@ extern "C" __global__ void arena3d_step_cars(
             if (roof_near_floor && rot.c2.z < -0.7f && fabsf(roll_in) > 0.1f && vel.z < 12.0f) {
                 vel.z += 160.0f * dt;
             }
-            local_ang.x = exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
-            local_ang.y = exp_axis(local_ang.y, ctrl_pi * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0f - fabsf(ctrl_pi)), dt);
-            local_ang.z = exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0f - fabsf(yaw_in)), dt);
+            if (air_control_ok) {
+                local_ang.x = exp_axis(local_ang.x, roll_in * AIR_ACCEL_ROLL, AIR_DAMP_ROLL, dt);
+                local_ang.y = exp_axis(local_ang.y, ctrl_pi * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0f - fabsf(ctrl_pi)), dt);
+                local_ang.z = exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0f - fabsf(yaw_in)), dt);
+            }
 
             int wheel_on_floor = (contact_count >= 1 && vnorm_or(avg_normal, v3(0,0,0)).z > 0.75f) ? 1 : 0;
             int chassis_floor = (pre_obb_c.z <= pre_eff_z + 3.0f && vel.z < 60.0f) ? 1 : 0;
@@ -1393,6 +1415,12 @@ extern "C" __global__ void arena3d_step_cars(
                     local_ang.y += clampf(rot.c0.z * 2.8f, -1.0f, 1.0f) * 24.0f * dt;
                 }
             }
+        }
+
+        // RocketSim: air throttle inside doAirControl (0 wheels, no autoflip, no active flip torque).
+        int active_flip_torque = (is_flipping && vlen_sq(flip_tq) >= 0.01f) ? 1 : 0;
+        if (air_control_ok && !was_auto_flipping && !active_flip_torque) {
+            vel = vadd(vel, vmul(fwd, ctrl_th * CAR_THROTTLE_AIR_ACCEL * dt));
         }
 
         V3 step_ang_w = m3_mul_v(rot, local_ang);
@@ -1423,20 +1451,18 @@ extern "C" __global__ void arena3d_step_cars(
         boost_time = 0.0;
     }
 
-    // 7. Speed cap & supersonic hysteresis
+    // 7. Speed cap & supersonic hysteresis (RocketSim count-up: 2100-maintain only in first second)
     vel = vclamp_len(vel, CAR_MAX_SPD);
     float spd = vlen(vel);
-    if (spd >= CAR_SUPERSONIC_ENTER) {
-        is_supersonic = 1;
-        supersonic_timer = 1.0;
-    } else if (is_supersonic) {
-        if (spd < CAR_SUPERSONIC_EXIT) {
-            is_supersonic = 0;
-            supersonic_timer = 0.0;
-        } else {
-            supersonic_timer -= dt_d;
-            if (supersonic_timer <= 0.0) is_supersonic = 0;
-        }
+    if (is_supersonic && supersonic_timer < (double)CAR_SUPERSONIC_GRACE) {
+        is_supersonic = (spd >= CAR_SUPERSONIC_EXIT) ? 1 : 0;
+    } else {
+        is_supersonic = (spd >= CAR_SUPERSONIC_ENTER) ? 1 : 0;
+    }
+    if (is_supersonic) {
+        supersonic_timer += dt_d;
+    } else {
+        supersonic_timer = 0.0;
     }
 
     // 8. Position integration + OBB vs Arena collision
@@ -1459,19 +1485,19 @@ extern "C" __global__ void arena3d_step_cars(
             pos = vadd(pos, vmul(hits[i].n, exact_pen));
             float vn = vdot(vel, hits[i].n);
             if (vn < 0.0f && !drv) {
-                vel = vsub(vel, vmul(hits[i].n, vn));
+                // RocketSim CARWORLD_COLLISION_RESTITUTION = 0.3 (was wrongly 0.0)
+                float impact = -vn;
+                vel = vsub(vel, vmul(hits[i].n, vn * (1.0f + CAR_WORLD_REST)));
                 if (!on_ground) {
-                    int in_fw = (has_flipped && flip_time < CAR_DODGE_TORQUE_TIME + CAR_FLIP_PITCHLOCK_EXTRA) ? 1 : 0;
-                    int floor_g = (hits[i].n.z > 0.7f) ? 1 : 0;
-                    float impact = -vn;
+                    // Combined CARWORLD_COLLISION_FRICTION = 0.3 (was heuristic 0.04/0.10/0.28)
                     V3 v_tan = vsub(vel, vmul(hits[i].n, vdot(vel, hits[i].n)));
                     float tan_s = vlen(v_tan);
                     if (tan_s > 1e-4f) {
-                        float mu = (in_fw && floor_g) ? 0.04f : (floor_g ? 0.10f : 0.28f);
-                        float j_fric = fminf(mu * impact, tan_s * 0.65f);
+                        float j_n = (1.0f + CAR_WORLD_REST) * impact;
+                        float j_fric = fminf(CAR_WORLD_FRIC * j_n, tan_s * 0.65f);
                         vel = vsub(vel, vmul(v_tan, j_fric / tan_s));
                     }
-                    if (!(in_fw && floor_g) && impact > 60.0f) {
+                    if (impact > 60.0f) {
                         float damp = clampf((impact - 60.0f) / 1400.0f, 0.0f, 0.35f);
                         ang_vel = vmul(ang_vel, 1.0f - damp);
                     }
@@ -1515,7 +1541,8 @@ extern "C" __global__ void arena3d_step_cars(
     tm[CT_AUTOFLIP_TIMER] = autoflip_timer;
     tm[CT_SUPERSONIC_TIMER] = supersonic_timer;
 
-    unsigned int new_fl = CF_ACTIVE | (((unsigned int)contact_count & 7u) << 16);
+    unsigned int wheels_reported = jump_fired ? 0u : ((unsigned int)contact_count & 7u);
+    unsigned int new_fl = CF_ACTIVE | (wheels_reported << 16);
     if (on_ground) new_fl |= CF_ON_GROUND;
     if (has_jumped) new_fl |= CF_HAS_JUMPED;
     if (is_holding_jump) new_fl |= CF_IS_HOLDING_JUMP;
@@ -1528,6 +1555,25 @@ extern "C" __global__ void arena3d_step_cars(
     if (is_boosting) new_fl |= CF_IS_BOOSTING;
     if (is_supersonic) new_fl |= CF_IS_SUPERSONIC;
     car_flags[cidx] = new_fl;
+}
+
+// RocketSim BUMP_VEL_AMOUNT_GROUND/AIR_CURVE {0:5/6, 1400:1100|1390, 2200:1530|1945}
+__device__ __forceinline__ float bump_vel_curve_dev(float speed, int vic_ground) {
+    float mid = vic_ground ? 1100.0f : 1390.0f;
+    float hi = vic_ground ? 1530.0f : 1945.0f;
+    float lo = 5.0f / 6.0f;
+    if (speed <= 0.0f) return lo;
+    if (speed < 1400.0f) return lo + (mid - lo) * (speed / 1400.0f);
+    if (speed < 2200.0f) return mid + (hi - mid) * ((speed - 1400.0f) / 800.0f);
+    return hi;
+}
+// RocketSim BUMP_UPWARD_VEL_AMOUNT_CURVE {0:2/6, 1400:278, 2200:417}
+__device__ __forceinline__ float bump_up_curve_dev(float speed) {
+    float lo = 2.0f / 6.0f;
+    if (speed <= 0.0f) return lo;
+    if (speed < 1400.0f) return lo + (278.0f - lo) * (speed / 1400.0f);
+    if (speed < 2200.0f) return 278.0f + (417.0f - 278.0f) * ((speed - 1400.0f) / 800.0f);
+    return 417.0f;
 }
 
 // =========================================================================
@@ -1602,7 +1648,7 @@ extern "C" __global__ void arena3d_step_world(
             float r = PAD_BIG[p] ? PAD_BIG_R : PAD_SMALL_R;
             float dx = cp.x - PAD_X[p];
             float dy = cp.y - PAD_Y[p];
-            if (dx * dx + dy * dy < r * r && fabsf(cp.z - PAD_Z[p]) < 120.0f) {
+            if (dx * dx + dy * dy < r * r && fabsf(cp.z - PAD_Z[p]) < PAD_CYL_H) {
                 float amt = PAD_BIG[p] ? PAD_BIG_AMT : PAD_SMALL_AMT;
                 float prev_b = sc[CS_BOOST];
                 float next_b = fminf(CAR_BOOST_MAX, prev_b + amt);
@@ -1646,42 +1692,52 @@ extern "C" __global__ void arena3d_step_world(
                     car_pos[ci*3+0] = pi.x; car_pos[ci*3+1] = pi.y; car_pos[ci*3+2] = pi.z;
                     car_pos[cj*3+0] = pj.x; car_pos[cj*3+1] = pj.y; car_pos[cj*3+2] = pj.z;
 
-                    int same_team = ((i < 3) == (j < 3)) ? 1 : 0;
-                    int i_hits_j = (vdot(ri.c0, normal) > 0.55f && (fi & CF_IS_SUPERSONIC)) ? 1 : 0;
-                    int j_hits_i = (vdot(rj.c0, vneg(normal)) > 0.55f && (fj & CF_IS_SUPERSONIC)) ? 1 : 0;
-
-                    if (!same_team && (i_hits_j || j_hits_i)) {
-                        if (i_hits_j) {
-                            car_flags[cj] |= CF_IS_DEMOLISHED;
-                            car_scalars[cj * CS_STRIDE + CS_RESPAWN_AT] = now + DEMO_RESPAWN_TIME;
-                            car_timers[cj * CT_STRIDE + CT_RESPAWN_AT] = (double)now + 3.0;
-                            car_events[ci * CE_STRIDE + CE_DEMO_INFLICTED] += 1.0f;
-                            car_events[cj * CE_STRIDE + CE_WAS_DEMOED] += 1.0f;
+                    // RocketSim _BtCallback_OnCarCarCollision: test both directions; attacker
+                    // must close faster than victim flees, front-bumper contact (local x > 64.5),
+                    // 0.25 s attacker cooldown; supersonic + opposing team = demo, else bump curves.
+                    for (int dir = 0; dir < 2; ++dir) {
+                        int ai = dir ? j : i;
+                        int vi2 = dir ? i : j;
+                        int ca = a * 6 + ai;
+                        int cv = a * 6 + vi2;
+                        unsigned int fa = car_flags[ca];
+                        unsigned int fv = car_flags[cv];
+                        if ((fa & CF_ACTIVE) == 0u || (fa & CF_IS_DEMOLISHED) != 0u) continue;
+                        if ((fv & CF_ACTIVE) == 0u || (fv & CF_IS_DEMOLISHED) != 0u) continue;
+                        float* sca = car_scalars + ca * CS_STRIDE;
+                        if (sca[CS_BUMP_READY_AT] > now) continue;
+                        V3 pa = v3(car_pos[ca*3+0], car_pos[ca*3+1], car_pos[ca*3+2]);
+                        V3 pv = v3(car_pos[cv*3+0], car_pos[cv*3+1], car_pos[cv*3+2]);
+                        V3 va = v3(car_vel[ca*3+0], car_vel[ca*3+1], car_vel[ca*3+2]);
+                        V3 vv = v3(car_vel[cv*3+0], car_vel[cv*3+1], car_vel[cv*3+2]);
+                        V3 delta = vsub(pv, pa);
+                        if (vdot(va, delta) <= 0.0f) continue;
+                        V3 vel_dir = vnorm_or(va, v3(0,0,0));
+                        V3 dir_to = vnorm_or(delta, v3(0,0,0));
+                        if (vlen_sq(vel_dir) < 1e-8f || vlen_sq(dir_to) < 1e-8f) continue;
+                        float speed_towards = vdot(va, dir_to);
+                        float other_away = vdot(vv, vel_dir);
+                        if (speed_towards <= other_away) continue;
+                        M3 ra = load_rot(car_rot, ca);
+                        float support_x = (vdot(dir_to, ra.c0) >= 0.0f) ? OCT_HX : -OCT_HX;
+                        if (OCT_OFF_X + support_x <= BUMP_MIN_FWD) continue;
+                        int same_team = ((ai < 3) == (vi2 < 3)) ? 1 : 0;
+                        if ((fa & CF_IS_SUPERSONIC) && !same_team) {
+                            car_flags[cv] |= CF_IS_DEMOLISHED;
+                            car_scalars[cv * CS_STRIDE + CS_RESPAWN_AT] = now + DEMO_RESPAWN_TIME;
+                            car_timers[cv * CT_STRIDE + CT_RESPAWN_AT] = (double)now + 3.0;
+                            car_events[ca * CE_STRIDE + CE_DEMO_INFLICTED] += 1.0f;
+                            car_events[cv * CE_STRIDE + CE_WAS_DEMOED] += 1.0f;
+                        } else {
+                            int vic_ground = (fv & CF_ON_GROUND) ? 1 : 0;
+                            float base = bump_vel_curve_dev(speed_towards, vic_ground);
+                            float up_amt = bump_up_curve_dev(speed_towards);
+                            M3 rv = load_rot(car_rot, cv);
+                            V3 hit_up = vic_ground ? rv.c2 : v3(0,0,1);
+                            V3 nvel = vadd(vv, vadd(vmul(vel_dir, base), vmul(hit_up, up_amt)));
+                            car_vel[cv*3+0] = nvel.x; car_vel[cv*3+1] = nvel.y; car_vel[cv*3+2] = nvel.z;
                         }
-                        if (j_hits_i) {
-                            car_flags[ci] |= CF_IS_DEMOLISHED;
-                            car_scalars[ci * CS_STRIDE + CS_RESPAWN_AT] = now + DEMO_RESPAWN_TIME;
-                            car_timers[ci * CT_STRIDE + CT_RESPAWN_AT] = (double)now + 3.0;
-                            car_events[cj * CE_STRIDE + CE_DEMO_INFLICTED] += 1.0f;
-                            car_events[ci * CE_STRIDE + CE_WAS_DEMOED] += 1.0f;
-                        }
-                    } else {
-                        V3 vi = v3(car_vel[ci*3+0], car_vel[ci*3+1], car_vel[ci*3+2]);
-                        V3 vj = v3(car_vel[cj*3+0], car_vel[cj*3+1], car_vel[cj*3+2]);
-                        float vn = vdot(vsub(vi, vj), sep);
-                        if (vn > 0.0f) {
-                            float j_imp = vn * 0.90f;
-                            vi = vsub(vi, vmul(sep, j_imp * 0.5f));
-                            vj = vadd(vj, vmul(sep, j_imp * 0.5f));
-                            if (vn > 320.0f) {
-                                float lift = clampf((vn - 320.0f) * 0.14f, 0.0f, 175.0f);
-                                float is2 = vlen_sq(vi), js2 = vlen_sq(vj);
-                                if (is2 >= js2 && vj.z < 110.0f) vj.z += lift;
-                                else if (js2 > is2 && vi.z < 110.0f) vi.z += lift;
-                            }
-                            car_vel[ci*3+0] = vi.x; car_vel[ci*3+1] = vi.y; car_vel[ci*3+2] = vi.z;
-                            car_vel[cj*3+0] = vj.x; car_vel[cj*3+1] = vj.y; car_vel[cj*3+2] = vj.z;
-                        }
+                        sca[CS_BUMP_READY_AT] = now + BUMP_COOLDOWN;
                     }
                 }
             }
@@ -1711,7 +1767,7 @@ extern "C" __global__ void arena3d_step_world(
             V3 v_t = vsub(bv, v_n);
             V3 surf_v = vadd(v_t, vcross(bw, vmul(bhits[i].n, -BALL_R)));
             float surf_s = vlen(surf_v);
-            float eff_e = (impact < 35.0f) ? 0.0f : BALL_REST;
+            float eff_e = (impact < BALL_REST_THRESH) ? 0.0f : BALL_REST;
             float j_n = (1.0f + eff_e) * impact;
             if (surf_s > 1e-4f) {
                 float j_t_mag = fminf((2.0f / 7.0f) * surf_s, BALL_MU * j_n);
@@ -1809,21 +1865,24 @@ extern "C" __global__ void arena3d_step_world(
         float approaching = vdot(vsub(car_cvel, bv), normal);
 
         if (approaching > 0.0f) {
-            float base_j = approaching * 0.857f;
+            // Bullet car-ball: e=0, mass ratio 180/210; full momentum-conserving car recoil.
+            float base_j = approaching * (CAR_MASS / (CAR_MASS + BALL_MASS));
             bv = vadd(bv, vmul(normal, base_j));
-            V3 recoil = vmul(normal, base_j * (BALL_MASS / CAR_MASS) * 0.14f);
+            V3 recoil = vmul(normal, base_j * (BALL_MASS / CAR_MASS));
             if (on_gnd && recoil.z < 0.0f) recoil.z = 0.0f;
             cv = vsub(cv, recoil);
             car_vel[cidx*3+0] = cv.x; car_vel[cidx*3+1] = cv.y; car_vel[cidx*3+2] = cv.z;
         }
 
         float extra_vel = 0.0f;
-        if (now + 1e-6f >= sc[CS_EXTRA_FORCE_AT] && approaching > 5.0f) {
+        // RocketSim Ball::_OnHit: fires when capped relative COM speed > 0 and cooldown elapsed.
+        if (now + 1e-6f >= sc[CS_EXTRA_FORCE_AT] && rel_spd > 0.0f) {
+            // Exact RocketSim order: z-scale, normalize, then forward-projection removal.
             V3 raw_dir = vsub(bp, cp);
-            V3 fwd_proj = vmul(rot.c0, vdot(raw_dir, rot.c0) * (1.0f - BALL_EXTRA_FWD_SCALE));
-            V3 flat = vsub(raw_dir, fwd_proj);
-            flat.z *= BALL_EXTRA_Z_SCALE;
-            V3 dir_to_ball = vnorm_or(flat, normal);
+            V3 scaled = v3(raw_dir.x, raw_dir.y, raw_dir.z * BALL_EXTRA_Z_SCALE);
+            V3 hit_dir = vnorm_or(scaled, normal);
+            V3 fwd_adj = vmul(rot.c0, vdot(hit_dir, rot.c0) * (1.0f - BALL_EXTRA_FWD_SCALE));
+            V3 dir_to_ball = vnorm_or(vsub(hit_dir, fwd_adj), normal);
             extra_vel = rel_spd * curve_ball_extra_hit(rel_spd);
             bv = vclamp_len(vadd(bv, vmul(dir_to_ball, extra_vel)), BALL_MAX_SPD);
         }
@@ -1861,8 +1920,8 @@ extern "C" __global__ void arena3d_step_world(
     // 5. Goal check + Regulation/Overtime/Curriculum Reset
     int goal = 0; // +1 Blue, -1 Orange
     if (fabsf(bp.x) < GOAL_HALF_W && bp.z < GOAL_H) {
-        if (bp.y > FIELD_HALF_L + BALL_R) goal = 1;
-        else if (bp.y < -(FIELD_HALF_L + BALL_R)) goal = -1;
+        if (bp.y > GOAL_SCORE_Y + BALL_R) goal = 1;
+        else if (bp.y < -(GOAL_SCORE_Y + BALL_R)) goal = -1;
     }
 
     if (goal != 0) {

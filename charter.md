@@ -1,7 +1,7 @@
 # thrive — Project Charter
 
 > **what thrives, chooses.**
-> A compact, event-driven, full-Rust + full-CUDA cognitive-evolutionary framework to raise a **Slater-level SSL continuous-action Rocket League mind** that is simultaneously the **strongest bot** and the **most authentically human** — and that can recognize its own reward-farming addictions as harmful (*néfastes*) and **choose** to overcome them.
+> A compact, event-driven, full-Rust + full-CUDA cognitive-evolutionary framework to raise a **Slater-level SSL continuous-action Rocket League mind** that is simultaneously the **strongest bot** and the **most authentically human**. That mind must also recognize its own reward-farming addictions as harmful (*néfastes*) and **choose** to overcome them.
 
 **Status:** Charter v1.0 (`2026-12-02`) · **Founder:** `yes` · **Hardware Target:** Single desktop NVIDIA RTX 3060 12 GB (SM 8.6, `9,457 MiB` usable), AMD Ryzen 7 3800X (8C/16T), 31 GiB RAM, NixOS 27.05.
 **Lineage:** Directly inherits verified foundations and honest failure diagnoses from [`last day on earth` (`quiddity` / `haec` / `marrow`)](file:///home/yes/last%20day%20on%20earth/00-README.md), [`rlrust` (`despair`)](file:///home/yes/rlrust/README.md), [`FACE` / `CSRE`](file:///home/yes/WindowsBackup/Projects/ai/face/docs/direction-globale.md), [`faith` 5.0](file:///home/yes/WindowsBackup/Projects/ai/face/faith/docs/FAITH50.md), [`MEANING-BIO-RSI` (`adam`)](file:///home/yes/New%20Folder/README.md), [`magi`](file:///home/yes/.magi/memory), [`MCLearn` / Empathy v18](file:///home/yes/WindowsBackup/Other/MCLearn), and the 24-bot corpus in [`/home/yes/mech/`](file:///home/yes/mech).

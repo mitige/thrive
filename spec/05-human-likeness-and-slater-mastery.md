@@ -1,6 +1,6 @@
 # Spec 05 — `thrive-motor` & `thrive-vision`: Resolving the Slater-SSL vs. Humanest Pareto Frontier
 
-> Solves the central control paradox of `thrive`: achieving **Slater-level superhuman continuous-action SSL mastery (`T2`)** while remaining **indistinguishably human (`T3`)** in visual perception, biomechanical actuation, decision rhythm, and team readability — backed by `Gordon et al. (Nature 2023)` **SCAN**, `Welniarz et al. (2021)` **Cerebellar Forward Models**, `Miura & Scanziani (Nature 2022)` **saccade suppression**, `despair-camera`, `MCLearn` **Layer-3 Humanizer-in-the-Loop**, and [`faith` 5.0 `Profile::elite()`](file:///home/yes/WindowsBackup/Projects/ai/face/faith/docs/FAITH50.md).
+> Addresses the central control paradox of `thrive`: achieving **Slater-level superhuman continuous-action SSL mastery (`T2`)** while remaining **indistinguishably human (`T3`)** in visual perception, biomechanical actuation, decision rhythm, and team readability. The design is backed by `Gordon et al. (Nature 2023)` **SCAN**, `Welniarz et al. (2021)` **Cerebellar Forward Models**, `Miura & Scanziani (Nature 2022)` **saccade suppression**, `despair-camera`, `MCLearn` **Layer-3 Humanizer-in-the-Loop**, and [`faith` 5.0 `Profile::elite()`](file:///home/yes/WindowsBackup/Projects/ai/face/faith/docs/FAITH50.md).
 
 ---
 
@@ -13,7 +13,7 @@ Bots like Slater, Seer, Nexto, and `glaze 2s` expose themselves as non-human wit
 4. **Post-Hoc Humanizer Trap:** Bolting a smoothing filter or artificial delay onto a bot *after* training (`georgi 109`'s `0.3` EMA hack) cripples high-level mechanics (missing speedflips, mistiming flip resets by 30 ms) because the policy never learned to anticipate its own neuromuscular dynamics!
 
 **The `thrive` Breakthrough — Human-Native Anticipation + Layer-3 Humanizer-in-the-Loop:**
-Just like RLCS World Champions (Zen, Vatira, ApparentlyJack, Retals), elite humans do **NOT** play with `135 ms` lag on aerials or flip resets! Through the **Cerebellar Forward Model (`Welniarz et al. 2021`)**, top humans predict Newtonian ball flight and their own car trajectory with **~0 ms effective phase lag**, while suffering biological `100–145 ms` perceptual delay **only on surprising, unanticipated external opponent actions**! Training `thrive-brain` *inside* this exact envelope (`MCLearn` Layer 3) produces **Slater-level mechanical perfection with authentic human perception, active vision, and smooth thumb-stick biomechanics**.
+Just like RLCS World Champions (Zen, Vatira, ApparentlyJack, Retals), elite humans do **NOT** play with `135 ms` lag on aerials or flip resets! Through the **Cerebellar Forward Model (`Welniarz et al. 2021`)**, top humans predict Newtonian ball flight and their own car trajectory with **~0 ms effective phase lag**, while suffering biological `100–145 ms` perceptual delay **only on surprising, unanticipated external opponent actions**! Training `thrive-brain` *inside* this exact envelope (`MCLearn` Layer 3) targets **Slater-level mechanics with authentic human perception, active vision, and smooth thumb-stick biomechanics**.
 
 ---
 
@@ -31,7 +31,7 @@ At every `CognitiveWakeup` event $e$, `thrive-vision` computes the camera view-p
   - `ball_cam_toggle` (Bernoulli, min cooldown `180 ms` matching human toggle rhythm; switches smoothly via `transition_speed * 6.5 * dt`),
   - `swivel_x ∈ [-1, 1]` (Beta, right-stick horizontal look `±1.45 rad`),
   - `look_back` (Bernoulli, mirrors camera behind car).
-  - *Emergent human behavior:* To avoid getting demoed or double-committing in 2v2, `thrive` spontaneously learns to switch to Car Cam during dribbles/boost grabs and flick right-stick/Look-Back to scan midfield — visually indistinguishable from a pro SSL POV!
+  - *Emergent human behavior (expected):* To avoid getting demoed or double-committing in 2v2, `thrive` should learn to switch to Car Cam during dribbles/boost grabs and flick right-stick/Look-Back to scan midfield — camera work that reads as a pro SSL POV!
 
 ### 2.2 Dual-Channel Perception Delay Ring (Adapted from `faith` 5.0 `Percept` + `Miura & Scanziani 2022`)
 Each car maintains a GPU continuous-time 64-entry ring buffer (`640 ms` window):
@@ -49,7 +49,7 @@ Each car maintains a GPU continuous-time 64-entry ring buffer (`640 ms` window):
 ## 3. `thrive-motor`: SCAN Neuromuscular Stick & Pedal Kinematics
 
 ### 3.1 Unified `Profile` + `Persona` + Mandatory `Profile::machine()` Negative Control
-Ported verbatim in philosophy from [`faith/src/aim/human.rs`](file:///home/yes/WindowsBackup/Projects/ai/face/faith/src/aim/human.rs):
+The philosophy is ported directly from [`faith/src/aim/human.rs`](file:///home/yes/WindowsBackup/Projects/ai/face/faith/src/aim/human.rs):
 - **`Profile::elite()` (Default Human SSL Mode):** Full 110° FOV, dual-channel perception delay, minimum-jerk stick trajectories, 17 ms muscle low-pass, signal-dependent motor noise, 8–12 Hz diffusing tremor, session warmup/fatigue curve, seeded by deterministic `splitmix64` `Persona` (unique seed = distinct human playstyle & micro-signature; same seed = bit-exact replay).
 - **`Profile::machine()` (Mandatory Negative Control):** Collapses every human parameter (`fov_mask = false`, `delay = 0`, `tau_muscle = 0`, `tremor = 0`, `noise = 0`) to zero so `thrive-eval` measures the **exact Elo cost** of human-likeness (`T3` gate: `Elo(elite) ≥ 0.90 × Elo(machine)`!).
 - **Within-Session Warmup & Fatigue (`faith` 5.0 + `ADORA1`):**

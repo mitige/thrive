@@ -1,6 +1,6 @@
 # Spec 02 — `thrive-brain`, `thrive-memory`, & `thrive-dusk`: Compact Event-Driven Entity-Looped Cognitive Architecture
 
-> Specifies the **`6.2M`-parameter** compact cognitive substrate (`12.4 MiB` BF16 weights) that combines **true permutation-equivariant Entity-Set Attention**, **Closed-Form Continuous-Time (`CfC`) irregular-$\Delta t_e$ recurrence**, **Recurrent-Depth Looped Reasoning (`K = 1..12`)**, a **Cerebellar Forward World Model**, **Bitemporal Episodic/Working Memory**, and **5-Phase GPU `Dusk` Sleep Consolidation**.
+> Specifies the **`6.2M`-parameter** compact cognitive substrate (`12.4 MiB` BF16 weights). It combines **true permutation-equivariant Entity-Set Attention**, **Closed-Form Continuous-Time (`CfC`) irregular-$\Delta t_e$ recurrence**, **Recurrent-Depth Looped Reasoning (`K = 1..12`)**, a **Cerebellar Forward World Model**, **Bitemporal Episodic/Working Memory**, and **5-Phase GPU `Dusk` Sleep Consolidation**.
 
 ---
 
@@ -10,7 +10,7 @@ Our corpus audit ([`research/02-mech-bot-corpus-audit.md`](../research/02-mech-b
 1. **Flat MLPs waste capacity and samples:** `Requiem V6 kx` (`29.9M` params) and `147081285000 glaze 2s` (`7.7M`, `147B` steps) encode cars as fixed concatenated slots with no relational attention and no memory, requiring tens of billions of steps to learn symmetric 1v1/2v2/3v3 interactions.
 2. **Flat "pseudo-attention" collapses:** Even `NyxContinuos/test` (`4.67M`) projects all 225 floats into a single `Q` and single `KV` token (`seq_len = 1`), collapsing cross-attention softmax identically to `[1.0]`.
 
-**`thrive-brain` fixes all three walls simultaneously:**
+**`thrive-brain`'s answer is threefold:**
 - **True Entity-Set Tokenization (`N = 28` typed tokens):** Exact permutation equivariance across 1v1, 2v2, and 3v3 via validity masks and entity-type embeddings — a single brain masters all playlists.
 - **Native Continuous-Time Recurrence (`CfC`, `Hasani et al. 2022`, `Liang et al. 2026`):** Integrates arbitrary inter-event intervals $\Delta t_e = t_e - t_{e-1}$ in $O(1)$ GPU ops, sustaining working memory of occluded opponents, pad respawn timers, and opponent tactical tendencies across variable gaps without fixed-tick assumptions.
 - **Looped Iterative Deliberation (`K = 1..12` passes):** Re-reads entity tokens on later passes (`Inkling 2 Mini` re-grounding finding) with per-pass LoRA (`r = 16`) to bypass the `< 135M` strict-tying capacity floor (`MoR 2025`; verified on this host in `quiddity` `R04`), spending `K = 1..2` on cruise and `K = 6..12` on high-salience mechanics, 50/50 mindgames, or addiction conflict override!

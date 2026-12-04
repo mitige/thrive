@@ -1,6 +1,6 @@
 # Plan 01 — Full Rust + Full CUDA Implementation Architecture (RTX 3060 12 GB / NixOS)
 
-> Hardware-grounded systems blueprint for the **18-crate `thrive` Cargo workspace**, verified against the exact host machine (`NVIDIA GeForce RTX 3060 12 GB` SM 8.6, AMD Ryzen 7 3800X 16T, 31 GiB RAM, NixOS 27.05, Linux `6.18.65`, driver `620.73.04`, `rustc 1.99.1`, **zero `nvcc`**, **zero Python**), synthesizing proven patterns from [`marrow`](file:///home/yes/last%20day%20on%20earth/plan/cuda-rust-implementation.md) and [`rlrust`](file:///home/yes/rlrust/flake.nix).
+> Hardware-grounded systems blueprint for the **18-crate `thrive` Cargo workspace**, verified against the exact host machine (`NVIDIA GeForce RTX 3060 12 GB` SM 8.6, AMD Ryzen 7 3800X 16T, 31 GiB RAM, NixOS 27.05, Linux `6.18.65`, driver `620.73.04`, `rustc 1.99.1`, **zero `nvcc`**, **zero Python**). It synthesizes proven patterns from [`marrow`](file:///home/yes/last%20day%20on%20earth/plan/cuda-rust-implementation.md) and [`rlrust`](file:///home/yes/rlrust/flake.nix).
 
 ---
 

@@ -1,6 +1,6 @@
 # Developer & Refactoring Guide
 
-Welcome **Yanis (`Expected333`)** and contributors! This guide maps the entire 18-crate `thrive` workspace, highlights the highest-leverage refactoring targets after the rapid `v0.1.0` proof-of-concept build-out, and documents the **non-negotiable CUDA, RL, and safety invariants** that must stay green across every refactor.
+This guide is written for **Yanis (`Expected333`)** and contributors. It maps the entire 18-crate `thrive` workspace, ranks the refactoring targets that pay off most after the rapid `v0.1.0` proof-of-concept build-out, and lists the **non-negotiable CUDA, RL, and safety invariants** that every refactor must keep green.
 
 ---
 
