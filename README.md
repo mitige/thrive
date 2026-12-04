@@ -192,7 +192,7 @@ All paths are portable and overridable via environment variables:
 - [x] Monochrome OKLab Rune desktop UI + headless `wgpu` 3D viewport + offline RLBot v5 / LAN `despair` bridges
 - [ ] Complete `S2 → S5_final` unbroken-lineage multi-billion-event GPU training campaign
 - [ ] Pass all 5 strict full 5-minute graduation gates (Tier 1–4 bots, `#1` apex boss, 1v1 specialists, 3 fresh anti-strategy exploiters, `T3` Turing & `T4` anti-addiction audits)
-- [ ] Workspace modularization & CUDA `.cu` kernel extraction (see [`REFACTORING.md`](REFACTORING.md))
+- [x] Workspace modularization & CUDA `.cu` kernel extraction (see [`REFACTORING.md`](REFACTORING.md))
 
 ---
 
