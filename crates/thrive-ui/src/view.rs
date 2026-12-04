@@ -6,7 +6,7 @@
 //! Strictly enforces every MAGI law (`magi_0003_f2d65c`) and `spec/06-sober-rune-ui.md`:
 //! - Strict zero-chroma `OKLab` grayscale (`a = 0.0, b = 0.0`) in dark & light themes.
 //! - Full lowercase everywhere (`lc`), zero middle-dot (`·`) separators.
-//! - Zero hero sections, zero status footers (bottom-left `dock-bar` renders ONLY
+//! - Zero hero sections, zero status footers (the top-bar `dock-bar` renders ONLY
 //!   when >= 1 panel is minimized), zero double titles, zero eyebrows, zero panel meta.
 //! - Panel headers contain ONLY the single lowercase title + `–` diminish button.
 //! - Scrollable bodies explicitly bind `.w(panel.w - PANEL_PADDING * 2.0)`.
@@ -220,17 +220,17 @@ fn slider<S: UiHostState>(
         .range_value(f64::from(value), f64::from(lo), f64::from(hi))
         .range_step(f64::from(step))
         .w(track_w)
-        .h(18.0)
+        .h(24.0)
         .cursor(Cursor::Pointer)
-        .child(el().absolute(0.0, 6.5).size(track_w, 5.0).radius(2.5).fill(t.track))
+        .child(el().absolute(0.0, 9.5).size(track_w, 5.0).radius(2.5).fill(t.track))
         .child(
-            el().absolute(0.0, 6.5)
+            el().absolute(0.0, 9.5)
                 .size((knob_x + knob * 0.5).max(2.0), 5.0)
                 .radius(2.5)
                 .fill(t.fill_solid),
         )
         .child(
-            el().absolute(knob_x, 3.0)
+            el().absolute(knob_x, 6.0)
                 .size(knob, knob)
                 .radius(knob * 0.5)
                 .fill(t.ink)
@@ -333,7 +333,7 @@ fn panel_arena<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) ->
         .gap(5.0)
         .flex_wrap()
         .child(action::<S>(
-            chip("btn-play", if paused { "play" } else { "pause" }, !paused, t),
+            chip("btn-play", if paused { "play" } else { "pause" }, false, t),
             |st| st.toggle_sim_paused(),
         ))
         .child(action::<S>(chip("btn-step", "step", false, t), |st| st.step_sim()))
@@ -441,18 +441,21 @@ fn panel_arena<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) ->
     col()
         .w(inner_w)
         .gap(8.0)
-        .child(slot_row)
-        .child(fmt_row)
+        // Most-used live controls first so they sit above the fold of the default panel.
         .child(transport)
         .child(speed_slider)
         .child(speed_row)
         .child(hairline(t))
         .child(caption("camera", t))
         .child(cam_row)
-        .child(caption("follow", t))
-        .child(follow_row)
+        .child(caption("overlays", t))
         .child(ov_row)
+        .child(caption("follow car", t))
+        .child(follow_row)
         .child(hairline(t))
+        .child(caption("arena slot", t))
+        .child(slot_row)
+        .child(fmt_row)
         .child(metrics)
 }
 
@@ -1331,7 +1334,7 @@ fn panel_sandbox<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) 
         .gap(5.0)
         .flex_wrap()
         .child(action::<S>(
-            chip("sb-play", if sb.paused { "play" } else { "pause" }, !sb.paused, t),
+            chip("sb-play", if sb.paused { "play" } else { "pause" }, false, t),
             |st| st.toggle_sim_paused(),
         ))
         .child(action::<S>(chip("sb-step", "step", false, t), |st| st.step_sim()))
@@ -1391,22 +1394,39 @@ fn panel_sandbox<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) 
         ));
     }
 
-    let bar_w = (inner_w * 0.28).clamp(40.0, 120.0);
+    // Fixed column grid shared by the header and every row: label | speed bar + value |
+    // boost bar + value | state. Values sit right after their own bar.
+    const LABEL_W: f32 = 22.0;
+    const SPEED_NUM_W: f32 = 30.0;
+    const BOOST_NUM_W: f32 = 22.0;
+    let bar_w = (inner_w * 0.2).clamp(36.0, 110.0);
+    let speed_col = bar_w + 6.0 + SPEED_NUM_W;
+    let boost_col = bar_w + 4.0 + BOOST_NUM_W;
+    let header = row()
+        .w_full()
+        .px(7.0)
+        .gap(6.0)
+        .child(caption("car", t).w(LABEL_W))
+        .child(caption("speed uu/s", t).w(speed_col))
+        .child(caption("boost", t).w(boost_col))
+        .child(caption("state", t));
     let mut cars = col().w_full().gap(3.0);
     if sb.cars.is_empty() {
         cars = cars.child(caption("no cars", t));
     }
     for (i, c) in sb.cars.iter().enumerate() {
         let followed = s.follow_car == i;
-        let mut flags = String::new();
-        if c.demolished {
-            flags.push_str("demo ");
+        let state = if c.demolished {
+            "demo"
+        } else if c.supersonic && !c.on_ground {
+            "air ss"
+        } else if c.supersonic {
+            "ss"
         } else if !c.on_ground {
-            flags.push_str("air ");
-        }
-        if c.supersonic {
-            flags.push_str("ss");
-        }
+            "air"
+        } else {
+            "ground"
+        };
         cars = cars.child(action::<S>(
             row()
                 .key(format!("car-row-{i}"))
@@ -1422,15 +1442,34 @@ fn panel_sandbox<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) 
                 .fill(if followed { t.surface_active } else { t.surface_alt })
                 .border(1.0, if followed { t.border_focus } else { t.border })
                 .hover(t.surface_hover)
-                .child(text(lc(&c.label)).w(22.0).font(FONT_MONO).color(t.ink))
-                .child(meter_bar(bar_w, c.speed / 2300.0, Some(2200.0 / 2300.0), t))
-                .child(meter_bar(bar_w, c.boost / 100.0, None, t))
+                .child(text(lc(&c.label)).w(LABEL_W).font(FONT_MONO).color(t.ink))
                 .child(
-                    text(lc(&format!("{:4.0} {:3.0} {}", c.speed, c.boost, flags.trim())))
-                        .font(FONT_MICRO)
-                        .color(t.ink_secondary)
-                        .truncate(),
-                ),
+                    row()
+                        .w(speed_col)
+                        .gap(6.0)
+                        .center_y()
+                        .child(meter_bar(bar_w, c.speed / 2300.0, Some(2200.0 / 2300.0), t))
+                        .child(
+                            text(format!("{:.0}", c.speed))
+                                .w(SPEED_NUM_W)
+                                .font(FONT_MICRO)
+                                .color(t.ink),
+                        ),
+                )
+                .child(
+                    row()
+                        .w(boost_col)
+                        .gap(4.0)
+                        .center_y()
+                        .child(meter_bar(bar_w, c.boost / 100.0, None, t))
+                        .child(
+                            text(format!("{:.0}", c.boost))
+                                .w(BOOST_NUM_W)
+                                .font(FONT_MICRO)
+                                .color(t.ink),
+                        ),
+                )
+                .child(text(state).font(FONT_MICRO).color(t.ink_secondary).truncate()),
             move |st| st.set_follow_car(i),
         ));
     }
@@ -1447,7 +1486,7 @@ fn panel_sandbox<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) 
         .child(caption("ball", t))
         .child(launch_row)
         .child(hairline(t))
-        .child(caption("cars  speed  boost", t))
+        .child(header)
         .child(cars)
 }
 
@@ -1733,15 +1772,15 @@ fn build_floating_panel<S: UiHostState>(
         .key(format!("resize-{}", kind.title()))
         .role("button")
         .label(format!("resize {}", kind.title()))
-        .absolute(panel.w - 18.0, panel.h - 18.0)
-        .size(16.0, 16.0)
+        .absolute(panel.w - 24.0, panel.h - 24.0)
+        .size(22.0, 22.0)
         .cursor(Cursor::ResizeNwse)
         .child(
             canvas(
                 Shape::new()
-                    .line([14.0, 5.0], [5.0, 14.0], 1.0, rune::LineCap::Round, t.ink_muted)
-                    .line([14.0, 10.0], [10.0, 14.0], 1.0, rune::LineCap::Round, t.ink_muted)
-                    .view_box(16.0, 16.0),
+                    .line([20.0, 11.0], [11.0, 20.0], 1.0, rune::LineCap::Round, t.ink_muted)
+                    .line([20.0, 16.0], [16.0, 20.0], 1.0, rune::LineCap::Round, t.ink_muted)
+                    .view_box(22.0, 22.0),
             )
             .w_full()
             .h_full(),
@@ -1828,7 +1867,7 @@ pub fn view_for_state<S: UiHostState>(s: &ThriveUiState) -> El {
     controls = controls.child(action::<S>(
         chip(
             "btn-train",
-            if s.training_active { "pause" } else { "train" },
+            if s.training_active { "training on" } else { "training off" },
             s.training_active,
             t,
         ),
@@ -1906,6 +1945,46 @@ pub fn view_for_state<S: UiHostState>(s: &ThriveUiState) -> El {
 
     controls = controls.child(win_min_btn).child(win_close_btn);
 
+    // `dock-bar` of minimized panels lives in the top bar (next to the workspace strip) so it
+    // never covers the bottom of a floating panel; it renders ONLY when >= 1 panel on the
+    // active workspace is minimized.
+    let minimized_here: Vec<PanelKind> = s
+        .panels
+        .iter()
+        .filter(|p| p.workspace == s.active_workspace && p.minimized)
+        .map(|p| p.kind)
+        .collect();
+    let mut left = row()
+        .gap(12.0)
+        .center_y()
+        .child(text("thrive").font(FONT_PANEL).color(t.ink))
+        .child(ws_strip);
+    if !minimized_here.is_empty() {
+        let mut dock = row().key("dock-bar").gap(6.0).center_y();
+        for kind in minimized_here {
+            dock = dock.child(action::<S>(
+                el().key(format!("dock-{}", kind.title()))
+                    .role("button")
+                    .label(format!("restore {}", kind.title()))
+                    .h(24.0)
+                    .px(10.0)
+                    .gap(5.0)
+                    .radius(6.0)
+                    .continuous_corners()
+                    .center()
+                    .fill(t.surface_alt)
+                    .border(1.0, t.border_focus)
+                    .hover(t.surface_hover)
+                    .press(t.surface_active)
+                    .cursor(Cursor::Pointer)
+                    .child(text("+").font(FONT_MICRO).color(t.ink_secondary))
+                    .child(text(kind.title()).font(FONT_LABEL).color(t.ink)),
+                move |st| st.toggle_minimize(kind),
+            ));
+        }
+        left = left.child(el().size(1.0, 18.0).fill(t.border)).child(dock);
+    }
+
     let top_bar = row()
         .key("top-bar")
         .w_full()
@@ -1917,13 +1996,7 @@ pub fn view_for_state<S: UiHostState>(s: &ThriveUiState) -> El {
         .fill(t.surface)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .window_drag()
-        .child(
-            row()
-                .gap(12.0)
-                .center_y()
-                .child(text("thrive").font(FONT_PANEL).color(t.ink))
-                .child(ws_strip),
-        )
+        .child(left)
         .child(controls);
 
     // Full-bleed live 3D stadium viewport rendered behind floating frosted panels.
@@ -1988,42 +2061,6 @@ pub fn view_for_state<S: UiHostState>(s: &ThriveUiState) -> El {
         stage = stage.child(build_floating_panel::<S>(s, &s.panels[idx], t));
     }
 
-    // Compact bottom-left `dock-bar`: renders ONLY when >= 1 panel on the active workspace
-    // is minimized; disappears completely when empty (zero bottom status footer!).
-    let minimized_here: Vec<PanelKind> = s
-        .panels
-        .iter()
-        .filter(|p| p.workspace == s.active_workspace && p.minimized)
-        .map(|p| p.kind)
-        .collect();
-
-    if !minimized_here.is_empty() {
-        let mut dock = row()
-            .key("dock-bar")
-            .gap(8.0)
-            .pin(Some(16.0), None, None, Some(16.0));
-        for kind in minimized_here {
-            dock = dock.child(action::<S>(
-                el().key(format!("dock-{}", kind.title()))
-                    .role("button")
-                    .label(format!("restore {}", kind.title()))
-                    .h(28.0)
-                    .px(12.0)
-                    .radius(8.0)
-                    .continuous_corners()
-                    .center()
-                    .backdrop_blur(20.0)
-                    .fill(t.surface)
-                    .border(1.0, t.border_focus)
-                    .hover(t.surface_hover)
-                    .press(t.surface_active)
-                    .cursor(Cursor::Pointer)
-                    .child(text(kind.title()).font(FONT_LABEL).color(t.ink)),
-                move |st| st.toggle_minimize(kind),
-            ));
-        }
-        stage = stage.child(dock);
-    }
 
     col().w_full().h_full().fill(t.bg).child(stage)
 }
