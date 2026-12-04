@@ -717,13 +717,13 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
     int scenario = 0;
     if (use_curriculum) {
         float u = sm64_f32(rng);
-        if (u < 0.50f) scenario = 0;      // Kickoff (50%: matches live regulation match distribution!)
-        else if (u < 0.60f) scenario = 1; // Aerial (10%)
-        else if (u < 0.70f) scenario = 2; // Wall / Backboard (10%)
-        else if (u < 0.78f) scenario = 3; // Ceiling / Flip-reset setup (8%)
-        else if (u < 0.86f) scenario = 4; // Low-boost save / shadow defense (8%)
-        else if (u < 0.93f) scenario = 5; // 2v2 Infield pass / ground dribble (7%)
-        else scenario = 6;                // High-speed boost/demo scramble (7%)
+        if (u < 0.35f) scenario = 0;      // Kickoff (35%: keeps kickoffs razor sharp!)
+        else if (u < 0.50f) scenario = 6; // Fast-break / shot-on-goal finish (15%: 4x higher goal-scoring SNR!)
+        else if (u < 0.62f) scenario = 1; // Aerial / redirect (12%)
+        else if (u < 0.74f) scenario = 2; // Wall / Backboard double-tap (12%)
+        else if (u < 0.84f) scenario = 4; // Low-boost save / shadow defense (10%)
+        else if (u < 0.92f) scenario = 5; // 2v2 Infield pass / ground dribble / flick (8%)
+        else scenario = 3;                // Ceiling / Flip-reset setup (8%)
     }
 
     if (scenario == 0) {
@@ -795,9 +795,9 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
         bp = v3((sm64_f32(rng) - 0.5f) * 2800.0f, (sm64_f32(rng) - 0.5f) * 3200.0f, BALL_R + 40.0f + sm64_f32(rng) * 80.0f);
         bv = v3((sm64_f32(rng) - 0.5f) * 600.0f, side_sign * (350.0f + sm64_f32(rng) * 650.0f), 40.0f);
     } else {
-        // Boost / demo scramble
-        bp = v3((sm64_f32(rng) - 0.5f) * 4400.0f, (sm64_f32(rng) - 0.5f) * 6000.0f, BALL_R + sm64_f32(rng) * 300.0f);
-        bv = v3((sm64_f32(rng) - 0.5f) * 1800.0f, (sm64_f32(rng) - 0.5f) * 1800.0f, 150.0f + sm64_f32(rng) * 300.0f);
+        // Fast-break / shot-on-goal / rebound finish (symmetric side_sign -> zero bias!)
+        bp = v3((sm64_f32(rng) - 0.5f) * 2600.0f, side_sign * (1200.0f + sm64_f32(rng) * 2300.0f), BALL_R + sm64_f32(rng) * 320.0f);
+        bv = v3(-bp.x * 0.25f + (sm64_f32(rng) - 0.5f) * 500.0f, side_sign * (350.0f + sm64_f32(rng) * 850.0f), 60.0f + sm64_f32(rng) * 220.0f);
     }
 
     ball_pos[a * 3 + 0] = bp.x;
@@ -826,6 +826,26 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
             cx = (local_s == 0) ? ((sm64_f32(rng) - 0.5f) * 1200.0f) : (x_sign * 900.0f);
             cy = -tsign * (-3600.0f - sm64_f32(rng) * 1100.0f); // near own goal
             cboost = sm64_f32(rng) * 28.0f;
+        } else if (scenario == 6) {
+            // Fast-break / shot-finish: attackers lined up behind ball with pace, defenders back-post!
+            int is_att = ((side_sign > 0.0f && team == 0) || (side_sign < 0.0f && team == 1)) ? 1 : 0;
+            if (is_att && local_s == 0) {
+                cx = clampf(bp.x + (sm64_f32(rng) - 0.5f) * 700.0f, -3400.0f, 3400.0f);
+                cy = clampf(bp.y - side_sign * (420.0f + sm64_f32(rng) * 650.0f), -4400.0f, 4400.0f);
+                cboost = 45.0f + sm64_f32(rng) * 55.0f;
+            } else if (is_att) {
+                cx = clampf(-bp.x * 0.5f + (sm64_f32(rng) - 0.5f) * 1400.0f, -3400.0f, 3400.0f);
+                cy = clampf(bp.y - side_sign * (1200.0f + sm64_f32(rng) * 1200.0f), -4500.0f, 4500.0f);
+                cboost = 40.0f + sm64_f32(rng) * 60.0f;
+            } else if (local_s == 0) {
+                cx = clampf(bp.x * 0.45f + (sm64_f32(rng) - 0.5f) * 1000.0f, -2600.0f, 2600.0f);
+                cy = clampf(side_sign * (3800.0f + sm64_f32(rng) * 900.0f), -4750.0f, 4750.0f);
+                cboost = 25.0f + sm64_f32(rng) * 55.0f;
+            } else {
+                cx = clampf((sm64_f32(rng) - 0.5f) * 2800.0f, -3200.0f, 3200.0f);
+                cy = clampf(bp.y + side_sign * (900.0f + sm64_f32(rng) * 1600.0f), -4700.0f, 4700.0f);
+                cboost = 25.0f + sm64_f32(rng) * 60.0f;
+            }
         } else if (scenario == 3 && local_s == 0 && ((side_sign > 0.0f && team == 0) || (side_sign < 0.0f && team == 1))) {
             // Airborne attacker positioned underneath/behind ball for flip-reset / air-dribble
             cx = clampf(bp.x - x_sign * 220.0f, -3400.0f, 3400.0f);

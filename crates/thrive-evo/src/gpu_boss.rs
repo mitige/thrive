@@ -901,19 +901,24 @@ extern "C" __global__ void boss_decode_to_controls(
     for (int k = 0; k < 8; ++k) pa[k] = rl_disc[k];
 
     // Write thrive-sim CarControls (exact pitch negation: pitch_thrive = -pitch_rl!)
-    float* ctrl = car_controls + cidx * 8;
-    ctrl[0] = clampf(rl_chosen[0], -1.0f, 1.0f);
-    ctrl[1] = clampf(rl_chosen[1], -1.0f, 1.0f);
-    ctrl[2] = clampf(-rl_chosen[2], -1.0f, 1.0f);
-    ctrl[3] = clampf(rl_chosen[3], -1.0f, 1.0f);
-    ctrl[4] = clampf(rl_chosen[4], -1.0f, 1.0f);
-    ctrl[5] = (rl_chosen[5] > 0.5f) ? 1.0f : 0.0f;
-    ctrl[6] = (rl_chosen[6] > 0.5f) ? 1.0f : 0.0f;
-    ctrl[7] = (rl_chosen[7] > 0.5f) ? 1.0f : 0.0f;
+    float th_ctrl[8];
+    th_ctrl[0] = clampf(rl_chosen[0], -1.0f, 1.0f);
+    th_ctrl[1] = clampf(rl_chosen[1], -1.0f, 1.0f);
+    th_ctrl[2] = clampf(-rl_chosen[2], -1.0f, 1.0f);
+    th_ctrl[3] = clampf(rl_chosen[3], -1.0f, 1.0f);
+    th_ctrl[4] = clampf(rl_chosen[4], -1.0f, 1.0f);
+    th_ctrl[5] = (rl_chosen[5] > 0.5f) ? 1.0f : 0.0f;
+    th_ctrl[6] = (rl_chosen[6] > 0.5f) ? 1.0f : 0.0f;
+    th_ctrl[7] = (rl_chosen[7] > 0.5f) ? 1.0f : 0.0f;
+
+    if (car_controls != nullptr) {
+        float* ctrl = car_controls + cidx * 8;
+        for (int k = 0; k < 8; ++k) ctrl[k] = th_ctrl[k];
+    }
 
     if (out_thrive_actions != nullptr) {
         float* oa = out_thrive_actions + (size_t)bi * 8;
-        for (int k = 0; k < 8; ++k) oa[k] = ctrl[k];
+        for (int k = 0; k < 8; ++k) oa[k] = th_ctrl[k];
     }
 }
 
@@ -1550,6 +1555,36 @@ impl GpuCorpusBossPool {
         car_indices: &CudaSlice<i32>,
         n_agents: usize,
         mode: ActionMode,
+        out_thrive_actions: Option<&mut CudaSlice<f32>>,
+    ) -> Result<()> {
+        self.run_boss_on_cars_inner(id, arenas, car_indices, n_agents, mode, true, out_thrive_actions)
+    }
+
+    /// Query a resident GPU corpus boss on `car_indices[0..n_agents]` and write ONLY `[n_agents * 8]`
+    /// thrive-convention actions into `out_thrive_actions` WITHOUT modifying `arenas.car_controls`
+    /// (used for on-policy Kickstarting RL auxiliary guidance!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_boss_actions_only(
+        &mut self,
+        id: &str,
+        arenas: &mut GpuArenaBatch,
+        car_indices: &CudaSlice<i32>,
+        n_agents: usize,
+        mode: ActionMode,
+        out_thrive_actions: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        self.run_boss_on_cars_inner(id, arenas, car_indices, n_agents, mode, false, Some(out_thrive_actions))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_boss_on_cars_inner(
+        &mut self,
+        id: &str,
+        arenas: &mut GpuArenaBatch,
+        car_indices: &CudaSlice<i32>,
+        n_agents: usize,
+        mode: ActionMode,
+        write_arena_controls: bool,
         mut out_thrive_actions: Option<&mut CudaSlice<f32>>,
     ) -> Result<()> {
         if n_agents == 0 {
@@ -1807,6 +1842,12 @@ impl GpuCorpusBossPool {
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
+            let ctrl_guard = if write_arena_controls {
+                Some(arenas.car_controls.device_ptr_mut(&self.env.stream))
+            } else {
+                None
+            };
+            let ctrl_ptr: u64 = ctrl_guard.as_ref().map(|(p, _)| *p).unwrap_or(0);
             let out_guard = out_thrive_actions.as_deref_mut().map(|s| s.device_ptr_mut(&self.env.stream));
             let out_ptr: u64 = out_guard.as_ref().map(|(p, _)| *p).unwrap_or(0);
             unsafe {
@@ -1821,7 +1862,7 @@ impl GpuCorpusBossPool {
                     .arg(&eq_i)
                     .arg(&self.lookup_90_dev)
                     .arg(&mut self.prev_actions)
-                    .arg(&mut arenas.car_controls)
+                    .arg(&ctrl_ptr)
                     .arg(&out_ptr)
                     .launch(cfg_d)?;
             }

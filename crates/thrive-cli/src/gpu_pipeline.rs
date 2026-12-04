@@ -608,6 +608,7 @@ pub struct GpuTrainArgs {
     pub ent_coef: f32,
     pub caps_t_coef: f32,
     pub bc_prior_start: f32,
+    pub ks_teacher_start: f32,
     pub critic_warmup_iters: usize,
     pub k_rollout: usize,
     pub k_train: usize,
@@ -698,7 +699,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
     // Differential split-LR: protects pretrained S0 Transformer features while giving crisp full-trunk RL velocity!
     let (trunk_s, critic_s) = match stage {
         Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => (0.35_f32, 2.5_f32),
-        Stage::SchoolAge | Stage::Adolescence | Stage::Adulthood => (0.50_f32, 2.0_f32),
+        Stage::SchoolAge | Stage::Adolescence | Stage::Adulthood => (0.85_f32, 2.0_f32),
     };
     optim.trunk_lr_scale = trunk_s;
     optim.critic_lr_scale = critic_s;
@@ -817,18 +818,18 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
     let mut pfsp_wr: HashMap<String, f64> = HashMap::new();
 
     let stage_episode_secs = match stage {
-        Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => 30.0,
-        Stage::SchoolAge => 45.0,
-        Stage::Adolescence | Stage::Adulthood => 60.0,
+        Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => 25.0,
+        Stage::SchoolAge => 25.0,
+        Stage::Adolescence | Stage::Adulthood => 50.0,
     };
-    // Symmetric both-teams self-play prefix (35% arenas -> ~50% of transitions, leaving ~50% anchored
-    // on historical ladder + frontier corpus bosses so PPO never drifts into cyclic self-play blindspots!).
+    // Symmetric both-teams self-play prefix (70% arenas in S2/S3 -> ~82% self-play transitions at exact
+    // 50/50 Elo parity, plus 15% rolling historical snapshots & 15% frontier boss anchoring!).
     let sp_both_arenas = if args.train_exploiters || matches!(stage, Stage::Adolescence | Stage::Adulthood) {
         0usize
     } else if matches!(stage, Stage::SchoolAge) {
-        (args.n_arenas * 35) / 100
+        (args.n_arenas * 70) / 100
     } else {
-        (args.n_arenas * 40) / 100
+        (args.n_arenas * 45) / 100
     };
     let mut ws = GpuRlWorkspace::new_with_selfplay_arenas(
         env.clone(),
@@ -914,8 +915,15 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
 
     for iter in 0..args.iterations {
         let prog = (iter as f32) / (args.iterations.max(1) as f32);
-        let bc_now = if args.bc_prior_start > 1e-6 && prog < 0.50 {
+        let bc_now = if args.bc_prior_start > 1e-6 && prog < 0.50 && !matches!(stage, Stage::Adolescence | Stage::Adulthood) {
             args.bc_prior_start * (1.0 - 2.0 * prog)
+        } else {
+            0.0
+        };
+        // On-policy Kickstarting RL auxiliary teacher weight: strictly decays to 0.0 by 50% of stage
+        // and strictly 0.0 across ALL of S4 (Adolescence) & S5 (Adulthood) per Axiom A5!
+        let ks_now = if args.ks_teacher_start > 1e-6 && prog < 0.50 && !matches!(stage, Stage::Adolescence | Stage::Adulthood) {
+            args.ks_teacher_start * (1.0 - 2.0 * prog)
         } else {
             0.0
         };
@@ -950,9 +958,9 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         } else if matches!(stage, Stage::SchoolAge) {
             let _ = (sup_wr_live, pluto_wr_live, kairo_wr_live);
             (
-                (args.n_arenas * 35) / 100,
-                (args.n_arenas * 55) / 100,
-                (args.n_arenas * 78) / 100,
+                (args.n_arenas * 70) / 100,
+                (args.n_arenas * 85) / 100,
+                (args.n_arenas * 92) / 100,
             )
         } else {
             // S4/S5+ League: 35% LiveSelfPlay / 20% Historical / 25% PFSP Bosses / 20% Dedicated Exploiters!
@@ -996,12 +1004,14 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                                 _ => 0.0,
                             };
                         } else if pluto_wr < 0.15 {
-                            // Avoid 0:15 blowout flooding before breaking pluto frontier; keep competitive mix!
+                            // Once supersonic/nyxc are solved (>=85%), challenge with pluto/wolvot/kairo
+                            // while 71% of transitions come from balanced 50/50 self-play + rolling hist!
                             return match id.as_str() {
-                                "nyxcontinuos-test" => 3.5,
-                                "supersonic-tactical" => 2.0,
-                                "pluto-v1-1s" => 1.5,
-                                "wolvot-31" => 1.0,
+                                "pluto-v1-1s" => 4.0,
+                                "wolvot-31" => 3.0,
+                                "nyxcontinuos-test" => 1.0,
+                                "kairo-pp" => 0.8,
+                                "supersonic-tactical" => 0.5,
                                 _ => 0.0,
                             };
                         } else if pluto_wr < 0.72 {
@@ -1185,9 +1195,10 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             clip_eps: 0.2,
             ent_coef: args.ent_coef * mind_ent_m,
             caps_t_coef: args.caps_t_coef * mind_caps_m,
-            wm_coef: 5.00,
+            wm_coef: 7.50,
             critic_coef: 0.50,
             bc_prior_coef: bc_now,
+            ks_teacher_coef: ks_now,
             freeze_actors,
             base_sovereign_weight: 1.0,
             reppo_repulsion_bonus: 0.0,
@@ -1199,26 +1210,34 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         };
 
         let anchor_ref = bc_anchor_pair.as_ref().map(|(s, m)| (s, m));
-        let rep = ws.collect_and_update(
+        let ks_teacher_ref = if ks_now > 1e-6 {
+            models
+                .get("glaze-2s-147b")
+                .map(|(m, _)| ("glaze-2s-147b", m, ActionMode::DiscreteArgmax))
+        } else {
+            None
+        };
+        let rep = ws.collect_and_update_with_teacher(
             &kernels,
             &mut brain,
             &mut optim,
             &genome,
             &slices,
             anchor_ref,
+            ks_teacher_ref,
             &ppo_cfg,
             &mut rng,
         )?;
         total_events += rep.transitions as u64;
         span.sample_vram();
 
-        // Adaptive Schulman KL trust-region LR controller (tightened cap 1.25x to prevent Elo oscillation!)
+        // Adaptive Schulman KL trust-region LR controller tuned for 16,384-sample low-variance updates
         if !freeze_actors {
             iters_since_reset += 1;
-            if rep.approx_kl > 0.015 || rep.clip_fraction > 0.18 {
-                kl_lr_mult = (kl_lr_mult * 0.88).clamp(0.30, 1.25);
-            } else if rep.approx_kl < 0.004 && rep.clip_fraction < 0.05 {
-                kl_lr_mult = (kl_lr_mult * 1.05).clamp(0.30, 1.25);
+            if rep.approx_kl > 0.018 || rep.clip_fraction > 0.22 {
+                kl_lr_mult = (kl_lr_mult * 0.90).clamp(0.45, 1.35);
+            } else if rep.approx_kl < 0.006 && rep.clip_fraction < 0.08 {
+                kl_lr_mult = (kl_lr_mult * 1.06).clamp(0.45, 1.35);
             }
         }
 
@@ -1228,7 +1247,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
 
         if (iter + 1) % 2 == 0 || iter + 1 == args.iterations {
             let line = format!(
-                "  [{} {:>3}/{}] ev={:.2}M ({:.0}/{:.0}/s, r={:.1}s u={:.1}s) | goals={}:{} | rg={:+.3} | h={:+.4} g={:+.4} cr={:.3} wm={:.4} ent={:.2} kl={:.4} clp={:.2} lrm={:.2} gn={:.2} | bc={:.3} | boss={} | vram={:.0}MiB | {:.1}s",
+                "  [{} {:>3}/{}] ev={:.2}M ({:.0}/{:.0}/s, r={:.1}s u={:.1}s) | goals={}:{} | rg={:+.3} | h={:+.4} g={:+.4} cr={:.3} EV={:+.2} wm={:.4} ent={:.2} kl={:.4} clp={:.2} lrm={:.2} gn={:.2} | ks={:.3} | boss={} | vram={:.0}MiB | {:.1}s",
                 args.stage_tag,
                 iter + 1,
                 args.iterations,
@@ -1243,13 +1262,14 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 rep.habit_loss,
                 rep.sovereign_loss,
                 rep.critic_loss,
+                rep.critic_ev,
                 rep.wm_loss,
                 rep.mean_entropy,
                 rep.approx_kl,
                 rep.clip_fraction,
                 kl_lr_mult,
                 rep.grad_norm,
-                bc_now,
+                ks_now,
                 boss1_id,
                 rep.vram_mib,
                 total_wall_t0.elapsed().as_secs_f64()
@@ -1461,7 +1481,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                     vec!["supersonic-tactical", "nyxcontinuos-test", "pluto-v1-1s", "wolvot-31", "kairo-pp"]
                 }
                 Stage::SchoolAge => {
-                    vec!["pluto-v1-1s", "kairo-pp", "nyx-399", "mechanoid-latest", "glaze-2s-147b"]
+                    vec!["pluto-v1-1s", "wolvot-31", "kairo-pp", "nyx-399", "glaze-2s-147b"]
                 }
                 Stage::Adolescence | Stage::Adulthood => {
                     vec!["glaze-2s-147b", "requiem-v6-kx", "requv7-apex"]
@@ -1535,9 +1555,11 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 )?;
                 let kin_note = if tidx == 0 && !ev.kinematics.control_trace.is_empty() {
                     let n_tr = ev.kinematics.control_trace.len() as f64;
+                    let apit = ev.kinematics.control_trace.iter().map(|c| c[2].abs() as f64).sum::<f64>() / n_tr;
                     let jp = 100.0 * ev.kinematics.control_trace.iter().filter(|c| c[5] > 0.5).count() as f64 / n_tr;
                     let bp = 100.0 * ev.kinematics.control_trace.iter().filter(|c| c[6] > 0.5).count() as f64 / n_tr;
-                    format!(" | jmp={:.1}% bst={:.1}% cc={:.1}%", jp, bp, ev.kinematics.car_cam_fraction * 100.0)
+                    let hp = 100.0 * ev.kinematics.control_trace.iter().filter(|c| c[7] > 0.5).count() as f64 / n_tr;
+                    format!(" | |str|={:.2} |pit|={:.2} jmp={:.1}% bst={:.1}% hb={:.1}%", ev.kinematics.mean_abs_steer, apit, jp, bp, hp)
                 } else {
                     String::new()
                 };
@@ -1705,14 +1727,16 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 log.log_line(&pmsg);
             }
 
-            let hsnap = brain.params.snapshot_trainable(&env)?;
-            let mut hml = MergedLoopWeights::new(&env)?;
-            hml.refresh_from_snapshot(&env, &kernels, &brain.params.layout, &hsnap, args.k_rollout)?;
-            if hist_snaps.len() >= 8 {
-                // Keep hist_snaps[0] pinned as the starting parent checkpoint for cumulative Elo tracking!
-                hist_snaps.remove(1);
+            if eval_metric >= best_eval_score - 0.025 {
+                let hsnap = brain.params.snapshot_trainable(&env)?;
+                let mut hml = MergedLoopWeights::new(&env)?;
+                hml.refresh_from_snapshot(&env, &kernels, &brain.params.layout, &hsnap, args.k_rollout)?;
+                if hist_snaps.len() >= 8 {
+                    // Keep hist_snaps[0] pinned as the starting parent checkpoint for cumulative Elo tracking!
+                    hist_snaps.remove(1);
+                }
+                hist_snaps.push((format!("{}-i{}", args.stage_tag, iter + 1), hsnap, hml));
             }
-            hist_snaps.push((format!("{}-i{}", args.stage_tag, iter + 1), hsnap, hml));
 
             let sha_now = brain.params.weights_sha256_bf16(&env)?;
             let meta = LineageMetadata::child(
@@ -2527,20 +2551,42 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
         let mut last_mtime: Option<SystemTime> = None;
         let mut sim_world = EventSimWorld::new_standard_match(2);
 
+        let mut loaded_meta: Option<(String, String)> = None;
         let mut live_gpu = checkpoint.and_then(|ckpt| {
-            let env = CudaEnv::new_required(0).ok()?;
-            let kernels = KernelBank::new(&env).ok()?;
-            let mut brain =
-                GpuBrain::new_random(&env, &kernels, 0x0123, PrecisionMode::Bf16TensorCore).ok()?;
-            let (params, _) = load_bf16_checkpoint(&env, &kernels, &ckpt).ok()?;
-            brain.params = params;
-            let mut merged = MergedLoopWeights::new(&env).ok()?;
-            merged.refresh_from_brain(&env, &kernels, &brain, 2).ok()?;
-            let sc = InferScratch::new(&env, 4).ok()?;
-            Some((env, kernels, brain, merged, sc, vec![0.0_f32; 4 * D_MODEL]))
+            let init = (|| -> Result<_> {
+                let env = CudaEnv::new_required(0)?;
+                let kernels = KernelBank::new(&env)?;
+                let mut brain =
+                    GpuBrain::new_random(&env, &kernels, 0x0123, PrecisionMode::Bf16TensorCore)?;
+                let (params, meta) = load_bf16_checkpoint(&env, &kernels, &ckpt)?;
+                brain.params = params;
+                let mut merged = MergedLoopWeights::new(&env)?;
+                merged.refresh_from_brain(&env, &kernels, &brain, 2)?;
+                let sc = InferScratch::new(&env, 4)?;
+                println!(
+                    "  [thrive ui] Loaded live GPU checkpoint {} (stage={}, sha={}.., ev={:.2}M)",
+                    ckpt.display(),
+                    meta.stage,
+                    &meta.weights_sha256[..16.min(meta.weights_sha256.len())],
+                    meta.total_events as f64 / 1e6
+                );
+                Ok((env, kernels, brain, merged, sc, vec![0.0_f32; 4 * D_MODEL], meta))
+            })();
+            match init {
+                Ok((env, kernels, brain, merged, sc, z, meta)) => {
+                    loaded_meta = Some((meta.stage.to_lowercase(), meta.weights_sha256));
+                    Some((env, kernels, brain, merged, sc, z))
+                }
+                Err(e) => {
+                    eprintln!("  [thrive ui] Failed to initialize GPU checkpoint visualization: {e:#}");
+                    None
+                }
+            }
         });
         let mut rng = SplitMix64::new(0x0000_0077);
-        let mut tick = 0u64;
+        let mut ctrls = [thrive_sim::CarControls::default(); 4];
+        let mut last_goals = (sim_world.blue_score, sim_world.orange_score);
+        let mut frame = 0u64;
 
         loop {
             let mut updated_from_file = false;
@@ -2552,6 +2598,14 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
             {
                 last_mtime = Some(mt);
                 snap.arena.scene = world_to_render_scene(&sim_world);
+                snap.arena.blue_score = sim_world.blue_score;
+                snap.arena.orange_score = sim_world.orange_score;
+                snap.arena.clock_sec = sim_world.time_remaining as f32;
+                if let Some((ref stg, ref sha)) = loaded_meta {
+                    snap.system.stage = stg.clone();
+                    snap.system.checkpoint_sha256 = sha.clone();
+                    snap.system.checkpoint_verified = true;
+                }
                 slot_bg.publish(snap);
                 updated_from_file = true;
             }
@@ -2559,7 +2613,12 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
             if let Some((ref env, ref kernels, ref brain, ref merged, ref mut sc, ref mut z)) =
                 live_gpu
             {
-                if tick % 4 == 0 {
+                // Exact 15 Hz canonical decision rate (every 4 frames * 2 ticks = 8 physics ticks @ 120 Hz -> 1.0x real-time @ 60 FPS!)
+                if frame % 4 == 0 {
+                    if (sim_world.blue_score, sim_world.orange_score) != last_goals {
+                        last_goals = (sim_world.blue_score, sim_world.orange_score);
+                        z.fill(0.0);
+                    }
                     let obs_v: Vec<_> = (0..4)
                         .map(|i| {
                             build_canonical_observation(
@@ -2570,7 +2629,7 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
                             )
                         })
                         .collect();
-                    let dts = [1.0 / 30.0_f32; 4];
+                    let dts = [8.0 / 120.0_f32; 4];
                     if let Ok(batch) = BrainInputBatch::from_observations(env, &obs_v, z, &dts)
                         && brain
                             .forward_infer_merged(env, kernels, merged, &batch, 2, false, sc)
@@ -2579,7 +2638,6 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
                         && let Ok(zn) = env.stream.clone_dtoh(&sc.z_t)
                     {
                         z.copy_from_slice(&zn[..4 * D_MODEL]);
-                        let mut ctrls = [thrive_sim::CarControls::default(); 4];
                         for i in 0..4 {
                             let dec = decode_actor_output(
                                 &ag[i * ACTOR_OUT..(i + 1) * ACTOR_OUT],
@@ -2590,10 +2648,10 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
                             );
                             ctrls[i] = dec.intent.to_car_controls();
                         }
-                        for _ in 0..4 {
-                            sim_world.step_fixed_parity_120hz(&ctrls);
-                        }
                     }
+                }
+                for _ in 0..2 {
+                    sim_world.step_fixed_parity_120hz(&ctrls);
                 }
                 if !updated_from_file && let Some((_, cur)) = slot_bg.latest() {
                     let mut next = (*cur).clone();
@@ -2601,11 +2659,16 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
                     next.arena.orange_score = sim_world.orange_score;
                     next.arena.clock_sec = sim_world.time_remaining as f32;
                     next.arena.scene = world_to_render_scene(&sim_world);
+                    if let Some((ref stg, ref sha)) = loaded_meta {
+                        next.system.stage = stg.clone();
+                        next.system.checkpoint_sha256 = sha.clone();
+                        next.system.checkpoint_verified = true;
+                    }
                     slot_bg.publish(next);
                 }
             }
-            tick = tick.wrapping_add(1);
-            std::thread::sleep(Duration::from_millis(33));
+            frame = frame.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(16));
         }
     });
 

@@ -18,7 +18,7 @@ pub use es::{
 pub use model::{
     BlockCache, BrainForwardTrace, BrainHeadGradients, BrainInputBatch, DecodedAction, GpuBrain,
     HeadsOnlyTrace, InferScratch, LoopControl, LoopPassCache, MergedLoopWeights, MlpCache,
-    PrecisionMode, WorldModelTrace, decode_actor_output, sample_distributed_k,
+    PrecisionMode, TrainScratch, WorldModelTrace, decode_actor_output, sample_distributed_k,
 };
 pub use ops::BrainOps;
 pub use params::{
@@ -320,7 +320,7 @@ mod tests {
         let world = make_test_world();
         let obs_one = build_canonical_observation(&world, 1, None, &ObsContext::default());
         let b = 256usize;
-        let obs = vec![obs_one; b];
+        let obs = vec![obs_one.clone(); b];
         let z_prev = vec![0.0_f32; b * D_MODEL];
         let dt_e = vec![0.05_f32; b];
         let batch = BrainInputBatch::from_observations(&env, &obs, &z_prev, &dt_e).unwrap();
@@ -399,6 +399,137 @@ mod tests {
             bytes as f64 / (1024.0 * 1024.0),
             es_rep.weight_delta_l2,
             &sha0[..16]
+        );
+    }
+
+    #[test]
+    fn train_scratch_bf16_gradient_parity_and_throughput() {
+        let env = CudaEnv::new_required(0).expect("CUDA RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let mut brain = GpuBrain::new_random(&env, &kernels, 0x7A1A_5C, PrecisionMode::Bf16TensorCore)
+            .expect("GpuBrain");
+
+        let world = make_test_world();
+        let obs_one = build_canonical_observation(&world, 1, None, &ObsContext::default());
+        let b = 32usize;
+        let obs = vec![obs_one.clone(); b];
+        let mut rng = SplitMix64::new(42);
+        let z_prev: Vec<f32> = (0..b * D_MODEL).map(|_| (rng.next_f32() - 0.5) * 0.4).collect();
+        let dt_e = vec![8.0_f32 / 120.0; b];
+        let batch = BrainInputBatch::from_observations(&env, &obs, &z_prev, &dt_e).unwrap();
+        let act_dt_h: Vec<f32> = (0..b * WORLD_AUX_DIM).map(|_| rng.next_f32() - 0.5).collect();
+        let act_dt = env.stream.clone_htod(&act_dt_h).unwrap();
+        let d_ah = env.stream.clone_htod(&(0..b * ACTOR_OUT).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+        let d_ag = env.stream.clone_htod(&(0..b * ACTOR_OUT).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+        let d_cp = env.stream.clone_htod(&(0..b * CRITIC_BINS).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+        let d_cc = env.stream.clone_htod(&(0..b * CRITIC_BINS).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+        let d_wm = env.stream.clone_htod(&(0..b * WORLD_PRED_DIM).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+
+        let mut sc = TrainScratch::new(&env, b, 2).unwrap();
+        for k_run in [1usize, 2usize] {
+            // Reference forward/backward
+            brain.params.zero_grad(&env, &brain.ops).unwrap();
+            let tr = brain.forward(&env, &kernels, &batch, LoopControl::fixed(k_run)).unwrap();
+            let wm_tr = brain.forward_world_model(&env, &kernels, &tr.h_ego, &act_dt, b).unwrap();
+            let dh_wm = brain.backward_world_model(&env, &kernels, &wm_tr, &d_wm).unwrap();
+            let hg_ref = BrainHeadGradients {
+                d_actor_h: Some(&d_ah),
+                d_actor_g: Some(&d_ag),
+                d_critic_proxy_logits: Some(&d_cp),
+                d_critic_canon_logits: Some(&d_cc),
+                d_veto_ponder: None,
+                d_h_ego_extra: Some(&dh_wm),
+                d_z_t_extra: None,
+                actor_h_trunk_scale: Some(0.0),
+                critic_trunk_scale: Some(0.25),
+                wm_trunk_scale: Some(0.15),
+            };
+            let _ = brain.backward(&env, &kernels, &batch, &tr, &hg_ref).unwrap();
+            let ref_g = env.stream.clone_dtoh(&brain.params.grad_f32).unwrap();
+            let ref_ag = env.stream.clone_dtoh(&tr.actor_g_out).unwrap();
+            drop(tr);
+            drop(wm_tr);
+            drop(dh_wm);
+
+            // Zero-alloc TrainScratch forward/backward
+            brain.params.zero_grad(&env, &brain.ops).unwrap();
+            brain.forward_train_scratch(&env, &kernels, &batch, k_run, &mut sc).unwrap();
+            brain.forward_wm_scratch(&env, &act_dt, &mut sc).unwrap();
+            brain.backward_wm_scratch(&env, &kernels, &d_wm, &mut sc).unwrap();
+            let hg_sc = BrainHeadGradients {
+                d_actor_h: Some(&d_ah),
+                d_actor_g: Some(&d_ag),
+                d_critic_proxy_logits: Some(&d_cp),
+                d_critic_canon_logits: Some(&d_cc),
+                d_veto_ponder: None,
+                d_h_ego_extra: None,
+                d_z_t_extra: None,
+                actor_h_trunk_scale: Some(0.0),
+                critic_trunk_scale: Some(0.25),
+                wm_trunk_scale: Some(0.15),
+            };
+            brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg_sc, true).unwrap();
+            let sc_g = env.stream.clone_dtoh(&brain.params.grad_f32).unwrap();
+            let sc_ag = env.stream.clone_dtoh(&sc.actor_g.out).unwrap();
+
+            let max_ag = ref_ag.iter().zip(&sc_ag).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            let mut dot = 0.0f64;
+            let mut n1 = 0.0f64;
+            let mut n2 = 0.0f64;
+            for (&x, &y) in ref_g.iter().zip(&sc_g) {
+                assert!(y.is_finite(), "non-finite TrainScratch grad at K={k_run}");
+                dot += x as f64 * y as f64;
+                n1 += (x as f64).powi(2);
+                n2 += (y as f64).powi(2);
+            }
+            let cos = dot / (n1.sqrt() * n2.sqrt() + 1e-12);
+            let norm_ratio = n2.sqrt() / (n1.sqrt() + 1e-12);
+            println!(
+                "[TrainScratch parity K={k_run}] actor_g_max_diff={max_ag:.5} | grad_cos={cos:.6} | norm_ratio={norm_ratio:.5}"
+            );
+            assert!(cos > 0.997, "TrainScratch K={k_run} grad cosine too low: {cos}");
+            assert!((0.98..=1.02).contains(&norm_ratio), "TrainScratch K={k_run} norm ratio mismatch: {norm_ratio}");
+        }
+
+        // Benchmark mb=512 K=1 zero-alloc TrainScratch throughput!
+        let bm = 512usize;
+        let obs_bm = vec![obs_one; bm];
+        let z_bm = vec![0.0_f32; bm * D_MODEL];
+        let dt_bm = vec![8.0_f32 / 120.0; bm];
+        let batch_bm = BrainInputBatch::from_observations(&env, &obs_bm, &z_bm, &dt_bm).unwrap();
+        let d_ah_bm = env.alloc_f32(bm * ACTOR_OUT).unwrap();
+        let d_ag_bm = env.alloc_f32(bm * ACTOR_OUT).unwrap();
+        let d_cp_bm = env.alloc_f32(bm * CRITIC_BINS).unwrap();
+        let d_cc_bm = env.alloc_f32(bm * CRITIC_BINS).unwrap();
+        let hg_bm = BrainHeadGradients {
+            d_actor_h: Some(&d_ah_bm),
+            d_actor_g: Some(&d_ag_bm),
+            d_critic_proxy_logits: Some(&d_cp_bm),
+            d_critic_canon_logits: Some(&d_cc_bm),
+            d_veto_ponder: None,
+            d_h_ego_extra: None,
+            d_z_t_extra: None,
+            actor_h_trunk_scale: Some(0.0),
+            critic_trunk_scale: Some(0.25),
+            wm_trunk_scale: Some(0.15),
+        };
+        let mut sc_bm = TrainScratch::new(&env, bm, 1).unwrap();
+        brain.forward_train_scratch(&env, &kernels, &batch_bm, 1, &mut sc_bm).unwrap();
+        brain.backward_train_scratch(&env, &kernels, &batch_bm, &mut sc_bm, &hg_bm, false).unwrap();
+        env.sync().unwrap();
+
+        let iters = 15;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            brain.forward_train_scratch(&env, &kernels, &batch_bm, 1, &mut sc_bm).unwrap();
+            brain.backward_train_scratch(&env, &kernels, &batch_bm, &mut sc_bm, &hg_bm, false).unwrap();
+        }
+        env.sync().unwrap();
+        let ms_tot = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        println!(
+            "[TrainScratch BENCH mb=512 K=1] fwd+bwd={ms_tot:.2}ms (212 mb = {:.2}s, {:.0} train_ev/s)",
+            212.0 * ms_tot / 1e3,
+            bm as f64 / (ms_tot * 1e-3)
         );
     }
 }

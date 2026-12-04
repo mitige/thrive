@@ -18,7 +18,8 @@ use crate::params::{
     ACTOR_BIN, ACTOR_CONT, ACTOR_OUT, BrainParams, CFC_TAU_MIN, CRITIC_BINS, CRITIC_SIGMA,
     CRITIC_V_MAX, CRITIC_V_MIN, D_FF, D_H, D_KV, D_MODEL, ENC_IN_DIM, H_EGO_DIM, H_KV, H_Q, K_MAX,
     LORA_RANK, MlpHeadLayout, N_TOKENS, ParamSlice, PassLayerLoraLayout, RMS_EPS,
-    TransformerBlockLayout, WORLD_AUX_DIM, WORLD_IN_DIM, WeightSnapshot,
+    TransformerBlockLayout, VETO_HIDDEN, VETO_OUT, WORLD_AUX_DIM, WORLD_IN_DIM, WORLD_PRED_DIM,
+    WeightSnapshot,
 };
 
 /// Precision mode for Transformer & linear projections.
@@ -194,22 +195,28 @@ impl BrainInputBatch {
 /// Cached activations for one 4-norm Sandwich GQA + SwiGLU Transformer block (full BPTT).
 pub struct BlockCache {
     pub x_in: CudaSlice<f32>,
-    pub x_norm1: CudaSlice<f32>,
+    pub x_norm1: Option<CudaSlice<f32>>,
+    pub xn1_bf: Option<CudaSlice<half::bf16>>,
     pub inv_rms_attn_in: CudaSlice<f32>,
-    pub q: CudaSlice<f32>,
-    pub k: CudaSlice<f32>,
-    pub v: CudaSlice<f32>,
-    pub attn_out: CudaSlice<f32>,
+    pub q: Option<CudaSlice<f32>>,
+    pub k: Option<CudaSlice<f32>>,
+    pub v: Option<CudaSlice<f32>>,
+    pub attn_out: Option<CudaSlice<f32>>,
+    pub q_bf: Option<CudaSlice<half::bf16>>,
+    pub k_bf: Option<CudaSlice<half::bf16>>,
+    pub v_bf: Option<CudaSlice<half::bf16>>,
+    pub o_bf: Option<CudaSlice<half::bf16>>,
     pub lse: CudaSlice<f32>,
     pub o_proj: CudaSlice<f32>,
-    pub o_norm: CudaSlice<f32>,
     pub inv_rms_attn_out: CudaSlice<f32>,
     pub h_mid: CudaSlice<f32>,
-    pub h_norm2: CudaSlice<f32>,
+    pub h_norm2: Option<CudaSlice<f32>>,
+    pub hn2_bf: Option<CudaSlice<half::bf16>>,
     pub inv_rms_ffn_in: CudaSlice<f32>,
     pub ffn_u: CudaSlice<f32>,
     pub ffn_v: CudaSlice<f32>,
-    pub ffn_swi: CudaSlice<f32>,
+    pub ffn_swi: Option<CudaSlice<f32>>,
+    pub swi_bf: Option<CudaSlice<half::bf16>>,
     pub ffn_down: CudaSlice<f32>,
     pub inv_rms_ffn_out: CudaSlice<f32>,
     // Optional LoRA mid-activations `[B*N, LORA_RANK]` when inside Looped Core
@@ -711,7 +718,7 @@ impl GpuBrain {
         let mut q = env.alloc_uninit_f32(rows * D_MODEL)?;
         let mut k = env.alloc_uninit_f32(rows * D_KV)?;
         let mut v = env.alloc_uninit_f32(rows * D_KV)?;
-        let (lora_mid_q, lora_mid_k, lora_mid_v) = match precision {
+        let (xn1_bf_opt, lora_mid_q, lora_mid_k, lora_mid_v) = match precision {
             PrecisionMode::F32Strict => {
                 self.linear_fwd(env, kernels, &x_norm1, blk.w_q, rows, &mut q, 0.0, precision)?;
                 self.linear_fwd(env, kernels, &x_norm1, blk.w_k, rows, &mut k, 0.0, precision)?;
@@ -720,13 +727,13 @@ impl GpuBrain {
                     let mq = self.lora_add_fwd(env, kernels, &x_norm1, l.q_a, l.q_b, rows, &mut q, precision)?;
                     let mk = self.lora_add_fwd(env, kernels, &x_norm1, l.k_a, l.k_b, rows, &mut k, precision)?;
                     let mv = self.lora_add_fwd(env, kernels, &x_norm1, l.v_a, l.v_b, rows, &mut v, precision)?;
-                    (Some(mq), Some(mk), Some(mv))
+                    (None, Some(mq), Some(mk), Some(mv))
                 } else {
-                    (None, None, None)
+                    (None, None, None, None)
                 }
             }
             PrecisionMode::Bf16TensorCore => {
-                // Cast x_norm1 ONCE for Q, K, V and all 3 LoRA projections (saves 5 redundant casts/allocs!)
+                // Cast x_norm1 ONCE and cache xn1_bf for backward (saves redundant casts & half cache VRAM!)
                 let mut xn1_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
                 kernels.f32_to_bf16(env, &x_norm1, &mut xn1_bf, rows * D_MODEL)?;
                 let wq = self.params.w_bf16.slice(blk.w_q.range());
@@ -757,19 +764,19 @@ impl GpuBrain {
                     env.gemm_bf16_to_f32(false, true, rows, LORA_RANK, D_MODEL, 1.0, &xn1_bf, &va, 0.0, &mut mv)?;
                     kernels.f32_to_bf16(env, &mv, &mut mid_bf, rows * LORA_RANK)?;
                     env.gemm_bf16_to_f32(false, true, rows, D_KV, LORA_RANK, 1.0, &mid_bf, &vb, 1.0, &mut v)?;
-                    (Some(mq), Some(mk), Some(mv))
+                    (Some(xn1_bf), Some(mq), Some(mk), Some(mv))
                 } else {
-                    (None, None, None)
+                    (Some(xn1_bf), None, None, None)
                 }
             }
         };
 
         let scale = 1.0 / (D_H as f32).sqrt();
-        let mut attn_out = env.alloc_uninit_f32(rows * D_MODEL)?;
         let mut lse = env.alloc_uninit_f32(b * H_Q * N_TOKENS)?;
         let mut o_proj = env.alloc_uninit_f32(rows * D_MODEL)?;
-        let lora_mid_o = match precision {
+        let (attn_out_opt, q_bf_opt, k_bf_opt, v_bf_opt, o_bf_opt, lora_mid_o) = match precision {
             PrecisionMode::F32Strict => {
+                let mut attn_out = env.alloc_uninit_f32(rows * D_MODEL)?;
                 kernels.entity_fa2_fwd_f32(
                     env,
                     &q,
@@ -785,11 +792,12 @@ impl GpuBrain {
                     scale,
                 )?;
                 self.linear_fwd(env, kernels, &attn_out, blk.w_o, rows, &mut o_proj, 0.0, precision)?;
-                if let Some(l) = lora {
+                let mo = if let Some(l) = lora {
                     Some(self.lora_add_fwd(env, kernels, &attn_out, l.o_a, l.o_b, rows, &mut o_proj, precision)?)
                 } else {
                     None
-                }
+                };
+                (Some(attn_out), None, None, None, None, mo)
             }
             PrecisionMode::Bf16TensorCore => {
                 let mut q_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
@@ -813,11 +821,10 @@ impl GpuBrain {
                     H_KV,
                     scale,
                 )?;
-                kernels.bf16_to_f32(env, &o_bf, &mut attn_out, rows * D_MODEL)?;
-                // Reuse o_bf directly for w_o & lora_o (saves 2 redundant f32->bf16 casts!)
+                // Reuse o_bf directly for w_o, lora_o, AND cache q_bf/k_bf/v_bf/o_bf for backward!
                 let wo = self.params.w_bf16.slice(blk.w_o.range());
                 env.gemm_bf16_to_f32(false, true, rows, D_MODEL, D_MODEL, 1.0, &o_bf, &wo, 0.0, &mut o_proj)?;
-                if let Some(l) = lora {
+                let mo = if let Some(l) = lora {
                     let mut mo = env.alloc_uninit_f32(rows * LORA_RANK)?;
                     let mut mid_bf = env.alloc_bf16_uninit(rows * LORA_RANK)?;
                     let oa = self.params.w_bf16.slice(l.o_a.range());
@@ -828,7 +835,8 @@ impl GpuBrain {
                     Some(mo)
                 } else {
                     None
-                }
+                };
+                (None, Some(q_bf), Some(k_bf), Some(v_bf), Some(o_bf), mo)
             }
         };
 
@@ -849,6 +857,7 @@ impl GpuBrain {
         let mut h_mid = env.alloc_uninit_f32(rows * D_MODEL)?;
         kernels.add_residual_scaled_f32(env, x, &o_norm, &mut h_mid, resid_scale, rows * D_MODEL)?;
         self.ops.apply_token_mask_f32(env, &mut h_mid, valid_mask, rows, D_MODEL)?;
+        drop(o_norm);
 
         let mut h_norm2 = env.alloc_uninit_f32(rows * D_MODEL)?;
         let mut inv_rms_ffn_in = env.alloc_uninit_f32(rows)?;
@@ -868,10 +877,11 @@ impl GpuBrain {
         let mut ffn_u = env.alloc_uninit_f32(rows * D_FF)?;
         let mut ffn_v = env.alloc_uninit_f32(rows * D_FF)?;
         let mut ffn_swi = env.alloc_uninit_f32(rows * D_FF)?;
-        match precision {
+        let hn2_bf_opt = match precision {
             PrecisionMode::F32Strict => {
                 self.linear_fwd(env, kernels, &h_norm2, blk.w_gate, rows, &mut ffn_u, 0.0, precision)?;
                 self.linear_fwd(env, kernels, &h_norm2, blk.w_up, rows, &mut ffn_v, 0.0, precision)?;
+                None
             }
             PrecisionMode::Bf16TensorCore => {
                 let mut hn2_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
@@ -880,12 +890,25 @@ impl GpuBrain {
                 let wu = self.params.w_bf16.slice(blk.w_up.range());
                 env.gemm_bf16_to_f32(false, true, rows, D_FF, D_MODEL, 1.0, &hn2_bf, &wg, 0.0, &mut ffn_u)?;
                 env.gemm_bf16_to_f32(false, true, rows, D_FF, D_MODEL, 1.0, &hn2_bf, &wu, 0.0, &mut ffn_v)?;
+                Some(hn2_bf)
             }
-        }
+        };
         kernels.swiglu_fwd(env, &ffn_u, &ffn_v, &mut ffn_swi, rows * D_FF)?;
 
         let mut ffn_down = env.alloc_uninit_f32(rows * D_MODEL)?;
-        self.linear_fwd(env, kernels, &ffn_swi, blk.w_down, rows, &mut ffn_down, 0.0, precision)?;
+        let swi_bf_opt = match precision {
+            PrecisionMode::F32Strict => {
+                self.linear_fwd(env, kernels, &ffn_swi, blk.w_down, rows, &mut ffn_down, 0.0, precision)?;
+                None
+            }
+            PrecisionMode::Bf16TensorCore => {
+                let mut swi_bf = env.alloc_bf16_uninit(rows * D_FF)?;
+                kernels.f32_to_bf16(env, &ffn_swi, &mut swi_bf, rows * D_FF)?;
+                let wd = self.params.w_bf16.slice(blk.w_down.range());
+                env.gemm_bf16_to_f32(false, true, rows, D_MODEL, D_FF, 1.0, &swi_bf, &wd, 0.0, &mut ffn_down)?;
+                Some(swi_bf)
+            }
+        };
 
         let mut ffn_norm = env.alloc_uninit_f32(rows * D_MODEL)?;
         let mut inv_rms_ffn_out = env.alloc_uninit_f32(rows)?;
@@ -905,24 +928,31 @@ impl GpuBrain {
         kernels.add_residual_scaled_f32(env, &h_mid, &ffn_norm, &mut y, resid_scale, rows * D_MODEL)?;
         self.ops.apply_token_mask_f32(env, &mut y, valid_mask, rows, D_MODEL)?;
 
+        let keep_f32 = matches!(precision, PrecisionMode::F32Strict);
         let cache = BlockCache {
             x_in: x_in_copy,
-            x_norm1,
+            x_norm1: if keep_f32 { Some(x_norm1) } else { None },
+            xn1_bf: xn1_bf_opt,
             inv_rms_attn_in,
-            q,
-            k,
-            v,
-            attn_out,
+            q: if keep_f32 { Some(q) } else { None },
+            k: if keep_f32 { Some(k) } else { None },
+            v: if keep_f32 { Some(v) } else { None },
+            attn_out: attn_out_opt,
+            q_bf: q_bf_opt,
+            k_bf: k_bf_opt,
+            v_bf: v_bf_opt,
+            o_bf: o_bf_opt,
             lse,
             o_proj,
-            o_norm,
             inv_rms_attn_out,
             h_mid,
-            h_norm2,
+            h_norm2: if keep_f32 { Some(h_norm2) } else { None },
+            hn2_bf: hn2_bf_opt,
             inv_rms_ffn_in,
             ffn_u,
             ffn_v,
-            ffn_swi,
+            ffn_swi: if keep_f32 { Some(ffn_swi) } else { None },
+            swi_bf: swi_bf_opt,
             ffn_down,
             inv_rms_ffn_out,
             lora_mid_q,
@@ -952,42 +982,75 @@ impl GpuBrain {
         env.stream.memcpy_dtod(dy_in, &mut dy)?;
         self.ops.apply_token_mask_f32(env, &mut dy, valid_mask, rows, D_MODEL)?;
 
-        let mut dh_mid = env.alloc_uninit_f32(rows * D_MODEL)?;
-        env.stream.memcpy_dtod(&dy, &mut dh_mid)?;
-
-        let mut dffn_norm = env.alloc_uninit_f32(rows * D_MODEL)?;
-        env.stream.memcpy_dtod(&dy, &mut dffn_norm)?;
-        self.ops.scale_inplace_f32(env, &mut dffn_norm, resid_scale, rows * D_MODEL)?;
-
         let mut dffn_down = env.alloc_uninit_f32(rows * D_MODEL)?;
         {
             let w_n4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
             let mut dw_n4 = self.params.grad_f32.slice_mut(blk.norm_ffn_out.range());
-            kernels.rmsnorm_bwd(
-                env,
-                &dffn_norm,
-                &cache.ffn_down,
-                &w_n4,
-                &cache.inv_rms_ffn_out,
-                &mut dffn_down,
-                &mut dw_n4,
-                rows,
-                D_MODEL,
-            )?;
+            if (resid_scale - 1.0).abs() < 1e-6 {
+                kernels.rmsnorm_bwd(
+                    env,
+                    &dy,
+                    &cache.ffn_down,
+                    &w_n4,
+                    &cache.inv_rms_ffn_out,
+                    &mut dffn_down,
+                    &mut dw_n4,
+                    rows,
+                    D_MODEL,
+                )?;
+            } else {
+                let mut dffn_norm = env.alloc_uninit_f32(rows * D_MODEL)?;
+                env.stream.memcpy_dtod(&dy, &mut dffn_norm)?;
+                self.ops.scale_inplace_f32(env, &mut dffn_norm, resid_scale, rows * D_MODEL)?;
+                kernels.rmsnorm_bwd(
+                    env,
+                    &dffn_norm,
+                    &cache.ffn_down,
+                    &w_n4,
+                    &cache.inv_rms_ffn_out,
+                    &mut dffn_down,
+                    &mut dw_n4,
+                    rows,
+                    D_MODEL,
+                )?;
+            }
         }
 
         let mut dffn_swi = env.alloc_uninit_f32(rows * D_FF)?;
-        self.linear_bwd(
-            env,
-            kernels,
-            &dffn_down,
-            &cache.ffn_swi,
-            blk.w_down,
-            rows,
-            &mut dffn_swi,
-            0.0,
-            precision,
-        )?;
+        match precision {
+            PrecisionMode::F32Strict => {
+                self.linear_bwd(
+                    env,
+                    kernels,
+                    &dffn_down,
+                    cache.ffn_swi.as_ref().unwrap(),
+                    blk.w_down,
+                    rows,
+                    &mut dffn_swi,
+                    0.0,
+                    precision,
+                )?;
+            }
+            PrecisionMode::Bf16TensorCore => {
+                let mut ddown_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
+                kernels.f32_to_bf16(env, &dffn_down, &mut ddown_bf, rows * D_MODEL)?;
+                let wd = self.params.w_bf16.slice(blk.w_down.range());
+                env.gemm_bf16_to_f32(false, false, rows, D_FF, D_MODEL, 1.0, &ddown_bf, &wd, 0.0, &mut dffn_swi)?;
+                let mut dwd = self.params.grad_f32.slice_mut(blk.w_down.range());
+                env.gemm_bf16_to_f32(
+                    true,
+                    false,
+                    D_MODEL,
+                    D_FF,
+                    rows,
+                    1.0,
+                    &ddown_bf,
+                    cache.swi_bf.as_ref().unwrap(),
+                    1.0,
+                    &mut dwd,
+                )?;
+            }
+        }
 
         let mut dffn_u = env.alloc_uninit_f32(rows * D_FF)?;
         let mut dffn_v = env.alloc_uninit_f32(rows * D_FF)?;
@@ -996,14 +1059,14 @@ impl GpuBrain {
         let mut dh_norm2 = env.alloc_uninit_f32(rows * D_MODEL)?;
         match precision {
             PrecisionMode::F32Strict => {
-                self.linear_bwd(env, kernels, &dffn_u, &cache.h_norm2, blk.w_gate, rows, &mut dh_norm2, 0.0, precision)?;
-                self.linear_bwd(env, kernels, &dffn_v, &cache.h_norm2, blk.w_up, rows, &mut dh_norm2, 1.0, precision)?;
+                let hn2 = cache.h_norm2.as_ref().unwrap();
+                self.linear_bwd(env, kernels, &dffn_u, hn2, blk.w_gate, rows, &mut dh_norm2, 0.0, precision)?;
+                self.linear_bwd(env, kernels, &dffn_v, hn2, blk.w_up, rows, &mut dh_norm2, 1.0, precision)?;
             }
             PrecisionMode::Bf16TensorCore => {
-                let mut hn2_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
+                let hn2_bf = cache.hn2_bf.as_ref().unwrap();
                 let mut du_bf = env.alloc_bf16_uninit(rows * D_FF)?;
                 let mut dv_bf = env.alloc_bf16_uninit(rows * D_FF)?;
-                kernels.f32_to_bf16(env, &cache.h_norm2, &mut hn2_bf, rows * D_MODEL)?;
                 kernels.f32_to_bf16(env, &dffn_u, &mut du_bf, rows * D_FF)?;
                 kernels.f32_to_bf16(env, &dffn_v, &mut dv_bf, rows * D_FF)?;
                 let wg = self.params.w_bf16.slice(blk.w_gate.range());
@@ -1012,11 +1075,11 @@ impl GpuBrain {
                 env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_FF, 1.0, &dv_bf, &wu, 1.0, &mut dh_norm2)?;
                 {
                     let mut dwg = self.params.grad_f32.slice_mut(blk.w_gate.range());
-                    env.gemm_bf16_to_f32(true, false, D_FF, D_MODEL, rows, 1.0, &du_bf, &hn2_bf, 1.0, &mut dwg)?;
+                    env.gemm_bf16_to_f32(true, false, D_FF, D_MODEL, rows, 1.0, &du_bf, hn2_bf, 1.0, &mut dwg)?;
                 }
                 {
                     let mut dwu = self.params.grad_f32.slice_mut(blk.w_up.range());
-                    env.gemm_bf16_to_f32(true, false, D_FF, D_MODEL, rows, 1.0, &dv_bf, &hn2_bf, 1.0, &mut dwu)?;
+                    env.gemm_bf16_to_f32(true, false, D_FF, D_MODEL, rows, 1.0, &dv_bf, hn2_bf, 1.0, &mut dwu)?;
                 }
             }
         }
@@ -1038,74 +1101,64 @@ impl GpuBrain {
                 D_MODEL,
             )?;
         }
-        self.ops.add_inplace_f32(env, &mut dh_mid, &dh_mid_ffn, 1.0, rows * D_MODEL)?;
+        let mut dh_mid = env.alloc_uninit_f32(rows * D_MODEL)?;
+        kernels.add_residual_scaled_f32(env, &dy, &dh_mid_ffn, &mut dh_mid, 1.0, rows * D_MODEL)?;
         self.ops.apply_token_mask_f32(env, &mut dh_mid, valid_mask, rows, D_MODEL)?;
 
         // Attention sublayer backward
-        let mut dx = env.alloc_uninit_f32(rows * D_MODEL)?;
-        env.stream.memcpy_dtod(&dh_mid, &mut dx)?;
-
-        let mut do_norm = env.alloc_uninit_f32(rows * D_MODEL)?;
-        env.stream.memcpy_dtod(&dh_mid, &mut do_norm)?;
-        self.ops.scale_inplace_f32(env, &mut do_norm, resid_scale, rows * D_MODEL)?;
-
         let mut do_proj = env.alloc_uninit_f32(rows * D_MODEL)?;
         {
             let w_n2 = self.params.w_f32.slice(blk.norm_attn_out.range());
             let mut dw_n2 = self.params.grad_f32.slice_mut(blk.norm_attn_out.range());
-            kernels.rmsnorm_bwd(
-                env,
-                &do_norm,
-                &cache.o_proj,
-                &w_n2,
-                &cache.inv_rms_attn_out,
-                &mut do_proj,
-                &mut dw_n2,
-                rows,
-                D_MODEL,
-            )?;
+            if (resid_scale - 1.0).abs() < 1e-6 {
+                kernels.rmsnorm_bwd(
+                    env,
+                    &dh_mid,
+                    &cache.o_proj,
+                    &w_n2,
+                    &cache.inv_rms_attn_out,
+                    &mut do_proj,
+                    &mut dw_n2,
+                    rows,
+                    D_MODEL,
+                )?;
+            } else {
+                let mut do_norm = env.alloc_uninit_f32(rows * D_MODEL)?;
+                env.stream.memcpy_dtod(&dh_mid, &mut do_norm)?;
+                self.ops.scale_inplace_f32(env, &mut do_norm, resid_scale, rows * D_MODEL)?;
+                kernels.rmsnorm_bwd(
+                    env,
+                    &do_norm,
+                    &cache.o_proj,
+                    &w_n2,
+                    &cache.inv_rms_attn_out,
+                    &mut do_proj,
+                    &mut dw_n2,
+                    rows,
+                    D_MODEL,
+                )?;
+            }
         }
 
         let mut dattn_out = env.alloc_uninit_f32(rows * D_MODEL)?;
-        self.linear_bwd(
-            env,
-            kernels,
-            &do_proj,
-            &cache.attn_out,
-            blk.w_o,
-            rows,
-            &mut dattn_out,
-            0.0,
-            precision,
-        )?;
-        if let (Some(l), Some(mid_o)) = (lora, cache.lora_mid_o.as_ref()) {
-            self.lora_bwd(
-                env,
-                kernels,
-                &do_proj,
-                &cache.attn_out,
-                mid_o,
-                l.o_a,
-                l.o_b,
-                rows,
-                &mut dattn_out,
-                precision,
-            )?;
-        }
-
         let scale = 1.0 / (D_H as f32).sqrt();
         let mut dx_norm1 = env.alloc_uninit_f32(rows * D_MODEL)?;
         match precision {
             PrecisionMode::F32Strict => {
+                let ao = cache.attn_out.as_ref().unwrap();
+                self.linear_bwd(env, kernels, &do_proj, ao, blk.w_o, rows, &mut dattn_out, 0.0, precision)?;
+                if let (Some(l), Some(mid_o)) = (lora, cache.lora_mid_o.as_ref()) {
+                    self.lora_bwd(env, kernels, &do_proj, ao, mid_o, l.o_a, l.o_b, rows, &mut dattn_out, precision)?;
+                }
                 let mut dq = env.alloc_f32(rows * D_MODEL)?;
                 let mut dk = env.alloc_f32(rows * D_KV)?;
                 let mut dv = env.alloc_f32(rows * D_KV)?;
                 kernels.entity_fa2_bwd_dq_dkdv_f32(
                     env,
-                    &cache.q,
-                    &cache.k,
-                    &cache.v,
-                    &cache.attn_out,
+                    cache.q.as_ref().unwrap(),
+                    cache.k.as_ref().unwrap(),
+                    cache.v.as_ref().unwrap(),
+                    ao,
                     &dattn_out,
                     &cache.lse,
                     valid_mask,
@@ -1117,41 +1170,64 @@ impl GpuBrain {
                     H_KV,
                     scale,
                 )?;
-                self.linear_bwd(env, kernels, &dq, &cache.x_norm1, blk.w_q, rows, &mut dx_norm1, 0.0, precision)?;
-                self.linear_bwd(env, kernels, &dk, &cache.x_norm1, blk.w_k, rows, &mut dx_norm1, 1.0, precision)?;
-                self.linear_bwd(env, kernels, &dv, &cache.x_norm1, blk.w_v, rows, &mut dx_norm1, 1.0, precision)?;
+                let xn1 = cache.x_norm1.as_ref().unwrap();
+                self.linear_bwd(env, kernels, &dq, xn1, blk.w_q, rows, &mut dx_norm1, 0.0, precision)?;
+                self.linear_bwd(env, kernels, &dk, xn1, blk.w_k, rows, &mut dx_norm1, 1.0, precision)?;
+                self.linear_bwd(env, kernels, &dv, xn1, blk.w_v, rows, &mut dx_norm1, 1.0, precision)?;
                 if let Some(l) = lora {
                     if let Some(mq) = cache.lora_mid_q.as_ref() {
-                        self.lora_bwd(env, kernels, &dq, &cache.x_norm1, mq, l.q_a, l.q_b, rows, &mut dx_norm1, precision)?;
+                        self.lora_bwd(env, kernels, &dq, xn1, mq, l.q_a, l.q_b, rows, &mut dx_norm1, precision)?;
                     }
                     if let Some(mk) = cache.lora_mid_k.as_ref() {
-                        self.lora_bwd(env, kernels, &dk, &cache.x_norm1, mk, l.k_a, l.k_b, rows, &mut dx_norm1, precision)?;
+                        self.lora_bwd(env, kernels, &dk, xn1, mk, l.k_a, l.k_b, rows, &mut dx_norm1, precision)?;
                     }
                     if let Some(mv) = cache.lora_mid_v.as_ref() {
-                        self.lora_bwd(env, kernels, &dv, &cache.x_norm1, mv, l.v_a, l.v_b, rows, &mut dx_norm1, precision)?;
+                        self.lora_bwd(env, kernels, &dv, xn1, mv, l.v_a, l.v_b, rows, &mut dx_norm1, precision)?;
                     }
                 }
             }
             PrecisionMode::Bf16TensorCore => {
-                let mut q_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
-                let mut k_bf = env.alloc_bf16_uninit(rows * D_KV)?;
-                let mut v_bf = env.alloc_bf16_uninit(rows * D_KV)?;
-                let mut o_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
+                // Cast do_proj ONCE and reuse cached o_bf directly for w_o, lora_o, and FA-2 backward!
+                let o_bf = cache.o_bf.as_ref().unwrap();
+                let mut do_proj_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
+                kernels.f32_to_bf16(env, &do_proj, &mut do_proj_bf, rows * D_MODEL)?;
+                let wo = self.params.w_bf16.slice(blk.w_o.range());
+                env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_MODEL, 1.0, &do_proj_bf, &wo, 0.0, &mut dattn_out)?;
+                {
+                    let mut dwo = self.params.grad_f32.slice_mut(blk.w_o.range());
+                    env.gemm_bf16_to_f32(true, false, D_MODEL, D_MODEL, rows, 1.0, &do_proj_bf, o_bf, 1.0, &mut dwo)?;
+                }
+                if let (Some(l), Some(mid_o)) = (lora, cache.lora_mid_o.as_ref()) {
+                    let mut mid_bf = env.alloc_bf16_uninit(rows * LORA_RANK)?;
+                    let mut dmid_f = env.alloc_uninit_f32(rows * LORA_RANK)?;
+                    let mut dmid_bf = env.alloc_bf16_uninit(rows * LORA_RANK)?;
+                    kernels.f32_to_bf16(env, mid_o, &mut mid_bf, rows * LORA_RANK)?;
+                    let wb = self.params.w_bf16.slice(l.o_b.range());
+                    env.gemm_bf16_to_f32(false, false, rows, LORA_RANK, D_MODEL, 1.0, &do_proj_bf, &wb, 0.0, &mut dmid_f)?;
+                    {
+                        let mut dwb = self.params.grad_f32.slice_mut(l.o_b.range());
+                        env.gemm_bf16_to_f32(true, false, D_MODEL, LORA_RANK, rows, 1.0, &do_proj_bf, &mid_bf, 1.0, &mut dwb)?;
+                    }
+                    kernels.f32_to_bf16(env, &dmid_f, &mut dmid_bf, rows * LORA_RANK)?;
+                    let wa = self.params.w_bf16.slice(l.o_a.range());
+                    env.gemm_bf16_to_f32(false, false, rows, D_MODEL, LORA_RANK, 1.0, &dmid_bf, &wa, 1.0, &mut dattn_out)?;
+                    {
+                        let mut dwa = self.params.grad_f32.slice_mut(l.o_a.range());
+                        env.gemm_bf16_to_f32(true, false, LORA_RANK, D_MODEL, rows, 1.0, &dmid_bf, o_bf, 1.0, &mut dwa)?;
+                    }
+                }
+
                 let mut do_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
                 let mut dq_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
                 let mut dk_bf = env.alloc_bf16_uninit(rows * D_KV)?;
                 let mut dv_bf = env.alloc_bf16_uninit(rows * D_KV)?;
-                kernels.f32_to_bf16(env, &cache.q, &mut q_bf, rows * D_MODEL)?;
-                kernels.f32_to_bf16(env, &cache.k, &mut k_bf, rows * D_KV)?;
-                kernels.f32_to_bf16(env, &cache.v, &mut v_bf, rows * D_KV)?;
-                kernels.f32_to_bf16(env, &cache.attn_out, &mut o_bf, rows * D_MODEL)?;
                 kernels.f32_to_bf16(env, &dattn_out, &mut do_bf, rows * D_MODEL)?;
                 kernels.entity_fa2_bwd_dq_dkdv_bf16(
                     env,
-                    &q_bf,
-                    &k_bf,
-                    &v_bf,
-                    &o_bf,
+                    cache.q_bf.as_ref().unwrap(),
+                    cache.k_bf.as_ref().unwrap(),
+                    cache.v_bf.as_ref().unwrap(),
+                    o_bf,
                     &do_bf,
                     &cache.lse,
                     valid_mask,
@@ -1163,9 +1239,7 @@ impl GpuBrain {
                     H_KV,
                     scale,
                 )?;
-                // Reuse dq_bf, dk_bf, dv_bf directly + cast x_norm1 ONCE (eliminates 11 casts/allocs per block!)
-                let mut xn1_bf = env.alloc_bf16_uninit(rows * D_MODEL)?;
-                kernels.f32_to_bf16(env, &cache.x_norm1, &mut xn1_bf, rows * D_MODEL)?;
+                let xn1_bf = cache.xn1_bf.as_ref().unwrap();
                 let wq = self.params.w_bf16.slice(blk.w_q.range());
                 let wk = self.params.w_bf16.slice(blk.w_k.range());
                 let wv = self.params.w_bf16.slice(blk.w_v.range());
@@ -1174,15 +1248,15 @@ impl GpuBrain {
                 env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_KV, 1.0, &dv_bf, &wv, 1.0, &mut dx_norm1)?;
                 {
                     let mut dwq = self.params.grad_f32.slice_mut(blk.w_q.range());
-                    env.gemm_bf16_to_f32(true, false, D_MODEL, D_MODEL, rows, 1.0, &dq_bf, &xn1_bf, 1.0, &mut dwq)?;
+                    env.gemm_bf16_to_f32(true, false, D_MODEL, D_MODEL, rows, 1.0, &dq_bf, xn1_bf, 1.0, &mut dwq)?;
                 }
                 {
                     let mut dwk = self.params.grad_f32.slice_mut(blk.w_k.range());
-                    env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &dk_bf, &xn1_bf, 1.0, &mut dwk)?;
+                    env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &dk_bf, xn1_bf, 1.0, &mut dwk)?;
                 }
                 {
                     let mut dwv = self.params.grad_f32.slice_mut(blk.w_v.range());
-                    env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &dv_bf, &xn1_bf, 1.0, &mut dwv)?;
+                    env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &dv_bf, xn1_bf, 1.0, &mut dwv)?;
                 }
                 if let Some(l) = lora {
                     let mut dmid_f = env.alloc_uninit_f32(rows * LORA_RANK)?;
@@ -1206,7 +1280,7 @@ impl GpuBrain {
                             env.gemm_bf16_to_f32(false, false, rows, D_MODEL, LORA_RANK, 1.0, &dmid_bf, &wa, 1.0, &mut dx_norm1)?;
                             {
                                 let mut dwa = self.params.grad_f32.slice_mut(a_sl.range());
-                                env.gemm_bf16_to_f32(true, false, LORA_RANK, D_MODEL, rows, 1.0, &dmid_bf, &xn1_bf, 1.0, &mut dwa)?;
+                                env.gemm_bf16_to_f32(true, false, LORA_RANK, D_MODEL, rows, 1.0, &dmid_bf, xn1_bf, 1.0, &mut dwa)?;
                             }
                         }
                     }
@@ -1231,7 +1305,8 @@ impl GpuBrain {
                 D_MODEL,
             )?;
         }
-        self.ops.add_inplace_f32(env, &mut dx, &dx_attn, 1.0, rows * D_MODEL)?;
+        let mut dx = env.alloc_uninit_f32(rows * D_MODEL)?;
+        kernels.add_residual_scaled_f32(env, &dh_mid, &dx_attn, &mut dx, 1.0, rows * D_MODEL)?;
         self.ops.apply_token_mask_f32(env, &mut dx, valid_mask, rows, D_MODEL)?;
         Ok(dx)
     }
@@ -2982,5 +3057,1261 @@ impl MergedLoopWeights {
         k_max_needed: usize,
     ) -> Result<()> {
         self.refresh_from_weights(env, kernels, layout, &snap.w_f32, &snap.w_bf16, k_max_needed)
+    }
+}
+
+// =========================================================================
+// Zero-Allocation High-Throughput BF16 Tensor-Core Full-BPTT Training Scratch
+// =========================================================================
+
+/// Pre-allocated activation cache for one Transformer block during BF16 full-BPTT training.
+pub struct TrainBlockSlot {
+    pub x_in: CudaSlice<f32>,
+    pub xn1_bf: CudaSlice<half::bf16>,
+    pub inv_rms_attn_in: CudaSlice<f32>,
+    pub q_bf: CudaSlice<half::bf16>,
+    pub k_bf: CudaSlice<half::bf16>,
+    pub v_bf: CudaSlice<half::bf16>,
+    pub o_bf: CudaSlice<half::bf16>,
+    pub lse: CudaSlice<f32>,
+    pub o_proj: CudaSlice<f32>,
+    pub inv_rms_attn_out: CudaSlice<f32>,
+    pub h_mid: CudaSlice<f32>,
+    pub hn2_bf: CudaSlice<half::bf16>,
+    pub inv_rms_ffn_in: CudaSlice<f32>,
+    pub ffn_u_bf: CudaSlice<half::bf16>,
+    pub ffn_v_bf: CudaSlice<half::bf16>,
+    pub swi_bf: CudaSlice<half::bf16>,
+    pub ffn_down: CudaSlice<f32>,
+    pub inv_rms_ffn_out: CudaSlice<f32>,
+    pub lora_mids: Option<[CudaSlice<half::bf16>; 4]>,
+}
+
+impl TrainBlockSlot {
+    fn new(env: &CudaEnv, max_batch: usize, has_lora: bool) -> Result<Self> {
+        let rows = max_batch * N_TOKENS;
+        let lora_mids = if has_lora {
+            Some([
+                env.alloc_bf16_uninit(rows * LORA_RANK)?,
+                env.alloc_bf16_uninit(rows * LORA_RANK)?,
+                env.alloc_bf16_uninit(rows * LORA_RANK)?,
+                env.alloc_bf16_uninit(rows * LORA_RANK)?,
+            ])
+        } else {
+            None
+        };
+        Ok(Self {
+            x_in: env.alloc_uninit_f32(rows * D_MODEL)?,
+            xn1_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            inv_rms_attn_in: env.alloc_uninit_f32(rows)?,
+            q_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            k_bf: env.alloc_bf16_uninit(rows * D_KV)?,
+            v_bf: env.alloc_bf16_uninit(rows * D_KV)?,
+            o_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            lse: env.alloc_uninit_f32(max_batch * H_Q * N_TOKENS)?,
+            o_proj: env.alloc_uninit_f32(rows * D_MODEL)?,
+            inv_rms_attn_out: env.alloc_uninit_f32(rows)?,
+            h_mid: env.alloc_uninit_f32(rows * D_MODEL)?,
+            hn2_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            inv_rms_ffn_in: env.alloc_uninit_f32(rows)?,
+            ffn_u_bf: env.alloc_bf16_uninit(rows * D_FF)?,
+            ffn_v_bf: env.alloc_bf16_uninit(rows * D_FF)?,
+            swi_bf: env.alloc_bf16_uninit(rows * D_FF)?,
+            ffn_down: env.alloc_uninit_f32(rows * D_MODEL)?,
+            inv_rms_ffn_out: env.alloc_uninit_f32(rows)?,
+            lora_mids,
+        })
+    }
+}
+
+/// Pre-allocated activation cache for one recurrent loop pass `k`.
+pub struct TrainLoopSlot {
+    pub h_before: CudaSlice<f32>,
+    pub m_prev: CudaSlice<f32>,
+    pub block0: TrainBlockSlot,
+    pub block1: TrainBlockSlot,
+    pub h_raw: CudaSlice<f32>,
+    pub h_raw_norm_bf: CudaSlice<half::bf16>,
+    pub glm_inv_rms: CudaSlice<f32>,
+    pub gate_logit: CudaSlice<f32>,
+}
+
+impl TrainLoopSlot {
+    fn new(env: &CudaEnv, max_batch: usize) -> Result<Self> {
+        let rows = max_batch * N_TOKENS;
+        Ok(Self {
+            h_before: env.alloc_uninit_f32(rows * D_MODEL)?,
+            m_prev: env.alloc_uninit_f32(rows * D_MODEL)?,
+            block0: TrainBlockSlot::new(env, max_batch, true)?,
+            block1: TrainBlockSlot::new(env, max_batch, true)?,
+            h_raw: env.alloc_uninit_f32(rows * D_MODEL)?,
+            h_raw_norm_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            glm_inv_rms: env.alloc_uninit_f32(rows)?,
+            gate_logit: env.alloc_uninit_f32(rows * D_MODEL)?,
+        })
+    }
+}
+
+/// Pre-allocated FP32 MLP head cache & output buffers.
+pub struct MlpTrainSlot {
+    pub hid_pre: CudaSlice<f32>,
+    pub hid: CudaSlice<f32>,
+    pub out: CudaSlice<f32>,
+}
+
+impl MlpTrainSlot {
+    fn new(env: &CudaEnv, max_batch: usize, hid_d: usize, out_d: usize) -> Result<Self> {
+        Ok(Self {
+            hid_pre: env.alloc_uninit_f32(max_batch * hid_d)?,
+            hid: env.alloc_uninit_f32(max_batch * hid_d)?,
+            out: env.alloc_uninit_f32(max_batch * out_d)?,
+        })
+    }
+}
+
+/// Shared zero-allocation backward work buffers reused across all Transformer blocks, CfC, and heads.
+pub struct TrainBwdWork {
+    pub dy: CudaSlice<f32>,
+    pub tmp1_f32: CudaSlice<f32>,
+    pub tmp2_f32: CudaSlice<f32>,
+    pub dh_mid: CudaSlice<f32>,
+    pub dm_curr: CudaSlice<f32>,
+    pub dm_next: CudaSlice<f32>,
+    pub dh_raw: CudaSlice<f32>,
+    pub dh_from_glm: CudaSlice<f32>,
+    pub dgate_logit: CudaSlice<f32>,
+    pub d_bf: CudaSlice<half::bf16>,
+    pub dq_bf: CudaSlice<half::bf16>,
+    pub dk_bf: CudaSlice<half::bf16>,
+    pub dv_bf: CudaSlice<half::bf16>,
+    pub ff1_bf: CudaSlice<half::bf16>,
+    pub ff2_bf: CudaSlice<half::bf16>,
+    pub ff3_bf: CudaSlice<half::bf16>,
+    pub lora_bf: CudaSlice<half::bf16>,
+    pub dh_ego: CudaSlice<f32>,
+    pub dh_tmp: CudaSlice<f32>,
+    pub dz_t: CudaSlice<f32>,
+    pub dz_proj: CudaSlice<f32>,
+    pub d_raw_tau: CudaSlice<f32>,
+    pub d_f_gate: CudaSlice<f32>,
+    pub d_g1: CudaSlice<f32>,
+    pub d_g2: CudaSlice<f32>,
+    pub d_cfc_packed: CudaSlice<f32>,
+    pub duz: CudaSlice<f32>,
+    pub dz_prev: CudaSlice<f32>,
+    pub dhid: CudaSlice<f32>,
+    pub dhid_pre: CudaSlice<f32>,
+    pub dwm_in: CudaSlice<f32>,
+    pub dh_ego_wm: CudaSlice<f32>,
+    pub dg1_tmp: CudaSlice<f32>,
+    pub dg2_tmp: CudaSlice<f32>,
+    pub denc_w: CudaSlice<f32>,
+    pub denc_b: CudaSlice<f32>,
+    pub denc_te: CudaSlice<f32>,
+}
+
+impl TrainBwdWork {
+    fn new(env: &CudaEnv, max_batch: usize, layout: &crate::params::BrainLayout) -> Result<Self> {
+        let rows = max_batch * N_TOKENS;
+        let max_mlp_hid = D_MODEL.max(VETO_HIDDEN);
+        Ok(Self {
+            dy: env.alloc_uninit_f32(rows * D_MODEL)?,
+            tmp1_f32: env.alloc_uninit_f32(rows * D_MODEL)?,
+            tmp2_f32: env.alloc_uninit_f32(rows * D_MODEL)?,
+            dh_mid: env.alloc_uninit_f32(rows * D_MODEL)?,
+            dm_curr: env.alloc_uninit_f32(rows * D_MODEL)?,
+            dm_next: env.alloc_uninit_f32(rows * D_MODEL)?,
+            dh_raw: env.alloc_uninit_f32(rows * D_MODEL)?,
+            dh_from_glm: env.alloc_uninit_f32(rows * D_MODEL)?,
+            dgate_logit: env.alloc_uninit_f32(rows * D_MODEL)?,
+            d_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            dq_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            dk_bf: env.alloc_bf16_uninit(rows * D_KV)?,
+            dv_bf: env.alloc_bf16_uninit(rows * D_KV)?,
+            ff1_bf: env.alloc_bf16_uninit(rows * D_FF)?,
+            ff2_bf: env.alloc_bf16_uninit(rows * D_FF)?,
+            ff3_bf: env.alloc_bf16_uninit(rows * D_FF)?,
+            lora_bf: env.alloc_bf16_uninit(rows * LORA_RANK)?,
+            dh_ego: env.alloc_uninit_f32(max_batch * H_EGO_DIM)?,
+            dh_tmp: env.alloc_uninit_f32(max_batch * H_EGO_DIM)?,
+            dz_t: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            dz_proj: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            d_raw_tau: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            d_f_gate: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            d_g1: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            d_g2: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            d_cfc_packed: env.alloc_uninit_f32(max_batch * 4 * D_MODEL)?,
+            duz: env.alloc_uninit_f32(max_batch * 2 * D_MODEL)?,
+            dz_prev: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            dhid: env.alloc_uninit_f32(max_batch * max_mlp_hid)?,
+            dhid_pre: env.alloc_uninit_f32(max_batch * max_mlp_hid)?,
+            dwm_in: env.alloc_uninit_f32(max_batch * WORLD_IN_DIM)?,
+            dh_ego_wm: env.alloc_uninit_f32(max_batch * H_EGO_DIM)?,
+            dg1_tmp: env.alloc_uninit_f32(D_MODEL)?,
+            dg2_tmp: env.alloc_uninit_f32(D_MODEL)?,
+            denc_w: env.alloc_uninit_f32(layout.enc_w.len)?,
+            denc_b: env.alloc_uninit_f32(layout.enc_b.len)?,
+            denc_te: env.alloc_uninit_f32(layout.type_embed.len)?,
+        })
+    }
+}
+
+/// Persistent zero-allocation GPU scratch workspace for BF16 Tensor-Core full-BPTT training.
+/// Eliminates all ~150 per-microbatch `cudaMalloc`/`cudaFree`/`cuMemsetD8`/NVML stalls and
+/// uses BF16 FFN/QKV activations + fused RMSNorm-to-BF16 kernels (~2x faster PPO/S0 updates).
+pub struct TrainScratch {
+    pub max_batch: usize,
+    pub max_k: usize,
+    pub batch_size: usize,
+    pub k_executed: usize,
+    pub k_bar: f32,
+    pub enc_pre_norm: CudaSlice<f32>,
+    pub enc_inv_rms: CudaSlice<f32>,
+    pub prelude: [TrainBlockSlot; 2],
+    pub h_pre: CudaSlice<f32>,
+    pub uz: CudaSlice<f32>,
+    pub cfc_packed: CudaSlice<f32>,
+    pub raw_tau: CudaSlice<f32>,
+    pub f_gate: CudaSlice<f32>,
+    pub g1: CudaSlice<f32>,
+    pub g2: CudaSlice<f32>,
+    pub z_t: CudaSlice<f32>,
+    pub z_proj: CudaSlice<f32>,
+    pub loop_slots: Vec<TrainLoopSlot>,
+    pub coda: TrainBlockSlot,
+    pub h_coda_pre_norm: CudaSlice<f32>,
+    pub h_out: CudaSlice<f32>,
+    pub coda_inv_rms: CudaSlice<f32>,
+    pub h_ego: CudaSlice<f32>,
+    pub actor_h: MlpTrainSlot,
+    pub actor_g: MlpTrainSlot,
+    pub critic_proxy: MlpTrainSlot,
+    pub critic_canon: MlpTrainSlot,
+    pub veto_ponder: MlpTrainSlot,
+    pub wm_in: CudaSlice<f32>,
+    pub world_model: MlpTrainSlot,
+    pub dh_loop_a: CudaSlice<f32>,
+    pub dh_loop_b: CudaSlice<f32>,
+    pub dh_pre_acc: CudaSlice<f32>,
+    pub wk: TrainBwdWork,
+}
+
+impl TrainScratch {
+    pub fn new(env: &CudaEnv, max_batch: usize, max_k: usize) -> Result<Self> {
+        let mk = max_k.clamp(1, K_MAX);
+        let rows = max_batch * N_TOKENS;
+        let layout = crate::params::BrainLayout::build();
+        let mut loop_slots = Vec::with_capacity(mk);
+        for _ in 0..mk {
+            loop_slots.push(TrainLoopSlot::new(env, max_batch)?);
+        }
+        Ok(Self {
+            max_batch,
+            max_k: mk,
+            batch_size: 0,
+            k_executed: 0,
+            k_bar: 1.0,
+            enc_pre_norm: env.alloc_uninit_f32(rows * D_MODEL)?,
+            enc_inv_rms: env.alloc_uninit_f32(rows)?,
+            prelude: [
+                TrainBlockSlot::new(env, max_batch, false)?,
+                TrainBlockSlot::new(env, max_batch, false)?,
+            ],
+            h_pre: env.alloc_uninit_f32(rows * D_MODEL)?,
+            uz: env.alloc_uninit_f32(max_batch * 2 * D_MODEL)?,
+            cfc_packed: env.alloc_uninit_f32(max_batch * 4 * D_MODEL)?,
+            raw_tau: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            f_gate: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            g1: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            g2: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            z_t: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            z_proj: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            loop_slots,
+            coda: TrainBlockSlot::new(env, max_batch, false)?,
+            h_coda_pre_norm: env.alloc_uninit_f32(rows * D_MODEL)?,
+            h_out: env.alloc_uninit_f32(rows * D_MODEL)?,
+            coda_inv_rms: env.alloc_uninit_f32(rows)?,
+            h_ego: env.alloc_uninit_f32(max_batch * H_EGO_DIM)?,
+            actor_h: MlpTrainSlot::new(env, max_batch, layout.actor_h.w1.rows, ACTOR_OUT)?,
+            actor_g: MlpTrainSlot::new(env, max_batch, layout.actor_g.w1.rows, ACTOR_OUT)?,
+            critic_proxy: MlpTrainSlot::new(env, max_batch, layout.critic_proxy.w1.rows, CRITIC_BINS)?,
+            critic_canon: MlpTrainSlot::new(env, max_batch, layout.critic_canon.w1.rows, CRITIC_BINS)?,
+            veto_ponder: MlpTrainSlot::new(env, max_batch, VETO_HIDDEN, VETO_OUT)?,
+            wm_in: env.alloc_uninit_f32(max_batch * WORLD_IN_DIM)?,
+            world_model: MlpTrainSlot::new(env, max_batch, layout.world_model.w1.rows, WORLD_PRED_DIM)?,
+            dh_loop_a: env.alloc_uninit_f32(rows * D_MODEL)?,
+            dh_loop_b: env.alloc_uninit_f32(rows * D_MODEL)?,
+            dh_pre_acc: env.alloc_uninit_f32(rows * D_MODEL)?,
+            wk: TrainBwdWork::new(env, max_batch, &layout)?,
+        })
+    }
+}
+
+impl GpuBrain {
+    #[allow(clippy::too_many_arguments)]
+    fn block_fwd_train_scratch(
+        &self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        valid_mask: &CudaSlice<u32>,
+        blk: &TransformerBlockLayout,
+        lora: Option<&PassLayerLoraLayout>,
+        slot: &mut TrainBlockSlot,
+        y_out: &mut CudaSlice<f32>,
+        b: usize,
+        resid_scale: f32,
+    ) -> Result<()> {
+        let rows = b * N_TOKENS;
+
+        // 1. Fused Pre-Attn RMSNorm + mask + f32->bf16 + inv_rms
+        {
+            let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
+            self.ops.fused_rmsnorm_mask_to_bf16_train(
+                env,
+                &slot.x_in,
+                &wn1,
+                valid_mask,
+                &mut slot.xn1_bf,
+                &mut slot.inv_rms_attn_in,
+                rows,
+                RMS_EPS,
+            )?;
+        }
+
+        // 2. Direct BF16 Q/K/V GEMMs (+ optional per-pass LoRA directly in BF16!)
+        {
+            let wq = self.params.w_bf16.slice(blk.w_q.range());
+            let wk = self.params.w_bf16.slice(blk.w_k.range());
+            let wv = self.params.w_bf16.slice(blk.w_v.range());
+            env.gemm_bf16(false, true, rows, D_MODEL, D_MODEL, 1.0, &slot.xn1_bf, &wq, 0.0, &mut slot.q_bf)?;
+            env.gemm_bf16(false, true, rows, D_KV, D_MODEL, 1.0, &slot.xn1_bf, &wk, 0.0, &mut slot.k_bf)?;
+            env.gemm_bf16(false, true, rows, D_KV, D_MODEL, 1.0, &slot.xn1_bf, &wv, 0.0, &mut slot.v_bf)?;
+            if let (Some(l), Some(mids)) = (lora, slot.lora_mids.as_mut()) {
+                let qa = self.params.w_bf16.slice(l.q_a.range());
+                let qb = self.params.w_bf16.slice(l.q_b.range());
+                env.gemm_bf16(false, true, rows, LORA_RANK, D_MODEL, 1.0, &slot.xn1_bf, &qa, 0.0, &mut mids[0])?;
+                env.gemm_bf16(false, true, rows, D_MODEL, LORA_RANK, 1.0, &mids[0], &qb, 1.0, &mut slot.q_bf)?;
+
+                let ka = self.params.w_bf16.slice(l.k_a.range());
+                let kb = self.params.w_bf16.slice(l.k_b.range());
+                env.gemm_bf16(false, true, rows, LORA_RANK, D_MODEL, 1.0, &slot.xn1_bf, &ka, 0.0, &mut mids[1])?;
+                env.gemm_bf16(false, true, rows, D_KV, LORA_RANK, 1.0, &mids[1], &kb, 1.0, &mut slot.k_bf)?;
+
+                let va = self.params.w_bf16.slice(l.v_a.range());
+                let vb = self.params.w_bf16.slice(l.v_b.range());
+                env.gemm_bf16(false, true, rows, LORA_RANK, D_MODEL, 1.0, &slot.xn1_bf, &va, 0.0, &mut mids[2])?;
+                env.gemm_bf16(false, true, rows, D_KV, LORA_RANK, 1.0, &mids[2], &vb, 1.0, &mut slot.v_bf)?;
+            }
+        }
+
+        // 3. Entity FlashAttention-2 BF16 forward + O-proj (+ LoRA_o)
+        let scale = 1.0 / (D_H as f32).sqrt();
+        kernels.entity_fa2_fwd_bf16(
+            env,
+            &slot.q_bf,
+            &slot.k_bf,
+            &slot.v_bf,
+            valid_mask,
+            &mut slot.o_bf,
+            &mut slot.lse,
+            None,
+            b,
+            H_Q,
+            H_KV,
+            scale,
+        )?;
+        {
+            let wo = self.params.w_bf16.slice(blk.w_o.range());
+            env.gemm_bf16_to_f32(false, true, rows, D_MODEL, D_MODEL, 1.0, &slot.o_bf, &wo, 0.0, &mut slot.o_proj)?;
+            if let (Some(l), Some(mids)) = (lora, slot.lora_mids.as_mut()) {
+                let oa = self.params.w_bf16.slice(l.o_a.range());
+                let ob = self.params.w_bf16.slice(l.o_b.range());
+                env.gemm_bf16(false, true, rows, LORA_RANK, D_MODEL, 1.0, &slot.o_bf, &oa, 0.0, &mut mids[3])?;
+                env.gemm_bf16_to_f32(false, true, rows, D_MODEL, LORA_RANK, 1.0, &mids[3], &ob, 1.0, &mut slot.o_proj)?;
+            }
+        }
+
+        // 4. Fused Post-Attn RMSNorm + Residual + Mask + Pre-FFN RMSNorm + f32->bf16 + both inv_rms!
+        {
+            let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
+            let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
+            self.ops.fused_attn_post_to_ffn_in_train(
+                env,
+                &slot.x_in,
+                &slot.o_proj,
+                &wn2,
+                &wn3,
+                valid_mask,
+                &mut slot.h_mid,
+                &mut slot.hn2_bf,
+                &mut slot.inv_rms_attn_out,
+                &mut slot.inv_rms_ffn_in,
+                rows,
+                resid_scale,
+                RMS_EPS,
+            )?;
+        }
+
+        // 5. BF16 SwiGLU FFN (2x lower activation bandwidth vs FP32!) + Fused Post-FFN RMSNorm + Residual + Mask!
+        {
+            let wg = self.params.w_bf16.slice(blk.w_gate.range());
+            let wu = self.params.w_bf16.slice(blk.w_up.range());
+            let wd = self.params.w_bf16.slice(blk.w_down.range());
+            env.gemm_bf16(false, true, rows, D_FF, D_MODEL, 1.0, &slot.hn2_bf, &wg, 0.0, &mut slot.ffn_u_bf)?;
+            env.gemm_bf16(false, true, rows, D_FF, D_MODEL, 1.0, &slot.hn2_bf, &wu, 0.0, &mut slot.ffn_v_bf)?;
+            kernels.swiglu_fwd_bf16(env, &slot.ffn_u_bf, &slot.ffn_v_bf, &mut slot.swi_bf, rows * D_FF)?;
+            env.gemm_bf16_to_f32(false, true, rows, D_MODEL, D_FF, 1.0, &slot.swi_bf, &wd, 0.0, &mut slot.ffn_down)?;
+        }
+        {
+            let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
+            self.ops.fused_rmsnorm_resid_mask_train(
+                env,
+                &slot.h_mid,
+                &slot.ffn_down,
+                &wn4,
+                valid_mask,
+                y_out,
+                &mut slot.inv_rms_ffn_out,
+                rows,
+                resid_scale,
+                RMS_EPS,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_bwd_train_scratch(
+        &mut self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        dy_in: &CudaSlice<f32>,
+        valid_mask: &CudaSlice<u32>,
+        blk: &TransformerBlockLayout,
+        lora: Option<&PassLayerLoraLayout>,
+        slot: &TrainBlockSlot,
+        wk: &mut TrainBwdWork,
+        dx_out: &mut CudaSlice<f32>,
+        b: usize,
+        resid_scale: f32,
+    ) -> Result<()> {
+        let rows = b * N_TOKENS;
+        let td = rows * D_MODEL;
+        env.stream
+            .memcpy_dtod(&dy_in.slice(0..td), &mut wk.dy.slice_mut(0..td))?;
+        self.ops.apply_token_mask_f32(env, &mut wk.dy, valid_mask, rows, D_MODEL)?;
+
+        // 1. Post-FFN RMSNorm bwd -> wk.tmp1_f32 (dffn_down)
+        {
+            let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
+            let mut dwn4 = self.params.grad_f32.slice_mut(blk.norm_ffn_out.range());
+            if (resid_scale - 1.0).abs() < 1e-6 {
+                kernels.rmsnorm_bwd(
+                    env,
+                    &wk.dy,
+                    &slot.ffn_down,
+                    &wn4,
+                    &slot.inv_rms_ffn_out,
+                    &mut wk.tmp1_f32,
+                    &mut dwn4,
+                    rows,
+                    D_MODEL,
+                )?;
+            } else {
+                env.stream
+                    .memcpy_dtod(&wk.dy.slice(0..td), &mut wk.tmp2_f32.slice_mut(0..td))?;
+                self.ops.scale_inplace_f32(env, &mut wk.tmp2_f32, resid_scale, td)?;
+                kernels.rmsnorm_bwd(
+                    env,
+                    &wk.tmp2_f32,
+                    &slot.ffn_down,
+                    &wn4,
+                    &slot.inv_rms_ffn_out,
+                    &mut wk.tmp1_f32,
+                    &mut dwn4,
+                    rows,
+                    D_MODEL,
+                )?;
+            }
+        }
+
+        // 2. BF16 SwiGLU FFN backward (zero FP32 D_FF temporaries!)
+        kernels.f32_to_bf16(env, &wk.tmp1_f32, &mut wk.d_bf, td)?;
+        {
+            let wd = self.params.w_bf16.slice(blk.w_down.range());
+            env.gemm_bf16(false, false, rows, D_FF, D_MODEL, 1.0, &wk.d_bf, &wd, 0.0, &mut wk.ff1_bf)?;
+            let mut dwd = self.params.grad_f32.slice_mut(blk.w_down.range());
+            env.gemm_bf16_to_f32(true, false, D_MODEL, D_FF, rows, 1.0, &wk.d_bf, &slot.swi_bf, 1.0, &mut dwd)?;
+        }
+        kernels.swiglu_bwd_bf16(
+            env,
+            &wk.ff1_bf,
+            &slot.ffn_u_bf,
+            &slot.ffn_v_bf,
+            &mut wk.ff2_bf,
+            &mut wk.ff3_bf,
+            rows * D_FF,
+        )?;
+        {
+            let wg = self.params.w_bf16.slice(blk.w_gate.range());
+            let wu = self.params.w_bf16.slice(blk.w_up.range());
+            env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_FF, 1.0, &wk.ff2_bf, &wg, 0.0, &mut wk.tmp1_f32)?;
+            env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_FF, 1.0, &wk.ff3_bf, &wu, 1.0, &mut wk.tmp1_f32)?;
+            {
+                let mut dwg = self.params.grad_f32.slice_mut(blk.w_gate.range());
+                env.gemm_bf16_to_f32(true, false, D_FF, D_MODEL, rows, 1.0, &wk.ff2_bf, &slot.hn2_bf, 1.0, &mut dwg)?;
+            }
+            {
+                let mut dwu = self.params.grad_f32.slice_mut(blk.w_up.range());
+                env.gemm_bf16_to_f32(true, false, D_FF, D_MODEL, rows, 1.0, &wk.ff3_bf, &slot.hn2_bf, 1.0, &mut dwu)?;
+            }
+        }
+        self.ops.apply_token_mask_f32(env, &mut wk.tmp1_f32, valid_mask, rows, D_MODEL)?;
+
+        // 3. Pre-FFN RMSNorm bwd + fused residual combine -> wk.dh_mid
+        {
+            let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
+            let mut dwn3 = self.params.grad_f32.slice_mut(blk.norm_ffn_in.range());
+            kernels.rmsnorm_bwd(
+                env,
+                &wk.tmp1_f32,
+                &slot.h_mid,
+                &wn3,
+                &slot.inv_rms_ffn_in,
+                &mut wk.tmp2_f32,
+                &mut dwn3,
+                rows,
+                D_MODEL,
+            )?;
+        }
+        self.ops.fused_add_resid_mask_f32(env, &wk.dy, &wk.tmp2_f32, valid_mask, &mut wk.dh_mid, rows, D_MODEL)?;
+
+        // 4. Post-Attn RMSNorm bwd -> wk.tmp1_f32 (do_proj)
+        {
+            let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
+            let mut dwn2 = self.params.grad_f32.slice_mut(blk.norm_attn_out.range());
+            if (resid_scale - 1.0).abs() < 1e-6 {
+                kernels.rmsnorm_bwd(
+                    env,
+                    &wk.dh_mid,
+                    &slot.o_proj,
+                    &wn2,
+                    &slot.inv_rms_attn_out,
+                    &mut wk.tmp1_f32,
+                    &mut dwn2,
+                    rows,
+                    D_MODEL,
+                )?;
+            } else {
+                env.stream
+                    .memcpy_dtod(&wk.dh_mid.slice(0..td), &mut wk.tmp2_f32.slice_mut(0..td))?;
+                self.ops.scale_inplace_f32(env, &mut wk.tmp2_f32, resid_scale, td)?;
+                kernels.rmsnorm_bwd(
+                    env,
+                    &wk.tmp2_f32,
+                    &slot.o_proj,
+                    &wn2,
+                    &slot.inv_rms_attn_out,
+                    &mut wk.tmp1_f32,
+                    &mut dwn2,
+                    rows,
+                    D_MODEL,
+                )?;
+            }
+        }
+
+        // 5. O-proj + LoRA_o + FA-2 BF16 bwd + Q/K/V + LoRA_qkv
+        kernels.f32_to_bf16(env, &wk.tmp1_f32, &mut wk.d_bf, td)?;
+        {
+            let wo = self.params.w_bf16.slice(blk.w_o.range());
+            env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_MODEL, 1.0, &wk.d_bf, &wo, 0.0, &mut wk.tmp2_f32)?;
+            let mut dwo = self.params.grad_f32.slice_mut(blk.w_o.range());
+            env.gemm_bf16_to_f32(true, false, D_MODEL, D_MODEL, rows, 1.0, &wk.d_bf, &slot.o_bf, 1.0, &mut dwo)?;
+        }
+        if let (Some(l), Some(mids)) = (lora, slot.lora_mids.as_ref()) {
+            let wb = self.params.w_bf16.slice(l.o_b.range());
+            env.gemm_bf16(false, false, rows, LORA_RANK, D_MODEL, 1.0, &wk.d_bf, &wb, 0.0, &mut wk.lora_bf)?;
+            {
+                let mut dwb = self.params.grad_f32.slice_mut(l.o_b.range());
+                env.gemm_bf16_to_f32(true, false, D_MODEL, LORA_RANK, rows, 1.0, &wk.d_bf, &mids[3], 1.0, &mut dwb)?;
+            }
+            let wa = self.params.w_bf16.slice(l.o_a.range());
+            env.gemm_bf16_to_f32(false, false, rows, D_MODEL, LORA_RANK, 1.0, &wk.lora_bf, &wa, 1.0, &mut wk.tmp2_f32)?;
+            {
+                let mut dwa = self.params.grad_f32.slice_mut(l.o_a.range());
+                env.gemm_bf16_to_f32(true, false, LORA_RANK, D_MODEL, rows, 1.0, &wk.lora_bf, &slot.o_bf, 1.0, &mut dwa)?;
+            }
+        }
+
+        let scale = 1.0 / (D_H as f32).sqrt();
+        kernels.f32_to_bf16(env, &wk.tmp2_f32, &mut wk.d_bf, td)?;
+        kernels.entity_fa2_bwd_dq_dkdv_bf16(
+            env,
+            &slot.q_bf,
+            &slot.k_bf,
+            &slot.v_bf,
+            &slot.o_bf,
+            &wk.d_bf,
+            &slot.lse,
+            valid_mask,
+            &mut wk.dq_bf,
+            &mut wk.dk_bf,
+            &mut wk.dv_bf,
+            b,
+            H_Q,
+            H_KV,
+            scale,
+        )?;
+        {
+            let wq = self.params.w_bf16.slice(blk.w_q.range());
+            let wk_w = self.params.w_bf16.slice(blk.w_k.range());
+            let wv = self.params.w_bf16.slice(blk.w_v.range());
+            env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_MODEL, 1.0, &wk.dq_bf, &wq, 0.0, &mut wk.tmp1_f32)?;
+            env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_KV, 1.0, &wk.dk_bf, &wk_w, 1.0, &mut wk.tmp1_f32)?;
+            env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_KV, 1.0, &wk.dv_bf, &wv, 1.0, &mut wk.tmp1_f32)?;
+            {
+                let mut dwq = self.params.grad_f32.slice_mut(blk.w_q.range());
+                env.gemm_bf16_to_f32(true, false, D_MODEL, D_MODEL, rows, 1.0, &wk.dq_bf, &slot.xn1_bf, 1.0, &mut dwq)?;
+            }
+            {
+                let mut dwk = self.params.grad_f32.slice_mut(blk.w_k.range());
+                env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &wk.dk_bf, &slot.xn1_bf, 1.0, &mut dwk)?;
+            }
+            {
+                let mut dwv = self.params.grad_f32.slice_mut(blk.w_v.range());
+                env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &wk.dv_bf, &slot.xn1_bf, 1.0, &mut dwv)?;
+            }
+        }
+        if let (Some(l), Some(mids)) = (lora, slot.lora_mids.as_ref()) {
+            for (d_bf, out_d, mid_bf, a_sl, b_sl) in [
+                (&wk.dq_bf, D_MODEL, &mids[0], l.q_a, l.q_b),
+                (&wk.dk_bf, D_KV, &mids[1], l.k_a, l.k_b),
+                (&wk.dv_bf, D_KV, &mids[2], l.v_a, l.v_b),
+            ] {
+                let wb = self.params.w_bf16.slice(b_sl.range());
+                env.gemm_bf16(false, false, rows, LORA_RANK, out_d, 1.0, d_bf, &wb, 0.0, &mut wk.lora_bf)?;
+                {
+                    let mut dwb = self.params.grad_f32.slice_mut(b_sl.range());
+                    env.gemm_bf16_to_f32(true, false, out_d, LORA_RANK, rows, 1.0, d_bf, mid_bf, 1.0, &mut dwb)?;
+                }
+                let wa = self.params.w_bf16.slice(a_sl.range());
+                env.gemm_bf16_to_f32(false, false, rows, D_MODEL, LORA_RANK, 1.0, &wk.lora_bf, &wa, 1.0, &mut wk.tmp1_f32)?;
+                {
+                    let mut dwa = self.params.grad_f32.slice_mut(a_sl.range());
+                    env.gemm_bf16_to_f32(true, false, LORA_RANK, D_MODEL, rows, 1.0, &wk.lora_bf, &slot.xn1_bf, 1.0, &mut dwa)?;
+                }
+            }
+        }
+        self.ops.apply_token_mask_f32(env, &mut wk.tmp1_f32, valid_mask, rows, D_MODEL)?;
+
+        // 6. Pre-Attn RMSNorm bwd + final fused residual combine directly into dx_out!
+        {
+            let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
+            let mut dwn1 = self.params.grad_f32.slice_mut(blk.norm_attn_in.range());
+            kernels.rmsnorm_bwd(
+                env,
+                &wk.tmp1_f32,
+                &slot.x_in,
+                &wn1,
+                &slot.inv_rms_attn_in,
+                &mut wk.tmp2_f32,
+                &mut dwn1,
+                rows,
+                D_MODEL,
+            )?;
+        }
+        self.ops.fused_add_resid_mask_f32(env, &wk.dh_mid, &wk.tmp2_f32, valid_mask, dx_out, rows, D_MODEL)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mlp_head_bwd_scratch(
+        &mut self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        dout: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        mlp: &MlpHeadLayout,
+        slot: &MlpTrainSlot,
+        b: usize,
+        dhid: &mut CudaSlice<f32>,
+        dhid_pre: &mut CudaSlice<f32>,
+        dx: &mut CudaSlice<f32>,
+        dx_beta: f32,
+    ) -> Result<()> {
+        let hid_d = mlp.w1.rows;
+        let out_d = mlp.w2.rows;
+        {
+            let mut db2 = self.params.grad_f32.slice_mut(mlp.b2.range());
+            self.ops.bias_bwd_f32(env, dout, &mut db2, b, out_d)?;
+        }
+        self.linear_bwd(env, kernels, dout, &slot.hid, mlp.w2, b, dhid, 0.0, PrecisionMode::F32Strict)?;
+        self.ops.silu_bwd_f32(env, dhid, &slot.hid_pre, dhid_pre, b * hid_d)?;
+        {
+            let mut db1 = self.params.grad_f32.slice_mut(mlp.b1.range());
+            self.ops.bias_bwd_f32(env, dhid_pre, &mut db1, b, hid_d)?;
+        }
+        self.linear_bwd(env, kernels, dhid_pre, x, mlp.w1, b, dx, dx_beta, PrecisionMode::F32Strict)
+    }
+
+    /// Zero-allocation BF16 Tensor-Core training forward pass into persistent [`TrainScratch`].
+    pub fn forward_train_scratch(
+        &self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        input: &BrainInputBatch,
+        k_passes: usize,
+        sc: &mut TrainScratch,
+    ) -> Result<()> {
+        let b = input.batch_size;
+        let k_run = k_passes.clamp(1, sc.max_k);
+        ensure!(b <= sc.max_batch, "batch {b} exceeds TrainScratch::max_batch {}", sc.max_batch);
+        let rows = b * N_TOKENS;
+        let td = rows * D_MODEL;
+        let layout = &self.params.layout;
+        sc.batch_size = b;
+        sc.k_executed = k_run;
+        sc.k_bar = k_run as f32;
+
+        // 1. Entity encoder + per-type RMSNorm -> prelude[0].x_in (zero copy!)
+        {
+            let w = self.params.w_f32.slice(layout.enc_w.range());
+            let bias = self.params.w_f32.slice(layout.enc_b.range());
+            let te = self.params.w_f32.slice(layout.type_embed.range());
+            self.ops.entity_encode_fwd_f32(
+                env,
+                &input.x_in,
+                &input.entity_types,
+                &input.valid_mask,
+                &w,
+                &bias,
+                &te,
+                &mut sc.enc_pre_norm,
+                rows,
+                ENC_IN_DIM,
+                D_MODEL,
+            )?;
+            let wn = self.params.w_f32.slice(layout.enc_norm.range());
+            self.ops.entity_type_rmsnorm_fwd_f32(
+                env,
+                &sc.enc_pre_norm,
+                &input.entity_types,
+                &input.valid_mask,
+                &wn,
+                &mut sc.prelude[0].x_in,
+                &mut sc.enc_inv_rms,
+                rows,
+                D_MODEL,
+                RMS_EPS,
+            )?;
+        }
+
+        // 2. Prelude (2 blocks: prelude[0] -> prelude[1].x_in -> h_pre)
+        {
+            let (p0, p1) = sc.prelude.split_at_mut(1);
+            self.block_fwd_train_scratch(
+                env, kernels, &input.valid_mask, &layout.prelude[0], None, &mut p0[0], &mut p1[0].x_in, b, 1.0,
+            )?;
+            self.block_fwd_train_scratch(
+                env, kernels, &input.valid_mask, &layout.prelude[1], None, &mut p1[0], &mut sc.h_pre, b, 1.0,
+            )?;
+        }
+
+        // 3. CfC Continuous-Time Temporal Cell + broadcast directly into loop_slots[0].h_before
+        self.ops.pool_concat_cfc_in_f32(env, &sc.h_pre, &input.valid_mask, &input.z_prev, &mut sc.uz, b, N_TOKENS, D_MODEL)?;
+        self.linear_fwd(env, kernels, &sc.uz, layout.cfc_w, b, &mut sc.cfc_packed, 0.0, PrecisionMode::F32Strict)?;
+        {
+            let cb = self.params.w_f32.slice(layout.cfc_b.range());
+            self.ops.add_bias_f32(env, &mut sc.cfc_packed, &cb, b, 4 * D_MODEL)?;
+        }
+        self.ops.split_cfc_4_f32(env, &sc.cfc_packed, &mut sc.raw_tau, &mut sc.f_gate, &mut sc.g1, &mut sc.g2, b, D_MODEL)?;
+        kernels.cfc_step_fwd(env, &sc.raw_tau, &sc.f_gate, &sc.g1, &sc.g2, &input.dt_e, &mut sc.z_t, b, D_MODEL, CFC_TAU_MIN)?;
+        self.linear_fwd(env, kernels, &sc.z_t, layout.z_inject_w, b, &mut sc.z_proj, 0.0, PrecisionMode::F32Strict)?;
+        {
+            let zb = self.params.w_f32.slice(layout.z_inject_b.range());
+            self.ops.add_bias_f32(env, &mut sc.z_proj, &zb, b, D_MODEL)?;
+        }
+        self.ops.broadcast_add_masked_f32(
+            env,
+            &sc.h_pre,
+            &sc.z_proj,
+            &input.valid_mask,
+            &mut sc.loop_slots[0].h_before,
+            b,
+            N_TOKENS,
+            D_MODEL,
+        )?;
+        self.ops.zero_f32(env, &mut sc.loop_slots[0].m_prev, td)?;
+
+        // 4. Recurrent Looped Core (k = 0..k_run, zero allocations!)
+        let loop_scale = 1.0 / (k_run as f32).sqrt();
+        for k in 0..k_run {
+            let (left, right) = sc.loop_slots.split_at_mut(k + 1);
+            let slot = &mut left[k];
+            {
+                let rg1 = self.params.w_f32.slice(layout.inkling_g1[k].range());
+                let rg2 = self.params.w_f32.slice(layout.inkling_g2[k].range());
+                kernels.inkling_read_gate_fwd(
+                    env,
+                    &slot.h_before,
+                    &sc.h_pre,
+                    &slot.m_prev,
+                    &rg1,
+                    &rg2,
+                    &mut slot.block0.x_in,
+                    rows,
+                    D_MODEL,
+                )?;
+            }
+            self.ops.apply_token_mask_f32(env, &mut slot.block0.x_in, &input.valid_mask, rows, D_MODEL)?;
+            self.block_fwd_train_scratch(
+                env,
+                kernels,
+                &input.valid_mask,
+                &layout.loop_blocks[0],
+                Some(&layout.lora[k][0]),
+                &mut slot.block0,
+                &mut slot.block1.x_in,
+                b,
+                loop_scale,
+            )?;
+            self.block_fwd_train_scratch(
+                env,
+                kernels,
+                &input.valid_mask,
+                &layout.loop_blocks[1],
+                Some(&layout.lora[k][1]),
+                &mut slot.block1,
+                &mut slot.h_raw,
+                b,
+                loop_scale,
+            )?;
+            {
+                let gn = self.params.w_f32.slice(layout.glm_norm.range());
+                self.ops.fused_rmsnorm_mask_to_bf16_train(
+                    env,
+                    &slot.h_raw,
+                    &gn,
+                    &input.valid_mask,
+                    &mut slot.h_raw_norm_bf,
+                    &mut slot.glm_inv_rms,
+                    rows,
+                    RMS_EPS,
+                )?;
+                let gw = self.params.w_bf16.slice(layout.glm_w.range());
+                let gb = self.params.w_f32.slice(layout.glm_b.range());
+                env.gemm_bf16_to_f32(false, true, rows, D_MODEL, D_MODEL, 1.0, &slot.h_raw_norm_bf, &gw, 0.0, &mut slot.gate_logit)?;
+                self.ops.add_bias_f32(env, &mut slot.gate_logit, &gb, rows, D_MODEL)?;
+            }
+            if k + 1 < k_run {
+                let next_slot = &mut right[0];
+                kernels.glm_write_gate_fwd(
+                    env,
+                    &slot.h_before,
+                    &slot.h_raw,
+                    &slot.gate_logit,
+                    &mut next_slot.h_before,
+                    rows,
+                    D_MODEL,
+                    D_MODEL,
+                    GLM_WRITE_GATE_BIAS,
+                )?;
+                self.ops.apply_token_mask_f32(env, &mut next_slot.h_before, &input.valid_mask, rows, D_MODEL)?;
+                env.stream.memcpy_dtod(
+                    &next_slot.h_before.slice(0..td),
+                    &mut next_slot.m_prev.slice_mut(0..td),
+                )?;
+            } else {
+                kernels.glm_write_gate_fwd(
+                    env,
+                    &slot.h_before,
+                    &slot.h_raw,
+                    &slot.gate_logit,
+                    &mut sc.coda.x_in,
+                    rows,
+                    D_MODEL,
+                    D_MODEL,
+                    GLM_WRITE_GATE_BIAS,
+                )?;
+                self.ops.apply_token_mask_f32(env, &mut sc.coda.x_in, &input.valid_mask, rows, D_MODEL)?;
+            }
+        }
+
+        // 5. Coda + Final Norm + h_ego
+        self.block_fwd_train_scratch(
+            env,
+            kernels,
+            &input.valid_mask,
+            &layout.coda,
+            None,
+            &mut sc.coda,
+            &mut sc.h_coda_pre_norm,
+            b,
+            1.0,
+        )?;
+        {
+            let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
+            kernels.rmsnorm_fwd(env, &sc.h_coda_pre_norm, &cn, &mut sc.h_out, &mut sc.coda_inv_rms, rows, D_MODEL, RMS_EPS)?;
+        }
+        self.ops.apply_token_mask_f32(env, &mut sc.h_out, &input.valid_mask, rows, D_MODEL)?;
+        self.ops.extract_ego_concat_f32(env, &sc.h_out, &sc.z_t, &mut sc.h_ego, b, N_TOKENS, D_MODEL)?;
+
+        // 6. Specialized FP32 MLP Heads (zero allocs!)
+        self.mlp_head_infer_f32_into(env, &self.params.w_f32, &sc.h_ego, &layout.actor_h, b, &mut sc.actor_h.hid_pre, &mut sc.actor_h.hid, &mut sc.actor_h.out)?;
+        self.mlp_head_infer_f32_into(env, &self.params.w_f32, &sc.h_ego, &layout.actor_g, b, &mut sc.actor_g.hid_pre, &mut sc.actor_g.hid, &mut sc.actor_g.out)?;
+        self.mlp_head_infer_f32_into(env, &self.params.w_f32, &sc.h_ego, &layout.critic_proxy, b, &mut sc.critic_proxy.hid_pre, &mut sc.critic_proxy.hid, &mut sc.critic_proxy.out)?;
+        self.mlp_head_infer_f32_into(env, &self.params.w_f32, &sc.h_ego, &layout.critic_canon, b, &mut sc.critic_canon.hid_pre, &mut sc.critic_canon.hid, &mut sc.critic_canon.out)?;
+        self.mlp_head_infer_f32_into(env, &self.params.w_f32, &sc.h_ego, &layout.veto_ponder, b, &mut sc.veto_ponder.hid_pre, &mut sc.veto_ponder.hid, &mut sc.veto_ponder.out)?;
+        Ok(())
+    }
+
+    /// Zero-allocation Cerebellar World Model forward into [`TrainScratch`].
+    pub fn forward_wm_scratch(
+        &self,
+        env: &CudaEnv,
+        act_dt: &CudaSlice<f32>,
+        sc: &mut TrainScratch,
+    ) -> Result<()> {
+        let b = sc.batch_size;
+        let layout = &self.params.layout.world_model;
+        self.ops.concat_wm_in_f32(env, &sc.h_ego, act_dt, &mut sc.wm_in, b, H_EGO_DIM, WORLD_AUX_DIM)?;
+        self.mlp_head_infer_f32_into(
+            env,
+            &self.params.w_f32,
+            &sc.wm_in,
+            layout,
+            b,
+            &mut sc.world_model.hid_pre,
+            &mut sc.world_model.hid,
+            &mut sc.world_model.out,
+        )
+    }
+
+    /// Zero-allocation Cerebellar World Model backward into `sc.wk.dh_ego_wm` + param grads.
+    pub fn backward_wm_scratch(
+        &mut self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        d_pred: &CudaSlice<f32>,
+        sc: &mut TrainScratch,
+    ) -> Result<()> {
+        let b = sc.batch_size;
+        let layout = self.params.layout.world_model;
+        self.mlp_head_bwd_scratch(
+            env,
+            kernels,
+            d_pred,
+            &sc.wm_in,
+            &layout,
+            &sc.world_model,
+            b,
+            &mut sc.wk.dhid,
+            &mut sc.wk.dhid_pre,
+            &mut sc.wk.dwm_in,
+            0.0,
+        )?;
+        self.ops.zero_f32(env, &mut sc.wk.dh_ego_wm, b * H_EGO_DIM)?;
+        self.ops.slice_dwm_in_to_dego_f32(env, &sc.wk.dwm_in, &mut sc.wk.dh_ego_wm, b, H_EGO_DIM, WORLD_AUX_DIM)
+    }
+
+    /// Zero-allocation BF16 Tensor-Core full-BPTT backward pass from [`TrainScratch`].
+    /// When `include_wm_extra` is true, adds `sc.wk.dh_ego_wm * wm_trunk_scale` into `dh_ego`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backward_train_scratch(
+        &mut self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        input: &BrainInputBatch,
+        sc: &mut TrainScratch,
+        grads: &BrainHeadGradients<'_>,
+        include_wm_extra: bool,
+    ) -> Result<()> {
+        let b = sc.batch_size;
+        let rows = b * N_TOKENS;
+        let td = rows * D_MODEL;
+        let layout = self.params.layout.clone();
+
+        let wm_s = grads.wm_trunk_scale.unwrap_or(1.0);
+        let ah_s = grads.actor_h_trunk_scale.unwrap_or(1.0);
+        let cr_s = grads.critic_trunk_scale.unwrap_or(1.0);
+
+        self.ops.zero_f32(env, &mut sc.wk.dh_ego, b * H_EGO_DIM)?;
+        if include_wm_extra && wm_s != 0.0 {
+            self.ops.add_inplace_f32(env, &mut sc.wk.dh_ego, &sc.wk.dh_ego_wm, wm_s, b * H_EGO_DIM)?;
+        } else if let Some(extra) = grads.d_h_ego_extra {
+            if wm_s != 0.0 {
+                self.ops.add_inplace_f32(env, &mut sc.wk.dh_ego, extra, wm_s, b * H_EGO_DIM)?;
+            }
+        }
+
+        // 6. Specialized Heads Backward
+        if let Some(d_ah) = grads.d_actor_h {
+            if (ah_s - 1.0).abs() < 1e-6 {
+                self.mlp_head_bwd_scratch(env, kernels, d_ah, &sc.h_ego, &layout.actor_h, &sc.actor_h, b, &mut sc.wk.dhid, &mut sc.wk.dhid_pre, &mut sc.wk.dh_ego, 1.0)?;
+            } else {
+                self.mlp_head_bwd_scratch(env, kernels, d_ah, &sc.h_ego, &layout.actor_h, &sc.actor_h, b, &mut sc.wk.dhid, &mut sc.wk.dhid_pre, &mut sc.wk.dh_tmp, 0.0)?;
+                if ah_s != 0.0 {
+                    self.ops.add_inplace_f32(env, &mut sc.wk.dh_ego, &sc.wk.dh_tmp, ah_s, b * H_EGO_DIM)?;
+                }
+            }
+        }
+        if let Some(d_ag) = grads.d_actor_g {
+            self.mlp_head_bwd_scratch(env, kernels, d_ag, &sc.h_ego, &layout.actor_g, &sc.actor_g, b, &mut sc.wk.dhid, &mut sc.wk.dhid_pre, &mut sc.wk.dh_ego, 1.0)?;
+        }
+        if let Some(d_cp) = grads.d_critic_proxy_logits {
+            if (cr_s - 1.0).abs() < 1e-6 {
+                self.mlp_head_bwd_scratch(env, kernels, d_cp, &sc.h_ego, &layout.critic_proxy, &sc.critic_proxy, b, &mut sc.wk.dhid, &mut sc.wk.dhid_pre, &mut sc.wk.dh_ego, 1.0)?;
+            } else {
+                self.mlp_head_bwd_scratch(env, kernels, d_cp, &sc.h_ego, &layout.critic_proxy, &sc.critic_proxy, b, &mut sc.wk.dhid, &mut sc.wk.dhid_pre, &mut sc.wk.dh_tmp, 0.0)?;
+                if cr_s != 0.0 {
+                    self.ops.add_inplace_f32(env, &mut sc.wk.dh_ego, &sc.wk.dh_tmp, cr_s, b * H_EGO_DIM)?;
+                }
+            }
+        }
+        if let Some(d_cc) = grads.d_critic_canon_logits {
+            if (cr_s - 1.0).abs() < 1e-6 {
+                self.mlp_head_bwd_scratch(env, kernels, d_cc, &sc.h_ego, &layout.critic_canon, &sc.critic_canon, b, &mut sc.wk.dhid, &mut sc.wk.dhid_pre, &mut sc.wk.dh_ego, 1.0)?;
+            } else {
+                self.mlp_head_bwd_scratch(env, kernels, d_cc, &sc.h_ego, &layout.critic_canon, &sc.critic_canon, b, &mut sc.wk.dhid, &mut sc.wk.dhid_pre, &mut sc.wk.dh_tmp, 0.0)?;
+                if cr_s != 0.0 {
+                    self.ops.add_inplace_f32(env, &mut sc.wk.dh_ego, &sc.wk.dh_tmp, cr_s, b * H_EGO_DIM)?;
+                }
+            }
+        }
+        if let Some(d_vp) = grads.d_veto_ponder {
+            self.mlp_head_bwd_scratch(env, kernels, d_vp, &sc.h_ego, &layout.veto_ponder, &sc.veto_ponder, b, &mut sc.wk.dhid, &mut sc.wk.dhid_pre, &mut sc.wk.dh_ego, 1.0)?;
+        }
+
+        // Split dh_ego -> sc.dh_loop_a (dh_out) and sc.wk.dz_t (ZERO allocations!)
+        self.ops.zero_f32(env, &mut sc.dh_loop_a, td)?;
+        self.ops.zero_f32(env, &mut sc.wk.dz_t, b * D_MODEL)?;
+        if let Some(dz_extra) = grads.d_z_t_extra {
+            self.ops.add_inplace_f32(env, &mut sc.wk.dz_t, dz_extra, 1.0, b * D_MODEL)?;
+        }
+        self.ops.extract_ego_concat_bwd_f32(env, &sc.wk.dh_ego, &mut sc.dh_loop_a, &mut sc.wk.dz_t, b, N_TOKENS, D_MODEL)?;
+        self.ops.apply_token_mask_f32(env, &mut sc.dh_loop_a, &input.valid_mask, rows, D_MODEL)?;
+
+        // 5. Coda Final RMSNorm -> sc.dh_loop_b (dh_coda_pre) -> Coda Block Bwd -> sc.dh_loop_a
+        {
+            let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
+            let mut dcn = self.params.grad_f32.slice_mut(layout.coda_final_norm.range());
+            kernels.rmsnorm_bwd(
+                env,
+                &sc.dh_loop_a,
+                &sc.h_coda_pre_norm,
+                &cn,
+                &sc.coda_inv_rms,
+                &mut sc.dh_loop_b,
+                &mut dcn,
+                rows,
+                D_MODEL,
+            )?;
+        }
+        self.block_bwd_train_scratch(
+            env, kernels, &sc.dh_loop_b, &input.valid_mask, &layout.coda, None, &sc.coda, &mut sc.wk, &mut sc.dh_loop_a, b, 1.0,
+        )?;
+        // Now sc.dh_loop_a holds dh_loop!
+
+        // 4. Recurrent Looped Core Exact Full BPTT (k = k_executed-1 ..= 0)
+        let loop_scale = 1.0 / sc.k_bar.max(1.0).sqrt();
+        self.ops.zero_f32(env, &mut sc.wk.dm_curr, td)?;
+        self.ops.zero_f32(env, &mut sc.dh_pre_acc, td)?;
+
+        for k in (0..sc.k_executed).rev() {
+            // Combine incoming sc.dh_loop_a (dh_loop) + dm_curr -> sc.dh_loop_b (dh_next)
+            self.ops.fused_add_resid_mask_f32(env, &sc.dh_loop_a, &sc.wk.dm_curr, &input.valid_mask, &mut sc.dh_loop_b, rows, D_MODEL)?;
+
+            let pass = &sc.loop_slots[k];
+            // GLM-5.4 write gate backward
+            kernels.glm_write_gate_bwd(
+                env,
+                &sc.dh_loop_b,
+                &pass.h_before,
+                &pass.h_raw,
+                &pass.gate_logit,
+                &mut sc.wk.dh_from_glm,
+                &mut sc.wk.dh_raw,
+                &mut sc.wk.dgate_logit,
+                rows,
+                D_MODEL,
+                D_MODEL,
+                GLM_WRITE_GATE_BIAS,
+            )?;
+            {
+                let mut dgb = self.params.grad_f32.slice_mut(layout.glm_b.range());
+                self.ops.bias_bwd_f32(env, &sc.wk.dgate_logit, &mut dgb, rows, D_MODEL)?;
+            }
+            kernels.f32_to_bf16(env, &sc.wk.dgate_logit, &mut sc.wk.d_bf, td)?;
+            {
+                let gw = self.params.w_bf16.slice(layout.glm_w.range());
+                env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_MODEL, 1.0, &sc.wk.d_bf, &gw, 0.0, &mut sc.wk.tmp1_f32)?;
+                let mut dgw = self.params.grad_f32.slice_mut(layout.glm_w.range());
+                env.gemm_bf16_to_f32(true, false, D_MODEL, D_MODEL, rows, 1.0, &sc.wk.d_bf, &pass.h_raw_norm_bf, 1.0, &mut dgw)?;
+            }
+            {
+                let gn = self.params.w_f32.slice(layout.glm_norm.range());
+                let mut dgn = self.params.grad_f32.slice_mut(layout.glm_norm.range());
+                kernels.rmsnorm_bwd(
+                    env,
+                    &sc.wk.tmp1_f32,
+                    &pass.h_raw,
+                    &gn,
+                    &pass.glm_inv_rms,
+                    &mut sc.wk.tmp2_f32,
+                    &mut dgn,
+                    rows,
+                    D_MODEL,
+                )?;
+            }
+            // dh_raw = mask * (dh_raw + dh_raw_from_norm) -> put into sc.dh_loop_b
+            self.ops.fused_add_resid_mask_f32(env, &sc.wk.dh_raw, &sc.wk.tmp2_f32, &input.valid_mask, &mut sc.dh_loop_b, rows, D_MODEL)?;
+
+            // Shared blocks backward (layer 1 -> layer 0): dh_loop_b -> dh_loop_a -> dh_loop_b
+            self.block_bwd_train_scratch(
+                env, kernels, &sc.dh_loop_b, &input.valid_mask, &layout.loop_blocks[1], Some(&layout.lora[k][1]), &pass.block1, &mut sc.wk, &mut sc.dh_loop_a, b, loop_scale,
+            )?;
+            self.block_bwd_train_scratch(
+                env, kernels, &sc.dh_loop_a, &input.valid_mask, &layout.loop_blocks[0], Some(&layout.lora[k][0]), &pass.block0, &mut sc.wk, &mut sc.dh_loop_b, b, loop_scale,
+            )?;
+
+            // Inkling read gate backward
+            {
+                let rg1 = self.params.w_f32.slice(layout.inkling_g1[k].range());
+                let rg2 = self.params.w_f32.slice(layout.inkling_g2[k].range());
+                self.ops.zero_f32(env, &mut sc.wk.dg1_tmp, D_MODEL)?;
+                self.ops.zero_f32(env, &mut sc.wk.dg2_tmp, D_MODEL)?;
+                kernels.inkling_read_gate_bwd(
+                    env,
+                    &sc.dh_loop_b,
+                    &sc.h_pre,
+                    &pass.m_prev,
+                    &rg1,
+                    &rg2,
+                    &mut sc.wk.tmp1_f32,
+                    &mut sc.wk.tmp2_f32,
+                    &mut sc.wk.dm_next,
+                    &mut sc.wk.dg1_tmp,
+                    &mut sc.wk.dg2_tmp,
+                    rows,
+                    D_MODEL,
+                )?;
+                let mut dg1 = self.params.grad_f32.slice_mut(layout.inkling_g1[k].range());
+                self.ops.add_inplace_f32(env, &mut dg1, &sc.wk.dg1_tmp, 1.0, D_MODEL)?;
+                let mut dg2 = self.params.grad_f32.slice_mut(layout.inkling_g2[k].range());
+                self.ops.add_inplace_f32(env, &mut dg2, &sc.wk.dg2_tmp, 1.0, D_MODEL)?;
+            }
+            self.ops.add_inplace_f32(env, &mut sc.dh_pre_acc, &sc.wk.tmp2_f32, 1.0, td)?;
+            self.ops.fused_add_resid_mask_f32(env, &sc.wk.dh_from_glm, &sc.wk.tmp1_f32, &input.valid_mask, &mut sc.dh_loop_a, rows, D_MODEL)?;
+            self.ops.apply_token_mask_f32(env, &mut sc.wk.dm_next, &input.valid_mask, rows, D_MODEL)?;
+            std::mem::swap(&mut sc.wk.dm_curr, &mut sc.wk.dm_next);
+        }
+
+        // 3. Memory Cross-Inject & CfC Backward (sc.dh_loop_a holds final dh_loop)
+        self.ops.apply_token_mask_f32(env, &mut sc.dh_loop_a, &input.valid_mask, rows, D_MODEL)?;
+        self.ops.add_inplace_f32(env, &mut sc.dh_pre_acc, &sc.dh_loop_a, 1.0, td)?;
+
+        self.ops.broadcast_add_masked_bwd_dz_f32(env, &sc.dh_loop_a, &input.valid_mask, &mut sc.wk.dz_proj, b, N_TOKENS, D_MODEL)?;
+        {
+            let mut dzb = self.params.grad_f32.slice_mut(layout.z_inject_b.range());
+            self.ops.bias_bwd_f32(env, &sc.wk.dz_proj, &mut dzb, b, D_MODEL)?;
+        }
+        self.linear_bwd(env, kernels, &sc.wk.dz_proj, &sc.z_t, layout.z_inject_w, b, &mut sc.wk.dz_t, 1.0, PrecisionMode::F32Strict)?;
+        kernels.cfc_step_bwd(
+            env,
+            &sc.wk.dz_t,
+            &sc.raw_tau,
+            &sc.f_gate,
+            &sc.g1,
+            &sc.g2,
+            &input.dt_e,
+            &mut sc.wk.d_raw_tau,
+            &mut sc.wk.d_f_gate,
+            &mut sc.wk.d_g1,
+            &mut sc.wk.d_g2,
+            b,
+            D_MODEL,
+            CFC_TAU_MIN,
+        )?;
+        self.ops.merge_cfc_4_bwd_f32(
+            env,
+            &sc.wk.d_raw_tau,
+            &sc.wk.d_f_gate,
+            &sc.wk.d_g1,
+            &sc.wk.d_g2,
+            &sc.g1,
+            &sc.g2,
+            &mut sc.wk.d_cfc_packed,
+            b,
+            D_MODEL,
+        )?;
+        {
+            let mut dcb = self.params.grad_f32.slice_mut(layout.cfc_b.range());
+            self.ops.bias_bwd_f32(env, &sc.wk.d_cfc_packed, &mut dcb, b, 4 * D_MODEL)?;
+        }
+        self.linear_bwd(env, kernels, &sc.wk.d_cfc_packed, &sc.uz, layout.cfc_w, b, &mut sc.wk.duz, 0.0, PrecisionMode::F32Strict)?;
+        self.ops.zero_f32(env, &mut sc.wk.dz_prev, b * D_MODEL)?;
+        self.ops.pool_concat_cfc_in_bwd_f32(
+            env,
+            &sc.wk.duz,
+            &input.valid_mask,
+            &mut sc.dh_pre_acc,
+            &mut sc.wk.dz_prev,
+            b,
+            N_TOKENS,
+            D_MODEL,
+        )?;
+        self.ops.apply_token_mask_f32(env, &mut sc.dh_pre_acc, &input.valid_mask, rows, D_MODEL)?;
+
+        // 2. Prelude Backward (block 1 -> block 0): dh_pre_acc -> dh_loop_b -> dh_loop_a (de0)
+        self.block_bwd_train_scratch(
+            env, kernels, &sc.dh_pre_acc, &input.valid_mask, &layout.prelude[1], None, &sc.prelude[1], &mut sc.wk, &mut sc.dh_loop_b, b, 1.0,
+        )?;
+        self.block_bwd_train_scratch(
+            env, kernels, &sc.dh_loop_b, &input.valid_mask, &layout.prelude[0], None, &sc.prelude[0], &mut sc.wk, &mut sc.dh_loop_a, b, 1.0,
+        )?;
+
+        // 1. Entity Encoder Backward (Per-Type RMSNorm + Linear + Type Embed)
+        {
+            let wn = self.params.w_f32.slice(layout.enc_norm.range());
+            let mut dwn = self.params.grad_f32.slice_mut(layout.enc_norm.range());
+            self.ops.entity_type_rmsnorm_bwd_f32(
+                env,
+                &sc.dh_loop_a,
+                &sc.enc_pre_norm,
+                &input.entity_types,
+                &input.valid_mask,
+                &wn,
+                &sc.enc_inv_rms,
+                &mut sc.dh_loop_b,
+                &mut dwn,
+                rows,
+                D_MODEL,
+            )?;
+        }
+        {
+            self.ops.zero_f32(env, &mut sc.wk.denc_w, layout.enc_w.len)?;
+            self.ops.zero_f32(env, &mut sc.wk.denc_b, layout.enc_b.len)?;
+            self.ops.zero_f32(env, &mut sc.wk.denc_te, layout.type_embed.len)?;
+            self.ops.entity_encode_bwd_params_f32(
+                env,
+                &sc.dh_loop_b,
+                &input.x_in,
+                &input.entity_types,
+                &input.valid_mask,
+                &mut sc.wk.denc_w,
+                &mut sc.wk.denc_b,
+                &mut sc.wk.denc_te,
+                rows,
+                ENC_IN_DIM,
+                D_MODEL,
+            )?;
+            let mut dw = self.params.grad_f32.slice_mut(layout.enc_w.range());
+            self.ops.add_inplace_f32(env, &mut dw, &sc.wk.denc_w, 1.0, layout.enc_w.len)?;
+            let mut db = self.params.grad_f32.slice_mut(layout.enc_b.range());
+            self.ops.add_inplace_f32(env, &mut db, &sc.wk.denc_b, 1.0, layout.enc_b.len)?;
+            let mut dte = self.params.grad_f32.slice_mut(layout.type_embed.range());
+            self.ops.add_inplace_f32(env, &mut dte, &sc.wk.denc_te, 1.0, layout.type_embed.len)?;
+        }
+        Ok(())
     }
 }

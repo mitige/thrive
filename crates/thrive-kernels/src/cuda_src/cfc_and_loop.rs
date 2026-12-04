@@ -312,20 +312,31 @@ extern "C" __global__ void inkling_read_gate_bwd_param(
     int D
 ) {
     extern __shared__ float smem[];
-    int d = blockIdx.x;
-    if (d >= D) return;
-    int tid = threadIdx.x;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int d = blockIdx.x * 32 + tx;
     float acc1 = 0.0f;
     float acc2 = 0.0f;
-    for (int row = tid; row < N; row += blockDim.x) {
-        size_t idx = (size_t)row * D + d;
-        float g = dh_in[idx];
-        acc1 += g * h_pre[idx];
-        acc2 += g * m_prev[idx];
+    if (d < D) {
+        for (int row = ty; row < N; row += blockDim.y) {
+            size_t idx = (size_t)row * D + d;
+            float g = dh_in[idx];
+            acc1 += g * h_pre[idx];
+            acc2 += g * m_prev[idx];
+        }
     }
-    float tot1 = block_reduce_sum(acc1, smem);
-    float tot2 = block_reduce_sum(acc2, smem);
-    if (tid == 0) {
+    float* s1 = smem;
+    float* s2 = smem + blockDim.y * 33;
+    s1[ty * 33 + tx] = acc1;
+    s2[ty * 33 + tx] = acc2;
+    __syncthreads();
+    if (ty == 0 && d < D) {
+        float tot1 = 0.0f;
+        float tot2 = 0.0f;
+        for (int y = 0; y < blockDim.y; ++y) {
+            tot1 += s1[y * 33 + tx];
+            tot2 += s2[y * 33 + tx];
+        }
         dg_read_1[d] += tot1;
         dg_read_2[d] += tot2;
     }
@@ -381,27 +392,38 @@ extern "C" __global__ void inkling_read_gate_bwd_param_bf16(
     int D
 ) {
     extern __shared__ float smem[];
-    int d = blockIdx.x;
-    if (d >= D) return;
-    int tid = threadIdx.x;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int d = blockIdx.x * 32 + tx;
     float acc1 = 0.0f;
     float acc2 = 0.0f;
-    for (int row = tid; row < N; row += blockDim.x) {
-        size_t idx = (size_t)row * D + d;
-        float g = bf16_to_f32_rn(dh_in[idx]);
-        acc1 += g * bf16_to_f32_rn(h_pre[idx]);
-        acc2 += g * bf16_to_f32_rn(m_prev[idx]);
+    if (d < D) {
+        for (int row = ty; row < N; row += blockDim.y) {
+            size_t idx = (size_t)row * D + d;
+            float g = bf16_to_f32_rn(dh_in[idx]);
+            acc1 += g * bf16_to_f32_rn(h_pre[idx]);
+            acc2 += g * bf16_to_f32_rn(m_prev[idx]);
+        }
     }
-    float tot1 = block_reduce_sum(acc1, smem);
-    float tot2 = block_reduce_sum(acc2, smem);
-    if (tid == 0) {
+    float* s1 = smem;
+    float* s2 = smem + blockDim.y * 33;
+    s1[ty * 33 + tx] = acc1;
+    s2[ty * 33 + tx] = acc2;
+    __syncthreads();
+    if (ty == 0 && d < D) {
+        float tot1 = 0.0f;
+        float tot2 = 0.0f;
+        for (int y = 0; y < blockDim.y; ++y) {
+            tot1 += s1[y * 33 + tx];
+            tot2 += s2[y * 33 + tx];
+        }
         dg_read_1[d] += tot1;
         dg_read_2[d] += tot2;
     }
 }
 
 // =========================================================================
-// 4. RMSNorm Forward & Backward (FP32 & BF16, zero float atomics)
+// 4. RMSNorm Forward & Backward (FP32 & BF16, coalesced, zero float atomics)
 // =========================================================================
 extern "C" __global__ void rmsnorm_fwd_f32(
     const float* __restrict__ x,
@@ -418,6 +440,15 @@ extern "C" __global__ void rmsnorm_fwd_f32(
     int tid = threadIdx.x;
     const float* x_row = x + (size_t)row * D;
     float* y_row = y + (size_t)row * D;
+
+    if (D <= blockDim.x) {
+        float v = (tid < D) ? x_row[tid] : 0.0f;
+        float total_sq = block_reduce_sum(v * v, smem);
+        float inv_rms = rsqrtf(total_sq / (float)D + eps);
+        if (tid == 0) inv_rms_out[row] = inv_rms;
+        if (tid < D) y_row[tid] = v * inv_rms * w[tid];
+        return;
+    }
 
     float sum_sq = 0.0f;
     for (int d = tid; d < D; d += blockDim.x) {
@@ -450,6 +481,14 @@ extern "C" __global__ void rmsnorm_bwd_dx_f32(
     float* dx_row = dx + (size_t)row * D;
     float r = inv_rms[row];
 
+    if (D <= blockDim.x) {
+        float xhat = (tid < D) ? (x_row[tid] * r) : 0.0f;
+        float gw = (tid < D) ? (dy_row[tid] * w[tid]) : 0.0f;
+        float mean_dot = block_reduce_sum(gw * xhat, smem) / (float)D;
+        if (tid < D) dx_row[tid] = r * (gw - xhat * mean_dot);
+        return;
+    }
+
     float dot = 0.0f;
     for (int d = tid; d < D; d += blockDim.x) {
         float xhat = x_row[d] * r;
@@ -471,16 +510,25 @@ extern "C" __global__ void rmsnorm_bwd_dw_f32(
     int D
 ) {
     extern __shared__ float smem[];
-    int d = blockIdx.x;
-    if (d >= D) return;
-    int tid = threadIdx.x;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int d = blockIdx.x * 32 + tx;
     float acc = 0.0f;
-    for (int row = tid; row < N; row += blockDim.x) {
-        size_t idx = (size_t)row * D + d;
-        acc += dy[idx] * x[idx] * inv_rms[row];
+    if (d < D) {
+        for (int row = ty; row < N; row += blockDim.y) {
+            size_t idx = (size_t)row * D + d;
+            acc += dy[idx] * x[idx] * inv_rms[row];
+        }
     }
-    float total = block_reduce_sum(acc, smem);
-    if (tid == 0) dw[d] += total;
+    smem[ty * 33 + tx] = acc;
+    __syncthreads();
+    if (ty == 0 && d < D) {
+        float total = 0.0f;
+        for (int y = 0; y < blockDim.y; ++y) {
+            total += smem[y * 33 + tx];
+        }
+        dw[d] += total;
+    }
 }
 
 extern "C" __global__ void rmsnorm_fwd_bf16(
@@ -553,20 +601,29 @@ extern "C" __global__ void rmsnorm_bwd_dw_bf16(
     int D
 ) {
     extern __shared__ float smem[];
-    int d = blockIdx.x;
-    if (d >= D) return;
-    int tid = threadIdx.x;
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int d = blockIdx.x * 32 + tx;
     float acc = 0.0f;
-    for (int row = tid; row < N; row += blockDim.x) {
-        size_t idx = (size_t)row * D + d;
-        acc += bf16_to_f32_rn(dy[idx]) * bf16_to_f32_rn(x[idx]) * inv_rms[row];
+    if (d < D) {
+        for (int row = ty; row < N; row += blockDim.y) {
+            size_t idx = (size_t)row * D + d;
+            acc += bf16_to_f32_rn(dy[idx]) * bf16_to_f32_rn(x[idx]) * inv_rms[row];
+        }
     }
-    float total = block_reduce_sum(acc, smem);
-    if (tid == 0) dw[d] += total;
+    smem[ty * 33 + tx] = acc;
+    __syncthreads();
+    if (ty == 0 && d < D) {
+        float total = 0.0f;
+        for (int y = 0; y < blockDim.y; ++y) {
+            total += smem[y * 33 + tx];
+        }
+        dw[d] += total;
+    }
 }
 
 // =========================================================================
-// 5. SwiGLU Forward & Backward (FP32 & BF16): y = silu(u) * v
+// 5. SwiGLU Forward & Backward (FP32 float4-vectorized & BF16): y = silu(u) * v
 // =========================================================================
 extern "C" __global__ void swiglu_fwd_f32(
     const float* __restrict__ u,
@@ -574,11 +631,26 @@ extern "C" __global__ void swiglu_fwd_f32(
     float* __restrict__ y,
     int total
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    float uv = u[i];
-    float sig = sigmoid_stable(uv);
-    y[i] = (uv * sig) * v[i];
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= total) return;
+    if (base + 3 < total && ((((size_t)u | (size_t)v | (size_t)y) & 15u) == 0u)) {
+        float4 uv = *(const float4*)(u + base);
+        float4 vv = *(const float4*)(v + base);
+        float4 yv;
+        yv.x = (uv.x * sigmoid_stable(uv.x)) * vv.x;
+        yv.y = (uv.y * sigmoid_stable(uv.y)) * vv.y;
+        yv.z = (uv.z * sigmoid_stable(uv.z)) * vv.z;
+        yv.w = (uv.w * sigmoid_stable(uv.w)) * vv.w;
+        *(float4*)(y + base) = yv;
+        return;
+    }
+    for (int k = 0; k < 4; ++k) {
+        int i = base + k;
+        if (i < total) {
+            float uv = u[i];
+            y[i] = (uv * sigmoid_stable(uv)) * v[i];
+        }
+    }
 }
 
 extern "C" __global__ void swiglu_bwd_f32(
@@ -589,16 +661,40 @@ extern "C" __global__ void swiglu_bwd_f32(
     float* __restrict__ dv,
     int total
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    float g = dy[i];
-    float uv = u[i];
-    float vv = v[i];
-    float sig = sigmoid_stable(uv);
-    float silu = uv * sig;
-    float dsilu = sig * (1.0f + uv * (1.0f - sig));
-    du[i] = g * vv * dsilu;
-    dv[i] = g * silu;
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= total) return;
+    if (base + 3 < total && ((((size_t)dy | (size_t)u | (size_t)v | (size_t)du | (size_t)dv) & 15u) == 0u)) {
+        float4 g = *(const float4*)(dy + base);
+        float4 uv = *(const float4*)(u + base);
+        float4 vv = *(const float4*)(v + base);
+        float s0 = sigmoid_stable(uv.x), s1 = sigmoid_stable(uv.y);
+        float s2 = sigmoid_stable(uv.z), s3 = sigmoid_stable(uv.w);
+        float4 duv, dvv;
+        duv.x = g.x * vv.x * (s0 * (1.0f + uv.x * (1.0f - s0)));
+        duv.y = g.y * vv.y * (s1 * (1.0f + uv.y * (1.0f - s1)));
+        duv.z = g.z * vv.z * (s2 * (1.0f + uv.z * (1.0f - s2)));
+        duv.w = g.w * vv.w * (s3 * (1.0f + uv.w * (1.0f - s3)));
+        dvv.x = g.x * (uv.x * s0);
+        dvv.y = g.y * (uv.y * s1);
+        dvv.z = g.z * (uv.z * s2);
+        dvv.w = g.w * (uv.w * s3);
+        *(float4*)(du + base) = duv;
+        *(float4*)(dv + base) = dvv;
+        return;
+    }
+    for (int k = 0; k < 4; ++k) {
+        int i = base + k;
+        if (i < total) {
+            float g = dy[i];
+            float uv = u[i];
+            float vv = v[i];
+            float sig = sigmoid_stable(uv);
+            float silu = uv * sig;
+            float dsilu = sig * (1.0f + uv * (1.0f - sig));
+            du[i] = g * vv * dsilu;
+            dv[i] = g * silu;
+        }
+    }
 }
 
 extern "C" __global__ void swiglu_fwd_bf16(

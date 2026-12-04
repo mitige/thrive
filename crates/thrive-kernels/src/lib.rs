@@ -990,11 +990,11 @@ impl KernelBank {
                 .launch(cfg_in)?;
         }
 
-        let block_p = next_pow2_capped(n, 512);
+        let ty_dim = 32u32;
         let cfg_p = LaunchConfig {
-            grid_dim: (d as u32, 1, 1),
-            block_dim: (block_p, 1, 1),
-            shared_mem_bytes: block_p * 4,
+            grid_dim: (d.div_ceil(32) as u32, 1, 1),
+            block_dim: (32, ty_dim, 1),
+            shared_mem_bytes: 2 * ty_dim * 33 * 4,
         };
         unsafe {
             env.stream
@@ -1130,11 +1130,11 @@ impl KernelBank {
                 .launch(cfg_in)?;
         }
 
-        let block_p = next_pow2_capped(n, 512);
+        let ty_dim = 32u32;
         let cfg_p = LaunchConfig {
-            grid_dim: (d as u32, 1, 1),
-            block_dim: (block_p, 1, 1),
-            shared_mem_bytes: block_p * 4,
+            grid_dim: (d.div_ceil(32) as u32, 1, 1),
+            block_dim: (32, ty_dim, 1),
+            shared_mem_bytes: 2 * ty_dim * 33 * 4,
         };
         unsafe {
             env.stream
@@ -1172,17 +1172,17 @@ impl KernelBank {
         if n == 0 || d == 0 {
             return Ok(());
         }
-        let block = next_pow2_capped(d, 512);
-        let cfg = LaunchConfig {
-            grid_dim: (n as u32, 1, 1),
-            block_dim: (block, 1, 1),
-            shared_mem_bytes: block * 4,
-        };
-        let (ni, di) = (n as i32, d as i32);
         let (xp, _gx) = x.device_ptr(&env.stream);
         let (wp, _gw) = w.device_ptr(&env.stream);
         let (yp, _gy) = y.device_ptr_mut(&env.stream);
         let (rp, _gr) = inv_rms.device_ptr_mut(&env.stream);
+        let block = next_pow2_capped(d, 512);
+        let cfg = LaunchConfig {
+            grid_dim: (n as u32, 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: block.max(32) * 4,
+        };
+        let (ni, di) = (n as i32, d as i32);
         unsafe {
             env.stream
                 .launch_builder(&self.rmsnorm_fwd_f32)
@@ -1234,7 +1234,7 @@ impl KernelBank {
         let cfg_dx = LaunchConfig {
             grid_dim: (n as u32, 1, 1),
             block_dim: (block_dx, 1, 1),
-            shared_mem_bytes: block_dx * 4,
+            shared_mem_bytes: block_dx.max(32) * 4,
         };
         unsafe {
             env.stream
@@ -1249,11 +1249,11 @@ impl KernelBank {
                 .launch(cfg_dx)?;
         }
 
-        let block_dw = next_pow2_capped(n, 512);
+        let ty_dw = 32u32;
         let cfg_dw = LaunchConfig {
-            grid_dim: (d as u32, 1, 1),
-            block_dim: (block_dw, 1, 1),
-            shared_mem_bytes: block_dw * 4,
+            grid_dim: (d.div_ceil(32) as u32, 1, 1),
+            block_dim: (32, ty_dw, 1),
+            shared_mem_bytes: ty_dw * 33 * 4,
         };
         unsafe {
             env.stream
@@ -1367,11 +1367,11 @@ impl KernelBank {
                 .launch(cfg_dx)?;
         }
 
-        let block_dw = next_pow2_capped(n, 512);
+        let ty_dw = 32u32;
         let cfg_dw = LaunchConfig {
-            grid_dim: (d as u32, 1, 1),
-            block_dim: (block_dw, 1, 1),
-            shared_mem_bytes: block_dw * 4,
+            grid_dim: (d.div_ceil(32) as u32, 1, 1),
+            block_dim: (32, ty_dw, 1),
+            shared_mem_bytes: ty_dw * 33 * 4,
         };
         unsafe {
             env.stream
@@ -1401,7 +1401,7 @@ impl KernelBank {
         }
         let block = 256u32;
         let cfg = LaunchConfig {
-            grid_dim: (grid_1d(total, block), 1, 1),
+            grid_dim: (grid_1d(total.div_ceil(4), block), 1, 1),
             block_dim: (block, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -1444,7 +1444,7 @@ impl KernelBank {
         }
         let block = 256u32;
         let cfg = LaunchConfig {
-            grid_dim: (grid_1d(total, block), 1, 1),
+            grid_dim: (grid_1d(total.div_ceil(4), block), 1, 1),
             block_dim: (block, 1, 1),
             shared_mem_bytes: 0,
         };

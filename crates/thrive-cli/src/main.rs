@@ -156,6 +156,8 @@ enum Command {
         caps_t_coef: f32,
         #[arg(long, default_value_t = 0.0)]
         bc_prior_start: f32,
+        #[arg(long, default_value_t = 0.0)]
+        ks_teacher_start: f32,
         #[arg(long, default_value_t = 0)]
         critic_warmup_iters: usize,
         #[arg(long, default_value_t = 2)]
@@ -314,6 +316,7 @@ fn main() -> Result<()> {
             ent_coef,
             caps_t_coef,
             bc_prior_start,
+            ks_teacher_start,
             critic_warmup_iters,
             k_rollout,
             k_train,
@@ -341,6 +344,7 @@ fn main() -> Result<()> {
             ent_coef,
             caps_t_coef,
             bc_prior_start,
+            ks_teacher_start,
             critic_warmup_iters,
             k_rollout,
             k_train,

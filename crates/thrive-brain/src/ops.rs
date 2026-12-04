@@ -798,6 +798,118 @@ extern "C" __global__ void fused_rmsnorm_resid_mask_f32(
     float inv_rms = rsqrtf(ss * (1.0f / 256.0f) + eps);
     h_out[idx] = x_resid[idx] + resid_scale * (v * inv_rms * wn_post[d]);
 }
+
+// Training variant: Fused RMSNorm + token mask + f32->bf16 + inv_rms output
+extern "C" __global__ void fused_rmsnorm_mask_to_bf16_train(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const unsigned int* __restrict__ valid_mask,
+    unsigned short* __restrict__ y_bf16,
+    float* __restrict__ inv_rms_out,
+    int rows,
+    float eps
+) {
+    int row = blockIdx.x;
+    int d = threadIdx.x;
+    if (row >= rows || d >= 256) return;
+    size_t idx = (size_t)row * 256 + d;
+    if (valid_mask[row] == 0u) {
+        y_bf16[idx] = 0u;
+        if (d == 0) inv_rms_out[row] = 0.0f;
+        return;
+    }
+    float v = x[idx];
+    float ss = block_reduce_sum_256_fast(v * v);
+    float inv_rms = rsqrtf(ss * (1.0f / 256.0f) + eps);
+    if (d == 0) inv_rms_out[row] = inv_rms;
+    y_bf16[idx] = f32_to_bf16_rn(v * inv_rms * w[d]);
+}
+
+// Training variant: Fused Post-Attn RMSNorm + Residual + Mask + Pre-FFN RMSNorm + f32->bf16 + both inv_rms outputs
+extern "C" __global__ void fused_attn_post_to_ffn_in_train(
+    const float* __restrict__ x_resid,
+    const float* __restrict__ raw_attn_o,
+    const float* __restrict__ wn_post,
+    const float* __restrict__ wn_ffn_in,
+    const unsigned int* __restrict__ valid_mask,
+    float* __restrict__ h_mid_out,
+    unsigned short* __restrict__ ffn_in_bf16,
+    float* __restrict__ inv_rms1_out,
+    float* __restrict__ inv_rms2_out,
+    int rows,
+    float resid_scale,
+    float eps
+) {
+    int row = blockIdx.x;
+    int d = threadIdx.x;
+    if (row >= rows || d >= 256) return;
+    size_t idx = (size_t)row * 256 + d;
+    if (valid_mask[row] == 0u) {
+        h_mid_out[idx] = 0.0f;
+        ffn_in_bf16[idx] = 0u;
+        if (d == 0) {
+            inv_rms1_out[row] = 0.0f;
+            inv_rms2_out[row] = 0.0f;
+        }
+        return;
+    }
+    float q = raw_attn_o[idx];
+    float ss1 = block_reduce_sum_256_fast(q * q);
+    float inv_rms1 = rsqrtf(ss1 * (1.0f / 256.0f) + eps);
+    float hm = x_resid[idx] + resid_scale * (q * inv_rms1 * wn_post[d]);
+    h_mid_out[idx] = hm;
+    float ss2 = block_reduce_sum_256_fast(hm * hm);
+    float inv_rms2 = rsqrtf(ss2 * (1.0f / 256.0f) + eps);
+    if (d == 0) {
+        inv_rms1_out[row] = inv_rms1;
+        inv_rms2_out[row] = inv_rms2;
+    }
+    ffn_in_bf16[idx] = f32_to_bf16_rn(hm * inv_rms2 * wn_ffn_in[d]);
+}
+
+// Training variant: Fused Post-FFN RMSNorm + Scaled Residual + Token Mask + inv_rms output
+extern "C" __global__ void fused_rmsnorm_resid_mask_train(
+    const float* __restrict__ x_resid,
+    const float* __restrict__ raw_out,
+    const float* __restrict__ wn_post,
+    const unsigned int* __restrict__ valid_mask,
+    float* __restrict__ h_out,
+    float* __restrict__ inv_rms_out,
+    int rows,
+    float resid_scale,
+    float eps
+) {
+    int row = blockIdx.x;
+    int d = threadIdx.x;
+    if (row >= rows || d >= 256) return;
+    size_t idx = (size_t)row * 256 + d;
+    if (valid_mask[row] == 0u) {
+        h_out[idx] = 0.0f;
+        if (d == 0) inv_rms_out[row] = 0.0f;
+        return;
+    }
+    float v = raw_out[idx];
+    float ss = block_reduce_sum_256_fast(v * v);
+    float inv_rms = rsqrtf(ss * (1.0f / 256.0f) + eps);
+    if (d == 0) inv_rms_out[row] = inv_rms;
+    h_out[idx] = x_resid[idx] + resid_scale * (v * inv_rms * wn_post[d]);
+}
+
+// Fused residual add + token mask (collapses add_residual_scaled + apply_token_mask in backward!)
+extern "C" __global__ void fused_add_resid_mask_f32(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    const unsigned int* __restrict__ valid_mask,
+    float* __restrict__ out,
+    int total_tokens,
+    int D
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)total_tokens * D;
+    if (idx >= total) return;
+    int tok = (int)(idx / D);
+    out[idx] = (valid_mask[tok] != 0u) ? (a[idx] + b[idx]) : 0.0f;
+}
 "#;
 
 #[inline]
@@ -847,6 +959,10 @@ pub struct BrainOps {
     fused_rmsnorm_mask_to_bf16: CudaFunction,
     fused_attn_post_to_ffn_in: CudaFunction,
     fused_rmsnorm_resid_mask_f32: CudaFunction,
+    fused_rmsnorm_mask_to_bf16_train: CudaFunction,
+    fused_attn_post_to_ffn_in_train: CudaFunction,
+    fused_rmsnorm_resid_mask_train: CudaFunction,
+    fused_add_resid_mask_f32: CudaFunction,
 }
 
 impl BrainOps {
@@ -885,6 +1001,10 @@ impl BrainOps {
             fused_rmsnorm_mask_to_bf16: m.load_function("fused_rmsnorm_mask_to_bf16")?,
             fused_attn_post_to_ffn_in: m.load_function("fused_attn_post_to_ffn_in")?,
             fused_rmsnorm_resid_mask_f32: m.load_function("fused_rmsnorm_resid_mask_f32")?,
+            fused_rmsnorm_mask_to_bf16_train: m.load_function("fused_rmsnorm_mask_to_bf16_train")?,
+            fused_attn_post_to_ffn_in_train: m.load_function("fused_attn_post_to_ffn_in_train")?,
+            fused_rmsnorm_resid_mask_train: m.load_function("fused_rmsnorm_resid_mask_train")?,
+            fused_add_resid_mask_f32: m.load_function("fused_add_resid_mask_f32")?,
         })
     }
 
@@ -2190,6 +2310,217 @@ impl BrainOps {
                 .arg(&ri)
                 .arg(&resid_scale)
                 .arg(&eps)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_rmsnorm_mask_to_bf16_train<
+        X: DevicePtr<f32>,
+        W: DevicePtr<f32>,
+        M: DevicePtr<u32>,
+        Y: DevicePtrMut<bf16>,
+        R: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        x: &X,
+        w: &W,
+        valid_mask: &M,
+        y_bf16: &mut Y,
+        inv_rms_out: &mut R,
+        rows: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let ri = rows as i32;
+        let (xp, _gx) = x.device_ptr(&env.stream);
+        let (wp, _gw) = w.device_ptr(&env.stream);
+        let (mp, _gm) = valid_mask.device_ptr(&env.stream);
+        let (yp, _gy) = y_bf16.device_ptr_mut(&env.stream);
+        let (rp, _gr) = inv_rms_out.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.fused_rmsnorm_mask_to_bf16_train)
+                .arg(&xp)
+                .arg(&wp)
+                .arg(&mp)
+                .arg(&yp)
+                .arg(&rp)
+                .arg(&ri)
+                .arg(&eps)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_attn_post_to_ffn_in_train<
+        XR: DevicePtr<f32>,
+        RO: DevicePtr<f32>,
+        W1: DevicePtr<f32>,
+        W2: DevicePtr<f32>,
+        M: DevicePtr<u32>,
+        HM: DevicePtrMut<f32>,
+        FI: DevicePtrMut<bf16>,
+        R1: DevicePtrMut<f32>,
+        R2: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        x_resid: &XR,
+        raw_attn_o: &RO,
+        wn_post: &W1,
+        wn_ffn_in: &W2,
+        valid_mask: &M,
+        h_mid_out: &mut HM,
+        ffn_in_bf16: &mut FI,
+        inv_rms1_out: &mut R1,
+        inv_rms2_out: &mut R2,
+        rows: usize,
+        resid_scale: f32,
+        eps: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let ri = rows as i32;
+        let (xrp, _gxr) = x_resid.device_ptr(&env.stream);
+        let (rop, _gro) = raw_attn_o.device_ptr(&env.stream);
+        let (w1p, _gw1) = wn_post.device_ptr(&env.stream);
+        let (w2p, _gw2) = wn_ffn_in.device_ptr(&env.stream);
+        let (mp, _gm) = valid_mask.device_ptr(&env.stream);
+        let (hmp, _ghm) = h_mid_out.device_ptr_mut(&env.stream);
+        let (fip, _gfi) = ffn_in_bf16.device_ptr_mut(&env.stream);
+        let (r1p, _gr1) = inv_rms1_out.device_ptr_mut(&env.stream);
+        let (r2p, _gr2) = inv_rms2_out.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.fused_attn_post_to_ffn_in_train)
+                .arg(&xrp)
+                .arg(&rop)
+                .arg(&w1p)
+                .arg(&w2p)
+                .arg(&mp)
+                .arg(&hmp)
+                .arg(&fip)
+                .arg(&r1p)
+                .arg(&r2p)
+                .arg(&ri)
+                .arg(&resid_scale)
+                .arg(&eps)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_rmsnorm_resid_mask_train<
+        XR: DevicePtr<f32>,
+        RO: DevicePtr<f32>,
+        W: DevicePtr<f32>,
+        M: DevicePtr<u32>,
+        HO: DevicePtrMut<f32>,
+        R: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        x_resid: &XR,
+        raw_out: &RO,
+        wn_post: &W,
+        valid_mask: &M,
+        h_out: &mut HO,
+        inv_rms_out: &mut R,
+        rows: usize,
+        resid_scale: f32,
+        eps: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let ri = rows as i32;
+        let (xrp, _gxr) = x_resid.device_ptr(&env.stream);
+        let (rop, _gro) = raw_out.device_ptr(&env.stream);
+        let (wp, _gw) = wn_post.device_ptr(&env.stream);
+        let (mp, _gm) = valid_mask.device_ptr(&env.stream);
+        let (hop, _gho) = h_out.device_ptr_mut(&env.stream);
+        let (rp, _gr) = inv_rms_out.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.fused_rmsnorm_resid_mask_train)
+                .arg(&xrp)
+                .arg(&rop)
+                .arg(&wp)
+                .arg(&mp)
+                .arg(&hop)
+                .arg(&rp)
+                .arg(&ri)
+                .arg(&resid_scale)
+                .arg(&eps)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_add_resid_mask_f32<
+        A: DevicePtr<f32>,
+        B: DevicePtr<f32>,
+        M: DevicePtr<u32>,
+        O: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        a: &A,
+        b: &B,
+        valid_mask: &M,
+        out: &mut O,
+        total_tokens: usize,
+        d: usize,
+    ) -> Result<()> {
+        let total = total_tokens * d;
+        if total == 0 {
+            return Ok(());
+        }
+        let block = 256u32;
+        let cfg = LaunchConfig {
+            grid_dim: (grid_1d(total, block), 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let ti = total_tokens as i32;
+        let di = d as i32;
+        let (ap, _ga) = a.device_ptr(&env.stream);
+        let (bp, _gb) = b.device_ptr(&env.stream);
+        let (mp, _gm) = valid_mask.device_ptr(&env.stream);
+        let (op, _go) = out.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.fused_add_resid_mask_f32)
+                .arg(&ap)
+                .arg(&bp)
+                .arg(&mp)
+                .arg(&op)
+                .arg(&ti)
+                .arg(&di)
                 .launch(cfg)?;
         }
         Ok(())
