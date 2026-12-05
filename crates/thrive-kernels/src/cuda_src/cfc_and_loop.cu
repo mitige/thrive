@@ -533,6 +533,58 @@ extern "C" __global__ void rmsnorm_bwd_dw_f32(
     }
 }
 
+// Fused RMSNorm backward: one pass over dy/x computes BOTH dx (per-row) and a per-block
+// partial sum of dw (per-column), so dy and x are read once instead of twice (the separate
+// dx and dw kernels each re-read them). A tiny second kernel reduces the partials into dw.
+// dx uses the identical per-row math and block reduction as rmsnorm_bwd_dx_f32 (bit-equal);
+// dw is a deterministic fixed-order sum (row tiles, then blocks) with no atomics.
+// blockDim.x = next_pow2(D) (>= D), gridDim.x = ceil(N / rpb), smem = blockDim.x floats.
+extern "C" __global__ void rmsnorm_bwd_fused_f32(
+    const float* __restrict__ dy,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ inv_rms,
+    float* __restrict__ dx,
+    float* __restrict__ dw_partial,
+    int N,
+    int D,
+    int rpb
+) {
+    extern __shared__ float smem[];
+    int tid = threadIdx.x;
+    int row0 = blockIdx.x * rpb;
+    if (row0 >= N) return;
+    int row_end = min(row0 + rpb, N);
+    float wv = (tid < D) ? w[tid] : 0.0f;
+    float dw_acc = 0.0f;
+    for (int r = row0; r < row_end; ++r) {
+        float ir = inv_rms[r];
+        float dyv = (tid < D) ? dy[(size_t)r * D + tid] : 0.0f;
+        float xv = (tid < D) ? x[(size_t)r * D + tid] : 0.0f;
+        float gw = dyv * wv;
+        float xhat = xv * ir;
+        float mean_dot = block_reduce_sum(gw * xhat, smem) / (float)D;
+        if (tid < D) dx[(size_t)r * D + tid] = ir * (gw - xhat * mean_dot);
+        dw_acc += dyv * xv * ir;
+        __syncthreads(); // all reads of smem[0] done before the next row's reduce overwrites it
+    }
+    if (tid < D) dw_partial[(size_t)blockIdx.x * D + tid] = dw_acc;
+}
+
+// dw[col] += sum_j dw_partial[j, col]. gridDim.x = ceil(D/256), blockDim.x = 256.
+extern "C" __global__ void rmsnorm_dw_reduce_f32(
+    const float* __restrict__ dw_partial,
+    float* __restrict__ dw,
+    int n_blocks,
+    int D
+) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= D) return;
+    float acc = 0.0f;
+    for (int j = 0; j < n_blocks; ++j) acc += dw_partial[(size_t)j * D + col];
+    dw[col] += acc;
+}
+
 extern "C" __global__ void rmsnorm_fwd_bf16(
     const unsigned short* __restrict__ x,
     const float* __restrict__ w,

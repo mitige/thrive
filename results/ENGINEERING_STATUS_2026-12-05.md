@@ -272,3 +272,26 @@ The trunk reads only the ego token (token 0) of its final block: `h_ego = H_out[
 ### 4. Training-run state
 - v9 (pid 909764) was stopped by me at iter 276 (102.92M ev): offline `eval-vs` 128×120s against its own start `anchor_s3_v8_i0060` showed **regression** — i0100 53.1%, i0020 44.9%, i0060 43.4%, i0160 29.7%, i0200 35.9%; in-run hist-S3 blocks fell to 25.0% / 15.6%. The head-to-head PBT/EGGROLL gates (commit 5718509) are firing correctly (EGGROLL accepted=false at 51.6%/54.7% with CI crossing 50%; PBT keeps current weights), but the policy itself is drifting down. **Lineage head remains `anchor_s3_v8_i0060.thrv` (73.73M ev, sha 29d89d1e).** v9's rolling i0200–i0260 are regression evidence, not promoted.
 - No long training run relaunched this round: the user's RocketLeague.exe is on the GPU (99% util). Next action when it frees: relaunch S3 from `anchor_s3_v8_i0060` with the faster binary (cross-attention default), long uninterrupted, judge by offline `eval-vs` ≥128 games.
+
+## Session "lead" — goal round 10 (written 00:0x): fused RMSNorm backward + reconciliation correction
+
+### 1. Fused RMSNorm backward (the elementwise lever from the round-9 op breakdown)
+The op breakdown showed elementwise ≈44% of trunk time, dominated by `rmsnorm_bwd` (4 calls/block). The separate `dx` and `dw` kernels each re-read `dy` and `x`. Fused them into one pass: `rmsnorm_bwd_fused_f32` computes `dx` per row (identical math + block reduction → **bit-equal** to the separate dx kernel) AND a per-block partial `dw` sum; a tiny `rmsnorm_dw_reduce_f32` reduces the partials into `dw`. `dy`/`x` read once instead of twice. No atomics, deterministic fixed-order sum.
+- `thrive-kernels`: the two kernels in `cfc_and_loop.cu`; `KernelBank::rmsnorm_bwd_fused` (same signature as `rmsnorm_bwd`) with a persistent scratch (`Mutex<Option<CudaSlice>>`, grown on demand, reused → zero per-minibatch alloc after warmup); `set_rmsnorm_fused_rpb` (default 32, fastest of 16/32/64 measured); `set_rmsnorm_use_fused` runtime switch (delegates to the separate kernels when false) for in-process A/B.
+- `thrive-brain`: all 13 `rmsnorm_bwd` calls in the BF16 hot path (`train_scratch.rs`) swapped to fused. The strict-FP32 path (`backward.rs`) and gradcheck keep the separate kernels as an independent reference.
+
+### 2. Verification (RTX 3060, `-D warnings`, release)
+- `test_rmsnorm_bwd_fused_matches_separate_dx_dw` (n=1/64/384/1000/12288, d=256, masked rows): **dx bit-equal** to the separate kernel; dw l2_rel ≤1.9e-7 (max_rel ≤2.07e-4 on near-zero columns, within the KS-4 1e-3 bound); bit-exact deterministic across runs; masked-row dx exactly 0. PASS.
+- KS-4 full-BPTT FD 20/20 worst 7.03e-4; KS-5 mirror 0.000e0; brain parity cross-vs-self grad cos 0.9999986; vs strict-FP32 reference x-attn BF16 cos 0.999980 ≥ self-attn BF16 0.999979. Suites: cuda 2, kernels 8, evo 5, brain 6 (+3 ignored benches); `cargo check --release --workspace` clean.
+
+### 3. Throughput — and why the e2e A/B is not the reliable metric here
+- **Component** (interleaved best-of-9, 12288 rows): `rmsnorm_bwd` separate(16×64 tile) 0.2728 ms → fused rpb32 **0.1716 ms = 1.59×** (rpb16 0.1891, rpb64 0.2081).
+- **Full-model** (interleaved best-of-15, mb=384 K=2, fwd+bwd, same process, `bench_rmsnorm_fused_vs_separate_fullmodel`): separate 67.41 ms → fused **65.26 ms = 1.033×** (min 55.73 → 54.00). The fused op saves ~2.15 ms/minibatch ≈ 3.2% of the full training step (the round-9 "6.6%" was of the trunk-only subset, not the full step).
+- **e2e `gpu-train` A/B is unreliable on this shared desktop GPU**: separate-process cells drift ±10–20% with desktop-app load (vesktop/electron/zed render continuously) and boost-clock variance (1995/2160 MHz). This round's old-vs-new cells came out ≈equal (u 32.6–35.7 s), contradicting last round's cleaner cross-only cells (u≈28.9 s); the absolute drift between sessions swamps the 3.3% fused increment. The **interleaved same-process benches** (cross coda 1.119×, fused rmsnorm 1.033×) are the trustworthy relative measures. No thermal/power slowdown was active during the runs.
+
+### 4. Correction to the round-9 "not fully reconciled" note
+Round 9 flagged that the e2e cross-vs-self gain (1.19×) exceeded the isolated block gain (1.12×). Resolved: at B=512/T=64/mb=384, S3 `sp_both`=358 arenas (70%), curriculum mix (7×2v2+2×1v1+1×3v3 per 10) → b_agents≈1653, transitions≈105792, **~516 PPO minibatches + ~528 critic-refinement head-only steps per iter**. micro per-minibatch ×516 + refinement ≈ e2e u; the expected cross/self ratio ≈1.11 matches the micro 1.119×. The measured e2e 1.188× was inflated by variance in the self cell (u 33.2–35.8 s). The gap was measurement variance, not a real discrepancy.
+
+### 5. State
+- Lineage head unchanged: `anchor_s3_v8_i0060.thrv` (73.73M ev, sha 29d89d1e). No long training run launched (user's game was active mid-round; closed later). Agent still ~1000 Elo / 0% vs pluto — pro-beating objective NOT achieved, goal stays active.
+- Remaining levers (round-9 op breakdown, now GEMM 49% / elementwise 36% / LoRA 12% / attn 3% of trunk): bf16 residual stream (big, accuracy-risky), LoRA GEMM merge, swiglu vectorization (modest). Next throughput work should be judged by interleaved same-process benches, not separate-process e2e.

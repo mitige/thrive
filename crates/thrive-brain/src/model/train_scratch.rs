@@ -471,7 +471,7 @@ impl GpuBrain {
             let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
             let mut dwn4 = self.params.grad_f32.slice_mut(blk.norm_ffn_out.range());
             if (resid_scale - 1.0).abs() < 1e-6 {
-                kernels.rmsnorm_bwd(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &wk.dy,
                     &slot.ffn_down,
@@ -486,7 +486,7 @@ impl GpuBrain {
                 env.stream
                     .memcpy_dtod(&wk.dy.slice(0..td), &mut wk.tmp2_f32.slice_mut(0..td))?;
                 self.ops.scale_inplace_f32(env, &mut wk.tmp2_f32, resid_scale, td)?;
-                kernels.rmsnorm_bwd(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &wk.tmp2_f32,
                     &slot.ffn_down,
@@ -537,7 +537,7 @@ impl GpuBrain {
         {
             let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
             let mut dwn3 = self.params.grad_f32.slice_mut(blk.norm_ffn_in.range());
-            kernels.rmsnorm_bwd(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.tmp1_f32,
                 &slot.h_mid,
@@ -556,7 +556,7 @@ impl GpuBrain {
             let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
             let mut dwn2 = self.params.grad_f32.slice_mut(blk.norm_attn_out.range());
             if (resid_scale - 1.0).abs() < 1e-6 {
-                kernels.rmsnorm_bwd(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &wk.dh_mid,
                     &slot.o_proj,
@@ -571,7 +571,7 @@ impl GpuBrain {
                 env.stream
                     .memcpy_dtod(&wk.dh_mid.slice(0..td), &mut wk.tmp2_f32.slice_mut(0..td))?;
                 self.ops.scale_inplace_f32(env, &mut wk.tmp2_f32, resid_scale, td)?;
-                kernels.rmsnorm_bwd(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &wk.tmp2_f32,
                     &slot.o_proj,
@@ -673,7 +673,7 @@ impl GpuBrain {
         {
             let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
             let mut dwn1 = self.params.grad_f32.slice_mut(blk.norm_attn_in.range());
-            kernels.rmsnorm_bwd(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.tmp1_f32,
                 &slot.x_in,
@@ -845,7 +845,7 @@ impl GpuBrain {
         {
             let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
             let mut dcn = self.params.grad_f32.slice_mut(layout.coda_final_norm.range());
-            kernels.rmsnorm_bwd(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &sc.dh_loop_b,
                 &sc.h_coda_pre_norm,
@@ -863,7 +863,7 @@ impl GpuBrain {
         {
             let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
             let mut dwn4 = self.params.grad_f32.slice_mut(blk.norm_ffn_out.range());
-            kernels.rmsnorm_bwd(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.dy,
                 &slot.ffn_down,
@@ -913,7 +913,7 @@ impl GpuBrain {
         {
             let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
             let mut dwn3 = self.params.grad_f32.slice_mut(blk.norm_ffn_in.range());
-            kernels.rmsnorm_bwd(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.tmp1_f32,
                 &slot.h_mid,
@@ -931,7 +931,7 @@ impl GpuBrain {
         {
             let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
             let mut dwn2 = self.params.grad_f32.slice_mut(blk.norm_attn_out.range());
-            kernels.rmsnorm_bwd(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.dh_mid,
                 &slot.o_proj,
@@ -1000,7 +1000,7 @@ impl GpuBrain {
         {
             let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
             let mut dwn1 = self.params.grad_f32.slice_mut(blk.norm_attn_in.range());
-            kernels.rmsnorm_bwd(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.tmp1_f32,
                 &slot.x_in,
@@ -1404,7 +1404,7 @@ impl GpuBrain {
             {
                 let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
                 let mut dcn = self.params.grad_f32.slice_mut(layout.coda_final_norm.range());
-                kernels.rmsnorm_bwd(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &sc.dh_loop_a,
                     &sc.h_coda_pre_norm,
@@ -1461,7 +1461,7 @@ impl GpuBrain {
             {
                 let gn = self.params.w_f32.slice(layout.glm_norm.range());
                 let mut dgn = self.params.grad_f32.slice_mut(layout.glm_norm.range());
-                kernels.rmsnorm_bwd(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &sc.wk.tmp1_f32,
                     &pass.h_raw,

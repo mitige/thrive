@@ -1806,4 +1806,52 @@ mod tests {
             assert!(bwd_tflops > 2.0, "unexpectedly low Entity FA-2 bwd TFLOPS: {bwd_tflops:.2}");
         }
     }
+    #[test]
+    fn test_rmsnorm_bwd_fused_matches_separate_dx_dw() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 CUDA init");
+        let bank = KernelBank::new(&env).expect("KernelBank init");
+        for &(n, d) in &[(12288usize, 256usize), (384, 256), (1000, 256), (64, 256), (1, 256)] {
+            let dy = to_f32(&det_vec(n * d, 31001, 0.5));
+            let x = to_f32(&det_vec(n * d, 31002, 0.5));
+            let w = to_f32(&det_vec(d, 31003, 0.5));
+            let mut inv_rms = to_f32(&det_vec(n, 31004, 0.5));
+            for r in (0..n).step_by(7) {
+                inv_rms[r] = 0.0; // masked rows: dx and dw contribution must be exactly 0
+            }
+            let dw_init = to_f32(&det_vec(d, 31005, 0.1));
+            let dy_d = env.stream.clone_htod(&dy).unwrap();
+            let x_d = env.stream.clone_htod(&x).unwrap();
+            let w_d = env.stream.clone_htod(&w).unwrap();
+            let ir_d = env.stream.clone_htod(&inv_rms).unwrap();
+            let mut dx_old = env.alloc_f32(n * d).unwrap();
+            let mut dw_old = env.stream.clone_htod(&dw_init).unwrap();
+            let mut dx_new = env.alloc_f32(n * d).unwrap();
+            let mut dw_new = env.stream.clone_htod(&dw_init).unwrap();
+            bank.rmsnorm_bwd(&env, &dy_d, &x_d, &w_d, &ir_d, &mut dx_old, &mut dw_old, n, d).unwrap();
+            bank.rmsnorm_bwd_fused(&env, &dy_d, &x_d, &w_d, &ir_d, &mut dx_new, &mut dw_new, n, d).unwrap();
+            env.sync().unwrap();
+            let dxo = env.stream.clone_dtoh(&dx_old).unwrap();
+            let dxn = env.stream.clone_dtoh(&dx_new).unwrap();
+            let dwo = env.stream.clone_dtoh(&dw_old).unwrap();
+            let dwn = env.stream.clone_dtoh(&dw_new).unwrap();
+            assert!(
+                dxo.iter().map(|v| v.to_bits()).eq(dxn.iter().map(|v| v.to_bits())),
+                "fused dx not bit-equal to separate dx at n={n}"
+            );
+            let dwo64: Vec<f64> = dwo.iter().map(|&v| v as f64).collect();
+            let (max_rel, l2_rel) = compare_rel(&dwn, &dwo64);
+            assert!(max_rel < 1e-3 && l2_rel < 1e-5, "fused dw mismatch at n={n}: max_rel={max_rel:.3e} l2={l2_rel:.3e}");
+            for r in (0..n).step_by(7) {
+                assert!(dxn[r * d..(r + 1) * d].iter().all(|&v| v == 0.0), "masked-row dx nonzero");
+            }
+            let mut dx2 = env.alloc_f32(n * d).unwrap();
+            let mut dw2 = env.stream.clone_htod(&dw_init).unwrap();
+            bank.rmsnorm_bwd_fused(&env, &dy_d, &x_d, &w_d, &ir_d, &mut dx2, &mut dw2, n, d).unwrap();
+            env.sync().unwrap();
+            assert!(dxn.iter().map(|v| v.to_bits()).eq(env.stream.clone_dtoh(&dx2).unwrap().iter().map(|v| v.to_bits())));
+            assert!(dwn.iter().map(|v| v.to_bits()).eq(env.stream.clone_dtoh(&dw2).unwrap().iter().map(|v| v.to_bits())));
+            println!("[rmsnorm fused vs separate n={n} d={d}] dx bit-equal | dw max_rel={max_rel:.3e} l2_rel={l2_rel:.3e} | deterministic");
+        }
+    }
+
 }

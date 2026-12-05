@@ -95,6 +95,16 @@ pub struct KernelBank {
     rmsnorm_fwd_f32: CudaFunction,
     rmsnorm_bwd_dx_f32: CudaFunction,
     rmsnorm_bwd_dw_f32: CudaFunction,
+    rmsnorm_bwd_fused_f32: CudaFunction,
+    rmsnorm_dw_reduce_f32: CudaFunction,
+    /// Persistent scratch for the fused RMSNorm backward dw partials, `[ceil(n/rpb), d]`.
+    /// Grown on demand, reused across calls (zero per-minibatch allocation after warmup).
+    rmsnorm_fused_scratch: std::sync::Mutex<Option<CudaSlice<f32>>>,
+    /// Rows per block of the fused RMSNorm backward (see [`KernelBank::set_rmsnorm_fused_rpb`]).
+    rmsnorm_fused_rpb: std::sync::atomic::AtomicU32,
+    /// When false, [`KernelBank::rmsnorm_bwd_fused`] delegates to the separate dx+dw kernels.
+    /// Lets a benchmark A/B the fused path against the separate one in the same process.
+    rmsnorm_use_fused: std::sync::atomic::AtomicBool,
     rmsnorm_fwd_bf16: CudaFunction,
     rmsnorm_bwd_dx_bf16: CudaFunction,
     rmsnorm_bwd_dw_bf16: CudaFunction,
@@ -186,6 +196,11 @@ impl KernelBank {
             rmsnorm_fwd_f32: m_cfc.load_function("rmsnorm_fwd_f32")?,
             rmsnorm_bwd_dx_f32: m_cfc.load_function("rmsnorm_bwd_dx_f32")?,
             rmsnorm_bwd_dw_f32: m_cfc.load_function("rmsnorm_bwd_dw_f32")?,
+            rmsnorm_bwd_fused_f32: m_cfc.load_function("rmsnorm_bwd_fused_f32")?,
+            rmsnorm_dw_reduce_f32: m_cfc.load_function("rmsnorm_dw_reduce_f32")?,
+            rmsnorm_fused_scratch: std::sync::Mutex::new(None),
+            rmsnorm_fused_rpb: std::sync::atomic::AtomicU32::new(32),
+            rmsnorm_use_fused: std::sync::atomic::AtomicBool::new(true),
             rmsnorm_fwd_bf16: m_cfc.load_function("rmsnorm_fwd_bf16")?,
             rmsnorm_bwd_dx_bf16: m_cfc.load_function("rmsnorm_bwd_dx_bf16")?,
             rmsnorm_bwd_dw_bf16: m_cfc.load_function("rmsnorm_bwd_dw_bf16")?,
@@ -1367,6 +1382,111 @@ impl KernelBank {
         );
         self.rmsnorm_dw_tile
             .store((columns << 16) | lanes, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Toggle whether [`Self::rmsnorm_bwd_fused`] uses the fused kernel or delegates to the
+    /// separate dx+dw kernels. For in-process A/B benchmarks; default true.
+    pub fn set_rmsnorm_use_fused(&self, use_fused: bool) {
+        self.rmsnorm_use_fused.store(use_fused, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Rows per block of the fused RMSNorm backward ([`Self::rmsnorm_bwd_fused`]). The result is
+    /// a deterministic fixed-order sum for any value; only speed (and float rounding) depends on it.
+    pub fn set_rmsnorm_fused_rpb(&self, rpb: u32) -> Result<()> {
+        ensure!(rpb >= 1 && rpb <= 1024, "invalid fused RMSNorm rows-per-block {rpb}");
+        self.rmsnorm_fused_rpb.store(rpb, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Fused `RMSNorm` backward: same signature and semantics as [`Self::rmsnorm_bwd`]
+    /// (`dx` overwritten, `dw` accumulated), but reads `dy`/`x` once and computes both gradients
+    /// in a single pass plus a tiny partial-reduction kernel. `dx` is bit-equal to the separate
+    /// `dx` kernel; `dw` differs only in float summation order. Requires `d <= 1024`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_bwd_fused<
+        DY: DevicePtr<f32>,
+        X: DevicePtr<f32>,
+        W: DevicePtr<f32>,
+        R: DevicePtr<f32>,
+        DX: DevicePtrMut<f32>,
+        DW: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        dy: &DY,
+        x: &X,
+        w: &W,
+        inv_rms: &R,
+        dx: &mut DX,
+        dw: &mut DW,
+        n: usize,
+        d: usize,
+    ) -> Result<()> {
+        if n == 0 || d == 0 {
+            return Ok(());
+        }
+        if !self.rmsnorm_use_fused.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.rmsnorm_bwd(env, dy, x, w, inv_rms, dx, dw, n, d);
+        }
+        ensure!(d <= 1024, "rmsnorm_bwd_fused: d={d} exceeds 1024");
+        let rpb = self.rmsnorm_fused_rpb.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let n_blocks = n.div_ceil(rpb);
+        let needed = n_blocks * d;
+        let mut guard = self.rmsnorm_fused_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let grow = match guard.as_ref() {
+            Some(buf) => buf.len() < needed,
+            None => true,
+        };
+        if grow {
+            *guard = Some(env.alloc_f32(needed)?);
+        }
+        let partial = guard.as_ref().unwrap();
+        let partial_view = partial.slice(0..needed);
+
+        let (ni, di, rpbi) = (n as i32, d as i32, rpb as i32);
+        let (dyp, _gdy) = dy.device_ptr(&env.stream);
+        let (xp, _gx) = x.device_ptr(&env.stream);
+        let (wp, _gw) = w.device_ptr(&env.stream);
+        let (rp, _gr) = inv_rms.device_ptr(&env.stream);
+        let (dxp, _gdx) = dx.device_ptr_mut(&env.stream);
+        let (pp, _gp) = partial_view.device_ptr(&env.stream);
+        let block_a = next_pow2_capped(d, 1024);
+        let cfg_a = LaunchConfig {
+            grid_dim: (n_blocks as u32, 1, 1),
+            block_dim: (block_a, 1, 1),
+            shared_mem_bytes: block_a.max(32) * 4,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.rmsnorm_bwd_fused_f32)
+                .arg(&dyp)
+                .arg(&xp)
+                .arg(&wp)
+                .arg(&rp)
+                .arg(&dxp)
+                .arg(&pp)
+                .arg(&ni)
+                .arg(&di)
+                .arg(&rpbi)
+                .launch(cfg_a)?;
+        }
+        let (dwp, _gdw) = dw.device_ptr_mut(&env.stream);
+        let nbi = n_blocks as i32;
+        let cfg_b = LaunchConfig {
+            grid_dim: (d.div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.rmsnorm_dw_reduce_f32)
+                .arg(&pp)
+                .arg(&dwp)
+                .arg(&nbi)
+                .arg(&di)
+                .launch(cfg_b)?;
+        }
         Ok(())
     }
 

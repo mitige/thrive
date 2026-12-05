@@ -866,7 +866,7 @@ mod tests {
         time_op!("elem", "fwd rmsnorm+resid+mask", 1, 0, ops.fused_rmsnorm_resid_mask_train(&env, &x_f, &x2_f, &wn, &mask, &mut y_f, &mut inv_rms, rows, 1.0, RMS_EPS).unwrap());
         time_op!("elem", "bwd memcpy dy", 1, 0, env.stream.memcpy_dtod(&x_f, &mut y_f).unwrap());
         time_op!("elem", "bwd token mask f32", 3, 0, ops.apply_token_mask_f32(&env, &mut y_f, &mask, rows, D_MODEL).unwrap());
-        time_op!("elem", "bwd rmsnorm_bwd (dx+dw)", 4, 0, kernels.rmsnorm_bwd(&env, &x_f, &x2_f, &wn, &inv_rms, &mut y_f, &mut g_n, rows, D_MODEL).unwrap());
+        time_op!("elem", "bwd rmsnorm fused (dx+dw)", 4, 0, kernels.rmsnorm_bwd_fused(&env, &x_f, &x2_f, &wn, &inv_rms, &mut y_f, &mut g_n, rows, D_MODEL).unwrap());
         time_op!("elem", "bwd f32->bf16", 3, 0, kernels.f32_to_bf16(&env, &x_f, &mut y_bf, rows * D_MODEL).unwrap());
         time_op!("elem", "bwd swiglu bf16", 1, 0, kernels.swiglu_bwd_bf16(&env, &ff_bf, &ff2_bf, &ff_bf, &mut ff_out, &mut ff_out2, rows * D_FF).unwrap());
         time_op!("elem", "bwd add_resid+mask", 2, 0, ops.fused_add_resid_mask_f32(&env, &x_f, &x2_f, &mask, &mut y2_f, rows, D_MODEL).unwrap());
@@ -894,6 +894,37 @@ mod tests {
             }
             println!();
         }
+        // Fused RMSNorm backward (one pass over dy/x) vs the separate dx+dw kernels, rpb sweep.
+        {
+            let rpbs = [16u32, 32, 64];
+            let mut best_fused = [f64::INFINITY; 3];
+            let mut best_sep = f64::INFINITY;
+            for _ in 0..reps {
+                env.sync().unwrap();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    kernels.rmsnorm_bwd(&env, &x_f, &x2_f, &wn, &inv_rms, &mut y_f, &mut g_n, rows, D_MODEL).unwrap();
+                }
+                env.sync().unwrap();
+                best_sep = best_sep.min(t0.elapsed().as_secs_f64() * 1e3 / iters as f64);
+                for (i, &rpb) in rpbs.iter().enumerate() {
+                    kernels.set_rmsnorm_fused_rpb(rpb).unwrap();
+                    env.sync().unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        kernels.rmsnorm_bwd_fused(&env, &x_f, &x2_f, &wn, &inv_rms, &mut y_f, &mut g_n, rows, D_MODEL).unwrap();
+                    }
+                    env.sync().unwrap();
+                    best_fused[i] = best_fused[i].min(t0.elapsed().as_secs_f64() * 1e3 / iters as f64);
+                }
+            }
+            kernels.set_rmsnorm_fused_rpb(32).unwrap();
+            print!("[rmsnorm_bwd separate vs fused] separate(16x64 tile): {best_sep:.4} ms |");
+            for (i, &rpb) in rpbs.iter().enumerate() {
+                print!(" fused rpb{rpb}: {:.4} ms |", best_fused[i]);
+            }
+            println!();
+        }
 
         println!("\n=== per-op cost at rows = {rows} (mb {b} x {N_TOKENS} tokens), ms per call, best of {reps} x {iters} queued calls ===");
         let mut group_tot: std::collections::BTreeMap<&str, (f64, f64)> = Default::default();
@@ -917,6 +948,64 @@ mod tests {
             100.0 * 4.0 * group_tot["lora"].1 / est,
             100.0 * 6.0 * group_tot["attn"].0 / est,
             100.0 * 6.0 * group_tot["elem"].0 / est,
+        );
+    }
+
+    /// Interleaved full-model A/B: the BF16 training forward+backward with the fused RMSNorm
+    /// backward vs the separate dx+dw kernels, same process, best-of-N. Controls for desktop-GPU
+    /// contention that makes separate-process e2e runs unreliable at the 10-20% level.
+    /// Run with `cargo test --release -p thrive-brain bench_rmsnorm_fullmodel -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_rmsnorm_fused_vs_separate_fullmodel() {
+        let env = CudaEnv::new_required(0).expect("CUDA RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let mut brain = GpuBrain::new_random(&env, &kernels, 0xF0_5ED, PrecisionMode::Bf16TensorCore)
+            .expect("GpuBrain");
+        let world = make_test_world();
+        let obs_one = build_canonical_observation(&world, 1, None, &ObsContext::default());
+        let (mb, k_run) = (384usize, 2usize);
+        let batch = BrainInputBatch::from_observations(
+            &env, &vec![obs_one; mb], &vec![0.0_f32; mb * D_MODEL], &vec![8.0_f32 / 120.0; mb],
+        ).unwrap();
+        let act_dt = env.alloc_f32(mb * WORLD_AUX_DIM).unwrap();
+        let d_ah = env.alloc_f32(mb * ACTOR_OUT).unwrap();
+        let d_ag = env.alloc_f32(mb * ACTOR_OUT).unwrap();
+        let d_cp = env.alloc_f32(mb * CRITIC_BINS).unwrap();
+        let d_cc = env.alloc_f32(mb * CRITIC_BINS).unwrap();
+        let d_wm = env.alloc_f32(mb * WORLD_PRED_DIM).unwrap();
+        let mut sc = TrainScratch::new(&env, mb, k_run).unwrap();
+        let mut step = |sc: &mut TrainScratch, fused: bool, iters: usize| -> f64 {
+            kernels.set_rmsnorm_use_fused(fused);
+            env.sync().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                brain.forward_train_scratch(&env, &kernels, &batch, k_run, sc).unwrap();
+                brain.forward_wm_scratch(&env, &act_dt, sc).unwrap();
+                brain.backward_wm_scratch(&env, &kernels, &d_wm, sc).unwrap();
+                let hg = BrainHeadGradients {
+                    d_actor_h: Some(&d_ah), d_actor_g: Some(&d_ag),
+                    d_critic_proxy_logits: Some(&d_cp), d_critic_canon_logits: Some(&d_cc),
+                    d_veto_ponder: None, d_h_ego_extra: None, d_z_t_extra: None,
+                    actor_h_trunk_scale: Some(0.0), critic_trunk_scale: Some(0.25), wm_trunk_scale: Some(0.15),
+                };
+                brain.backward_train_scratch(&env, &kernels, &batch, sc, &hg, true).unwrap();
+            }
+            env.sync().unwrap();
+            t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+        };
+        for f in [false, true, false, true] { step(&mut sc, f, 3); }
+        let median = |v: &mut Vec<f64>| { v.sort_by(|a,b| a.partial_cmp(b).unwrap()); v[v.len()/2] };
+        let (mut sep, mut fus) = (Vec::new(), Vec::new());
+        for _ in 0..15 {
+            sep.push(step(&mut sc, false, 6));
+            fus.push(step(&mut sc, true, 6));
+        }
+        kernels.set_rmsnorm_use_fused(true);
+        let (ms, mf) = (median(&mut sep), median(&mut fus));
+        println!(
+            "[BENCH full-model fwd+bwd mb={mb} K={k_run}] separate RMSNorm: median {ms:.2} ms (min {:.2}) | fused: median {mf:.2} ms (min {:.2}) | speedup x{:.3} | {:.0} -> {:.0} samples/s",
+            sep[0], fus[0], ms / mf, mb as f64 / (ms * 1e-3), mb as f64 / (mf * 1e-3),
         );
     }
 
