@@ -300,6 +300,7 @@ pub struct GpuCorpusBossPool {
     fn_bias_inplace: CudaFunction,
     fn_decode: CudaFunction,
     fn_reset_kickoff: CudaFunction,
+    fn_set_prev_exec: CudaFunction,
     fn_tactical: CudaFunction,
 
     lookup_90_dev: CudaSlice<f32>,
@@ -327,6 +328,8 @@ impl GpuCorpusBossPool {
         let fn_reset_kickoff =
             env.load_kernel("gpu_boss", GPU_BOSS_CU, "boss_handle_kickoff_resets")?;
         let fn_tactical = env.load_kernel("gpu_boss", GPU_BOSS_CU, "boss_tactical_to_controls")?;
+        let fn_set_prev_exec =
+            env.load_kernel("gpu_boss", GPU_BOSS_CU, "boss_set_prev_from_executed")?;
 
         let tbl = make_lookup_table_90();
         let mut tbl_flat = Vec::with_capacity(NUM_LOOKUP_ACTIONS * 8);
@@ -352,6 +355,7 @@ impl GpuCorpusBossPool {
             fn_bias_inplace,
             fn_decode,
             fn_reset_kickoff,
+            fn_set_prev_exec,
             fn_tactical,
             lookup_90_dev,
             prev_actions,
@@ -428,6 +432,41 @@ impl GpuCorpusBossPool {
                 .arg(&mut self.last_kickoff_seen)
                 .arg(&mut self.prev_actions)
                 .arg(&mut self.legacy_timers)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// DAgger label consistency: overwrite the teacher's stored `prev_action` for
+    /// `car_indices[0..n_agents]` with the 90-table row nearest to the controls those cars ACTUALLY
+    /// executed (`arenas.car_controls`), using the ground/air state at decision time
+    /// (`pre_step_flags`). Call after the physics ticks of a step on student-driven cars only.
+    pub fn set_prev_actions_from_executed(
+        &mut self,
+        arenas: &GpuArenaBatch,
+        pre_step_flags: &CudaSlice<u32>,
+        car_indices: &CudaSlice<i32>,
+        n_agents: usize,
+    ) -> Result<()> {
+        if n_agents == 0 {
+            return Ok(());
+        }
+        let n_i = n_agents as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (n_agents.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.env
+                .stream
+                .launch_builder(&self.fn_set_prev_exec)
+                .arg(&n_i)
+                .arg(car_indices)
+                .arg(&arenas.car_controls)
+                .arg(pre_step_flags)
+                .arg(&self.lookup_90_dev)
+                .arg(&mut self.prev_actions)
                 .launch(cfg)?;
         }
         Ok(())

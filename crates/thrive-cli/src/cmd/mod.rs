@@ -3,6 +3,7 @@
 pub(crate) mod bringup;
 pub(crate) mod calibrate;
 pub(crate) mod eval_t3_t4;
+pub(crate) mod eval_vs;
 pub(crate) mod g0;
 pub(crate) mod graduate;
 pub(crate) mod play;

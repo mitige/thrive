@@ -59,6 +59,9 @@ pub struct GpuS0Config {
     pub mid_eval_every_chunks: usize,
     pub mid_eval_games: usize,
     pub mid_eval_secs: f32,
+    /// DAgger label consistency: query the teacher with the student's ACTUALLY executed previous
+    /// action (nearest 90-table row) on student-driven cars instead of its own phantom previous label.
+    pub student_prev_action: bool,
     /// Explicit chunk at which the late (high student share + deterministic tail) DAgger phase starts.
     pub late_dagger_start_chunk: Option<usize>,
     /// Crash-resumable rolling lineage checkpoints every N chunks (0 = disabled).
@@ -85,6 +88,7 @@ impl Default for GpuS0Config {
             eval_games_vs_supersonic: 40,
             eval_match_secs: 300.0,
             seed: 0x5060_2026,
+            student_prev_action: false,
             mid_eval_every_chunks: 8,
             mid_eval_games: 16,
             mid_eval_secs: 60.0,
@@ -233,6 +237,12 @@ pub fn gpu_run_s0_distillation(
     //                                    measure how much of the imitation error is perceptual.
     let diag_labels = std::env::var_os("THRIVE_S0_DIAG").is_some();
     let diag_machine_obs = std::env::var_os("THRIVE_S0_DIAG_MACHINE_OBS").is_some();
+    //   THRIVE_S0_DIAG_FREEZE_AFTER=N -> stop harvesting after N chunks and keep training on the frozen
+    //                                    ring (overfit sanity test: can the student fit a FIXED dataset?)
+    let diag_freeze_after: Option<usize> = std::env::var("THRIVE_S0_DIAG_FREEZE_AFTER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(|n: usize| n.max(1));
     let obs_elite = !diag_machine_obs;
     let mut vm = GpuVisionMotorBatch::new(env.clone(), &arenas, obs_elite, cfg.seed ^ 0xE117)?;
     let mut ctrl_mask_zero = vec![0u32; cfg.n_arenas * MAX_CARS_PER_ARENA];
@@ -262,7 +272,7 @@ pub fn gpu_run_s0_distillation(
     // Precompute progressive DAgger masks (mid 30% student arenas, late up to 65% student arenas!)
     // so S0 trains heavily on genuine closed-loop Profile::elite() student states supervised by glaze!
     let dagger_arenas_mid = ((cfg.n_arenas as f32 * 0.30).round() as usize).clamp(1, cfg.n_arenas);
-    let dagger_arenas_late = ((cfg.n_arenas as f32 * cfg.dagger_student_prob.clamp(0.30, 0.70)).round() as usize)
+    let dagger_arenas_late = ((cfg.n_arenas as f32 * cfg.dagger_student_prob.clamp(0.30, 1.0)).round() as usize)
         .clamp(dagger_arenas_mid, cfg.n_arenas);
     let mut ctrl_mask_mid = vec![0u32; cfg.n_arenas * MAX_CARS_PER_ARENA];
     let mut ctrl_mask_late = vec![0u32; cfg.n_arenas * MAX_CARS_PER_ARENA];
@@ -322,6 +332,7 @@ pub fn gpu_run_s0_distillation(
 
     for chunk in 0..cfg.total_chunks {
         let th0 = Instant::now();
+        let frozen = diag_freeze_after.is_some_and(|n| chunk >= n);
         let ring_slot = chunk % ring_slots;
         let t_offset = ring_slot * t_steps;
         // Blue ALWAYS imitates consistent #1 apex teacher teachers[0] (ZERO multi-bot mode averaging!),
@@ -369,7 +380,7 @@ pub fn gpu_run_s0_distillation(
             vm.set_controlled_mask(&ctrl_mask_zero)?;
         }
 
-        for t in 0..t_steps {
+        for t in 0..(if frozen { 0 } else { t_steps }) {
             boss_pool.handle_kickoff_resets(&arenas)?;
             ops.zero_z_on_kickoff(
                 &env,
@@ -511,6 +522,15 @@ pub fn gpu_run_s0_distillation(
                     vm.step_motor_tick(&mut arenas)?;
                 }
                 arenas.step_ticks(1)?;
+            }
+
+            if cfg.student_prev_action && is_dagger && n_student_blue > 0 {
+                boss_pool.set_prev_actions_from_executed(
+                    &arenas,
+                    &prev_car_flags,
+                    student_blue_cars_d_ref,
+                    n_student_blue,
+                )?;
             }
 
             // 6. Convert EXACT executed arena car_controls -> canonical cont_u01/bin for World Model act_dt!
@@ -665,7 +685,7 @@ pub fn gpu_run_s0_distillation(
         }
 
         // Write crisp flip-preserving smoothed teacher targets directly into ring slot `t_offset`!
-        {
+        if !frozen {
             let total = t_steps * b_agents;
             let (ti, bi, toff) = (t_steps as i32, b_agents as i32, t_offset as i32);
             let gcfg = LaunchConfig {
@@ -690,12 +710,13 @@ pub fn gpu_run_s0_distillation(
         }
 
         // Compute discounted canonical & habit Monte-Carlo/xG returns for this ring slot!
-        let zero_boot = env.alloc_f32(b_agents)?;
-        buf.compute_dual_ct_gae_slot(&env, kernels, &ops, t_offset, t_steps, &zero_boot, &zero_boot, 0.95, false)?;
-
-        total_harvested += chunk_rows as u64;
+        if !frozen {
+            let zero_boot = env.alloc_f32(b_agents)?;
+            buf.compute_dual_ct_gae_slot(&env, kernels, &ops, t_offset, t_steps, &zero_boot, &zero_boot, 0.95, false)?;
+            total_harvested += chunk_rows as u64;
+        }
         env.sync()?;
-        if diag_labels && (chunk + 1) % 4 == 0 {
+        if diag_labels && !frozen && (chunk + 1) % 4 == 0 {
             let raw = env.stream.clone_dtoh(&raw_ctrl_tb)?;
             let cls = |v: f32| if v > 0.5 { 1i8 } else if v < -0.5 { -1 } else { 0 };
             let (mut pairs, mut steer_chg, mut steer_flip, mut thr_chg, mut jmp_chg, mut d_steer) =
@@ -745,7 +766,8 @@ pub fn gpu_run_s0_distillation(
         harvest_wall += th0.elapsed().as_secs_f64();
 
         // Shuffle & stream mini-batches uniformly across ALL filled slots of the 4-slot GPU Ring Replay Buffer!
-        let filled_rows = ((chunk + 1).min(ring_slots)) * chunk_rows;
+        let filled_chunks = diag_freeze_after.map_or(chunk + 1, |n| (chunk + 1).min(n));
+        let filled_rows = (filled_chunks.min(ring_slots)) * chunk_rows;
         let mut perm: Vec<i32> = (0..filled_rows as i32).collect();
         let mut cursor = perm.len();
         let mut chunk_act_sum = 0.0_f64;
@@ -1056,8 +1078,8 @@ pub fn gpu_run_s0_distillation(
     }
 
     ensure!(
-        !diag_machine_obs,
-        "THRIVE_S0_DIAG_MACHINE_OBS diagnostic run finished: aborting before audits/checkpoints (never part of the lineage)"
+        !diag_machine_obs && diag_freeze_after.is_none(),
+        "THRIVE_S0_DIAG_MACHINE_OBS / THRIVE_S0_DIAG_FREEZE_AFTER diagnostic run finished: aborting before audits/checkpoints (never part of the lineage)"
     );
 
     // =========================================================================

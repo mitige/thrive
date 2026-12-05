@@ -117,6 +117,10 @@ enum Command {
         /// S0-XL: crash-resumable rolling lineage checkpoint every N chunks (0 = off; needs --resume).
         #[arg(long, default_value_t = 0)]
         rolling_every: usize,
+        /// S0-XL: on student-driven DAgger cars, query the teacher with the student's actually
+        /// executed previous action instead of the teacher's own phantom previous label.
+        #[arg(long, default_value_t = false)]
+        student_prev_action: bool,
     },
     /// Crash-resumable GPU-resident RL + PFSP/PSRO + EGGROLL + Dusk training (`S1 -> S5+`) preserving unbroken SHA-256 lineage.
     GpuTrain {
@@ -191,6 +195,32 @@ enum Command {
         #[arg(long, default_value_t = 2)]
         k_passes: usize,
         #[arg(long, default_value_t = 0x6100_2026)]
+        seed: u64,
+    },
+    /// Read-only diagnostic: evaluate a checkpoint vs opponents (optionally sampling the policy); writes nothing.
+    EvalVs {
+        #[arg(long, default_value_t = 0)]
+        ordinal: usize,
+        #[arg(long)]
+        checkpoint: PathBuf,
+        /// Opponent ids (`supersonic-tactical` or any calibrated corpus boss); repeatable.
+        #[arg(long, required = true)]
+        opponent: Vec<String>,
+        #[arg(long, default_value_t = 2)]
+        team_size: u32,
+        #[arg(long, default_value_t = 32)]
+        games: usize,
+        #[arg(long, default_value_t = 120.0)]
+        secs: f32,
+        #[arg(long, default_value_t = 2)]
+        k_passes: usize,
+        /// Sample the Beta/Bernoulli heads instead of acting on mean / p >= 0.5.
+        #[arg(long, default_value_t = false)]
+        stochastic: bool,
+        /// `Profile::machine()` negative control (never a graduation result).
+        #[arg(long, default_value_t = false)]
+        machine: bool,
+        #[arg(long, default_value_t = 0xE7A1_2026)]
         seed: u64,
     },
     /// Run ALL 5 strict full 5-minute graduation gates (Tier 1-3, Tier-4, #1 Apex + 1v1, 3 Fresh Exploiters, T3 Turing & T4 Choice).
@@ -297,6 +327,7 @@ fn main() -> Result<()> {
             mid_eval_games,
             mid_eval_secs,
             rolling_every,
+            student_prev_action,
         } => cmd::s0::run_gpu_s0_cmd(
             ordinal,
             resume,
@@ -320,6 +351,7 @@ fn main() -> Result<()> {
                 mid_eval_games,
                 mid_eval_secs,
                 rolling_every,
+                student_prev_action,
             },
         ),
         Command::GpuTrain {
@@ -397,6 +429,29 @@ fn main() -> Result<()> {
             }
             cmd::train::run_gpu_train_cmd(&args)
         }
+        Command::EvalVs {
+            ordinal,
+            checkpoint,
+            opponent,
+            team_size,
+            games,
+            secs,
+            k_passes,
+            stochastic,
+            machine,
+            seed,
+        } => cmd::eval_vs::run_eval_vs_cmd(
+            ordinal,
+            &checkpoint,
+            &opponent,
+            team_size,
+            games,
+            secs,
+            k_passes,
+            stochastic,
+            machine,
+            seed,
+        ),
         Command::VerifyG1 {
             ordinal,
             checkpoint,

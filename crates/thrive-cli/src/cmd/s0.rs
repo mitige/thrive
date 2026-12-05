@@ -35,6 +35,7 @@ pub struct S0XlOptions {
     pub mid_eval_games: usize,
     pub mid_eval_secs: f32,
     pub rolling_every: usize,
+    pub student_prev_action: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -153,6 +154,7 @@ pub fn run_gpu_s0_cmd(
         eval_games_vs_supersonic: eval_games,
         eval_match_secs: eval_secs,
         seed,
+        student_prev_action: xl.student_prev_action,
         mid_eval_every_chunks: xl.mid_eval_every,
         mid_eval_games: xl.mid_eval_games,
         mid_eval_secs: xl.mid_eval_secs,

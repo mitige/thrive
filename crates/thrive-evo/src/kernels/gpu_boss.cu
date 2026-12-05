@@ -923,6 +923,59 @@ extern "C" __global__ void boss_handle_kickoff_resets(
 }
 
 // =========================================================================
+// Kernel 4b: Student-consistent `prev_action` for DAgger label queries.
+//
+// A corpus teacher's decision depends strongly on its OWN previous action (an 8-float observation
+// input). When the teacher is only *labelling* a car that the student is driving, feeding it its
+// phantom previous label makes the label a function of a variable the student can never observe.
+// This kernel instead sets `prev_actions` to the 90-table row nearest to what the car ACTUALLY
+// executed last step (which the student does observe through its own motor state), keeping the
+// teacher's input in-distribution (always an exact table row, RL pitch convention).
+// =========================================================================
+extern "C" __global__ void boss_set_prev_from_executed(
+    int n_agents,
+    const int* __restrict__ agent_car_indices,
+    const float* __restrict__ car_controls,          // [n_cars * 8] executed, thrive convention
+    const unsigned int* __restrict__ pre_step_flags, // [n_cars] car flags at decision time
+    const float* __restrict__ lookup_90,             // [90 * 8] RL convention
+    float* __restrict__ prev_actions                 // [n_cars * 8]
+) {
+    int bi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= n_agents) return;
+    int cidx = agent_car_indices[bi];
+    const float* c = car_controls + cidx * 8;
+    float thr = c[0], str = c[1], pit_rl = -c[2], yaw = c[3], rol = c[4];
+    bool jmp = c[5] > 0.5f, bst = c[6] > 0.5f, hb = c[7] > 0.5f;
+    bool ground = ((pre_step_flags[cidx] & CF_ON_GROUND) != 0u) && !jmp;
+
+    int best = 0;
+    float best_d = 1.0e30f;
+    // Ground decisions: the 24 ground rows on (throttle, steer, boost, handbrake).
+    // Airborne / jump decisions: all 90 rows on (pitch, yaw, roll, jump, boost) — ground rows carry
+    // yaw = steer with zero pitch/roll and serve as the table's pure-yaw aerial actions.
+    int hi = ground ? 24 : 90;
+    for (int r = 0; r < hi; ++r) {
+        const float* t = lookup_90 + r * 8;
+        float d;
+        if (ground) {
+            float dt = t[0] - thr, ds = t[1] - str;
+            d = dt * dt + ds * ds
+              + (((t[6] > 0.5f) != bst) ? 2.0f : 0.0f)
+              + (((t[7] > 0.5f) != hb) ? 1.0f : 0.0f);
+        } else {
+            float dp = t[2] - pit_rl, dy = t[3] - yaw, dr = t[4] - rol;
+            d = dp * dp + dy * dy + dr * dr
+              + (((t[5] > 0.5f) != jmp) ? 4.0f : 0.0f)
+              + (((t[6] > 0.5f) != bst) ? 2.0f : 0.0f);
+        }
+        if (d < best_d) { best_d = d; best = r; }
+    }
+    const float* row = lookup_90 + best * 8;
+    float* pa = prev_actions + cidx * 8;
+    for (int k = 0; k < 8; ++k) pa[k] = row[k];
+}
+
+// =========================================================================
 // Kernel 5: GPU SupersonicTacticalBot (1:1 port of thrive-corpus/src/tactical.rs)
 // =========================================================================
 extern "C" __global__ void boss_tactical_to_controls(
