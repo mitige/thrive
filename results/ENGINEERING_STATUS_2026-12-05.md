@@ -295,3 +295,20 @@ Round 9 flagged that the e2e cross-vs-self gain (1.19×) exceeded the isolated b
 ### 5. State
 - Lineage head unchanged: `anchor_s3_v8_i0060.thrv` (73.73M ev, sha 29d89d1e). No long training run launched (user's game was active mid-round; closed later). Agent still ~1000 Elo / 0% vs pluto — pro-beating objective NOT achieved, goal stays active.
 - Remaining levers (round-9 op breakdown, now GEMM 49% / elementwise 36% / LoRA 12% / attn 3% of trunk): bf16 residual stream (big, accuracy-risky), LoRA GEMM merge, swiglu vectorization (modest). Next throughput work should be judged by interleaved same-process benches, not separate-process e2e.
+
+## Session "lead" — goal round 11 (written 00:2x): Dusk was wiping PPO AdamW momentum every 20 iters — fixed
+
+### Defect (code-grounded, the first real training-effectiveness bug found since the PBT/EGGROLL gates)
+`cmd/train.rs` Dusk block called `optim.reset_and_borrow()` (zeroes AdamW `m`/`v`, `step=0`) on the **shared** PPO optimizer every `dusk_every`=20 iters, then `iters_since_reset = 0` re-engaged a 5-iter LR warmup (lr cut to 20%). `ResetOptimizerToken` has no Drop restore. So the main PPO loop's momentum was destroyed every 20 iters (~every 720 optimizer steps at ~36 steps/iter), re-entering a sign-SGD-like regime (`m=v=0` → first update `lr·sign(g)`), and lr was cut for ~25% of iters. In v9 every Dusk logged `organs=0 intentions=0 worst_drop=0.00` — it did nothing useful yet still wiped momentum. This is a strong candidate for the post-i0100 policy drift (offline eval-vs anchor: i0100 53–55% → i0160 29.7% → i0240 34%).
+
+### Fix
+Snapshot PPO `m`/`v`/`step` before Dusk, let Dusk reset+consolidate on the fresh state (R25-R40 invariant respected *during* Dusk), then **restore** the PPO state afterwards. Removed the post-Dusk `iters_since_reset = 0` warmup (momentum preserved → no warmup needed). Dusk's own 6 consolidation steps still use fresh state; the main loop resumes with accumulated momentum.
+
+### Verification (smoke, 25 iters from `anchor_s3_v8_i0060`, dusk_every 20, es_every 0, scratch dirs)
+- Dusk line now `ppo_adamw_step_preserved=720` (was `post_reset_step=6`): momentum/step survive Dusk.
+- `lrm` climbs smoothly 1.12→1.26→1.42→1.59→1.69→1.90→2.13→2.26→2.50 across iters 2–24 with **no post-Dusk sawtooth** (the old warmup cut lr at iter 21–25). KL 0.002–0.007, EV ~0.72, ent ~-1.0, no KS trips, VRAM ~6.0 GiB.
+- `cargo check --release --workspace` clean; build `-D warnings` clean.
+- **Scope of claim:** the momentum preservation and lr continuity are *measured*. The learning-stability benefit (less policy drift) is the expected consequence of continuous AdamW momentum, **not yet A/B-measured over a long run**. A long run with the fixed faster binary is the next validation.
+
+### State
+Lineage head unchanged `anchor_s3_v8_i0060.thrv` (73.73M ev). v9 `rolling_s3_i0100` (84.3M ev, sha 4b1c1fec) measured stronger than the anchor (53–55% h2h) but is a v9 scratch file, not promoted. Agent still ~1000 Elo / 0% vs pluto; pro-beating objective NOT achieved, goal active.

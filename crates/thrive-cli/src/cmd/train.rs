@@ -950,6 +950,16 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 Stage::Adolescence | Stage::Adulthood => "glaze-2s-147b",
             };
             let dusk_opp = make_boss_opp(dusk_probe_id);
+            // Preserve the main PPO AdamW state across Dusk. Dusk's consolidation requires a FRESH
+            // optimizer (R25-R40: stale v_t must not survive into Dusk), but wiping the shared `optim`
+            // every `dusk_every` iters also destroyed the PPO momentum (m/v/step) the main loop relies
+            // on -> the policy re-entered a sign-SGD-like regime every ~80 optimizer steps and drifted.
+            // Snapshot m/v/step here, let Dusk reset+consolidate, then restore the PPO state afterwards.
+            let ppo_step_saved = optim.step;
+            let mut ppo_m_saved = env.alloc_f32(optim.total_params)?;
+            let mut ppo_v_saved = env.alloc_f32(optim.total_params)?;
+            env.stream.memcpy_dtod(&optim.m, &mut ppo_m_saved)?;
+            env.stream.memcpy_dtod(&optim.v, &mut ppo_v_saved)?;
             let tok = optim.reset_and_borrow(&env, &kernels)?;
             let sess = DuskSession::enter(tok, dusk_cfg)?;
             let dusk_rep = sess.run_five_phases(
@@ -985,8 +995,14 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                     Ok(vec![(dusk_probe_id.to_string(), (ev.win_rate * 100.0) as f32)])
                 },
             )?;
+            // Restore the PPO AdamW momentum that Dusk's mandatory fresh-reset wiped. Dusk's own
+            // consolidation used the fresh state (invariant respected); the main PPO loop resumes
+            // with its accumulated m/v/step instead of restarting from zero every `dusk_every` iters.
+            env.stream.memcpy_dtod(&ppo_m_saved, &mut optim.m)?;
+            env.stream.memcpy_dtod(&ppo_v_saved, &mut optim.v)?;
+            optim.step = ppo_step_saved;
             let dmsg = format!(
-                "  [Dusk 5-Phase {}] rollback={} worst_drop={:.2} organs={} intentions={} post_reset_step={}",
+                "  [Dusk 5-Phase {}] rollback={} worst_drop={:.2} organs={} intentions={} ppo_adamw_step_preserved={}",
                 args.stage_tag,
                 dusk_rep.ks1_rollback_triggered,
                 dusk_rep.ks1_worst_drop_pts,
@@ -996,7 +1012,8 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             );
             println!("{dmsg}");
             log.log_line(&dmsg);
-            iters_since_reset = 0; // Re-engage 5-iter smooth LR warmup after mandatory Dusk AdamW state reset!
+            // PPO momentum preserved across Dusk -> no LR warmup re-engagement needed (the old
+            // `iters_since_reset = 0` here cut lr to 20% for 5 iters after every Dusk, ~25% of iters).
         }
 
         // Periodic full GPU evaluation + historical snapshot push + rolling checkpoint (< 1.5 GiB)!
