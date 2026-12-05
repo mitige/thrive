@@ -750,9 +750,9 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         if !freeze_actors {
             iters_since_reset += 1;
             if rep.approx_kl > 0.018 || rep.clip_fraction > 0.22 {
-                kl_lr_mult = (kl_lr_mult * 0.90).clamp(0.45, 1.35);
+                kl_lr_mult = (kl_lr_mult * 0.90).clamp(0.45, 2.5);
             } else if rep.approx_kl < 0.006 && rep.clip_fraction < 0.08 {
-                kl_lr_mult = (kl_lr_mult * 1.06).clamp(0.45, 1.35);
+                kl_lr_mult = (kl_lr_mult * 1.06).clamp(0.45, 2.5);
             }
         }
 

@@ -359,6 +359,34 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
             canon_r += slater_w * clampf(ev_r, -0.90f, 1.80f);
         }
 
+        // SlaterspeedAerial-inspired DENSE approach/climb guidance (stateless, X-mirror invariant).
+        // The on-touch aerial multiplier above gives ZERO gradient toward takeoff until an accidental
+        // aerial touch occurs — a passive ground policy never discovers one. This rewards committing to
+        // & climbing toward a genuine high threatening ball while airborne, breaking the ground-only
+        // local optimum. Bounded << goal +-10 (<=0.05/step), gated on a real high ball (unfarmable),
+        // and fades with slater_w (strictly 0.0 in S5 / T4 traps via the enclosing branch).
+        if (cbz > 900.0f && ((cbvy * sign) > 400.0f || (cby * sign) > 0.0f)) {
+            float tbx = cbx - cpx, tby = cby - cpy, tbz = cbz - cpz;
+            float tbd = sqrtf(tbx*tbx + tby*tby + tbz*tbz);
+            if (tbd > 1.0f && tbd < 5200.0f) {
+                float inv_d = 1.0f / tbd;
+                float v_to_ball = (cvx*tbx + cvy*tby + cvz*tbz) * inv_d / 2300.0f;
+                float fx = car_rot[cidx*9+0], fy = car_rot[cidx*9+1], fz = car_rot[cidx*9+2];
+                float face_ball = fx*tbx*inv_d + fy*tby*inv_d + fz*tbz*inv_d;
+                float dist_fit = 1.0f - clampf(tbd / 5200.0f, 0.0f, 1.0f);
+                if (!on_gnd) {
+                    float climb = clampf((cvz - 200.0f) / 1300.0f, 0.0f, 1.0f);
+                    float raw_spd = clampf((cspd - 900.0f) / 1400.0f, 0.0f, 1.0f);
+                    float approach = 0.40f*climb + 0.35f*raw_spd*fmaxf(v_to_ball, 0.0f)
+                                   + 0.25f*fmaxf(face_ball, 0.0f)*dist_fit;
+                    canon_r += slater_w * 0.05f * approach;
+                } else if (tbd < 2600.0f && face_ball > 0.45f && v_to_ball > 0.25f) {
+                    // Gentle ground-commit nudge toward a reachable high ball (encourages takeoff).
+                    canon_r += slater_w * 0.015f * dist_fit;
+                }
+            }
+        }
+
         if (stage_id == 4) {
             // 1. Strictly ZERO-SUM VelocityBallToGoal (r_blue + r_orange == 0 -> mathematically unfarmable!)
             float v_ball_goal = (cbvx * tox + cbvy * toy + cbvz * toz) / (d_opp * 2500.0f);
