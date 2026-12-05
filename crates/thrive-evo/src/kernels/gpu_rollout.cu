@@ -383,6 +383,14 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 } else if (tbd < 2600.0f && face_ball > 0.45f && v_to_ball > 0.25f) {
                     // Gentle ground-commit nudge toward a reachable high ball (encourages takeoff).
                     canon_r += slater_w * 0.015f * dist_fit;
+                    // Takeoff bridge: reward the JUMP action toward a genuine near high ball. Without this
+                    // a passive ground policy (P(jump)~0.01) never discovers takeoff, so the airborne
+                    // approach reward above never fires -> exploration deadlock. Bounded, gated on a real
+                    // reachable high ball + facing + approach (unfarmable: whiffed jumps concede possession),
+                    // human-aligned (pros jump at high balls). Fades with slater_w (0 in S5/T4).
+                    if (bin_taken[i * ACTOR_BIN + 0] > 0.5f) {
+                        canon_r += slater_w * 0.06f * dist_fit;
+                    }
                 }
             }
         }
