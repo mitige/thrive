@@ -4,9 +4,8 @@ use anyhow::Result;
 use cudarc::driver::CudaSlice;
 use std::sync::Arc;
 use thrive_brain::{
-    ACTOR_CONT, ACTOR_OUT, BrainInputBatch, InferScratch, MergedLoopWeights, WORLD_AUX_DIM,
-    WORLD_PRED_DIM,
-    TrainScratch,
+    ACTOR_CONT, ACTOR_OUT, BrainInputBatch, D_MODEL, InferScratch, MergedLoopWeights,
+    WORLD_AUX_DIM, WORLD_PRED_DIM, TrainScratch,
 };
 use thrive_cuda::CudaEnv;
 use thrive_sim::{ArenaRunMode, GpuArenaBatch, MAX_CARS_PER_ARENA};
@@ -69,6 +68,10 @@ pub struct GpuRlWorkspace {
     pub(super) step_wm_tgt: CudaSlice<f32>,
     pub(super) step_beh_cls: CudaSlice<u32>,
     pub(super) perm: Vec<i32>,
+    /// Per-slice persistent CfC `z_prev` for NON-FUSED neural opponent slices (hist snapshots,
+    /// league exploiters, overflow self-play). Each slice owns its recurrent state across ticks;
+    /// a shared `brain_in_o.z_prev` would let >=2 non-fused slices corrupt each other's state.
+    pub(super) slice_z_prev: Vec<CudaSlice<f32>>,
 }
 
 impl GpuRlWorkspace {
@@ -243,6 +246,7 @@ impl GpuRlWorkspace {
             step_wm_tgt,
             step_beh_cls,
             perm,
+            slice_z_prev: Vec::new(),
         })
     }
 
@@ -250,11 +254,38 @@ impl GpuRlWorkspace {
         self.blue_cars_h.len()
     }
 
+    /// Ensure opponent slice `si` owns a persistent `z_prev` buffer of `cnt * D_MODEL` floats and
+    /// copy it into the shared `brain_in_o.z_prev` staging rows `[0..cnt)` before inference.
+    /// Each non-fused neural slice keeps its OWN recurrent state across ticks (no cross-slice poison).
+    pub(super) fn load_slice_z_prev(&mut self, si: usize, cnt: usize) -> Result<()> {
+        let need = cnt * D_MODEL;
+        while self.slice_z_prev.len() <= si {
+            self.slice_z_prev.push(self.env.stream.alloc_zeros::<f32>(1)?);
+        }
+        if self.slice_z_prev[si].len() < need {
+            self.slice_z_prev[si] = self.env.stream.alloc_zeros::<f32>(need)?;
+        }
+        if cnt > 0 {
+            self.env.stream.memcpy_dtod(
+                &self.slice_z_prev[si].slice(0..need),
+                &mut self.brain_in_o.z_prev.slice_mut(0..need),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn reset_arenas(&mut self, seed: u64, use_elite: bool) -> Result<()> {
         self.arenas.reset_all(seed)?;
         self.vm.reinit(&self.arenas, use_elite, seed ^ 0xB10E)?;
         self.boss_pool.reset_all_state(&self.arenas)?;
         self.env.stream.memcpy_dtod(&self.arenas.kickoff_idx, &mut self.prev_kick_z)?;
+        // Fresh episodes start with ZERO recurrent CfC state for every agent (fused + per-slice);
+        // `reset_all` re-seeds kickoff_idx, so the watermark alone would not trigger a z-reset.
+        self.env.stream.memset_zeros(&mut self.brain_in_b.z_prev)?;
+        self.env.stream.memset_zeros(&mut self.brain_in_o.z_prev)?;
+        for z in &mut self.slice_z_prev {
+            self.env.stream.memset_zeros(z)?;
+        }
         self.env
             .stream
             .memcpy_htod(&vec![0.5_f32; self.b_agents() * ACTOR_CONT], &mut self.prev_mu_b)?;

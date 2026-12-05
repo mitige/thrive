@@ -304,12 +304,12 @@ impl GpuRlWorkspace {
                 &mut self.brain_in_b.z_prev,
                 n_fused,
             )?;
-            self.env
-                .stream
-                .memcpy_dtod(&self.arenas.kickoff_idx, &mut self.prev_kick_z)?;
-
             // 1. Non-fused Orange opponent slices FIRST (so infer_sc ends holding fused Blue + LiveSelfPlay!)
-            for (sl, (cars_d, cnt, is_fused)) in opponents.iter().zip(slice_cars_d.iter()) {
+            // NOTE: `prev_kick_z` is advanced only AFTER every slice's `zero_z_on_kickoff` below, so
+            // fused AND non-fused agents all compare against the SAME previous-tick kickoff index.
+            for (si, (sl, (cars_d, cnt, is_fused))) in
+                opponents.iter().zip(slice_cars_d.iter()).enumerate()
+            {
                 if *cnt == 0 || *is_fused {
                     continue;
                 }
@@ -335,6 +335,7 @@ impl GpuRlWorkspace {
                         k_passes: ok,
                         ..
                     } => {
+                        self.load_slice_z_prev(si, *cnt)?;
                         self.ops.zero_z_on_kickoff(
                             &self.env,
                             cars_d,
@@ -368,7 +369,7 @@ impl GpuRlWorkspace {
                         res?;
                         self.env.stream.memcpy_dtod(
                             &self.infer_sc.z_t.slice(0..(*cnt) * D_MODEL),
-                            &mut self.brain_in_o.z_prev.slice_mut(0..(*cnt) * D_MODEL),
+                            &mut self.slice_z_prev[si].slice_mut(0..(*cnt) * D_MODEL),
                         )?;
                         self.vm.sample_actor_to_motor(
                             &self.arenas,
@@ -383,6 +384,15 @@ impl GpuRlWorkspace {
                         total_neural_agent_steps += *cnt;
                     }
                     GpuBrainOpponent::LiveSelfPlay { k_passes: ok } => {
+                        self.load_slice_z_prev(si, *cnt)?;
+                        self.ops.zero_z_on_kickoff(
+                            &self.env,
+                            cars_d,
+                            &self.arenas.kickoff_idx,
+                            &self.prev_kick_z,
+                            &mut self.brain_in_o.z_prev,
+                            *cnt,
+                        )?;
                         self.vm.update_vision_and_build_obs(
                             &self.arenas,
                             cars_d,
@@ -405,6 +415,10 @@ impl GpuRlWorkspace {
                         );
                         self.brain_in_o.batch_size = orig_b;
                         res?;
+                        self.env.stream.memcpy_dtod(
+                            &self.infer_sc.z_t.slice(0..(*cnt) * D_MODEL),
+                            &mut self.slice_z_prev[si].slice_mut(0..(*cnt) * D_MODEL),
+                        )?;
                         self.vm.sample_actor_to_motor(
                             &self.arenas,
                             cars_d,
@@ -419,6 +433,10 @@ impl GpuRlWorkspace {
                     }
                 }
             }
+            // Advance the kickoff watermark AFTER all fused + non-fused `zero_z_on_kickoff` calls.
+            self.env
+                .stream
+                .memcpy_dtod(&self.arenas.kickoff_idx, &mut self.prev_kick_z)?;
 
             // 2. Fused Blue learner + LiveSelfPlay Orange: ONE batched 110° FOV obs + ONE BF16 Tensor-Core pass!
             let orig_bb = self.brain_in_b.batch_size;
