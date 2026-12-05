@@ -1153,6 +1153,28 @@ extern "C" __global__ void vm_step_motor_120hz(
     if (mp[7] < 0.5f) { mm[8] = 0.0f; mm[9] = 0.0f; mm[10] = 0.0f; }
 }
 
+#ifdef THRIVE_DIAG_NEARFIELD
+// DIAGNOSTIC ONLY (compiled in only when `THRIVE_OBS_DIAG_NEARFIELD` is set; never used for lineage
+// training, no CPU-reference parity): multi-scale body-frame near-field geometry of a ball state
+// relative to the ego car, written into 10 otherwise-unused slots of the ball / ball-slice tokens.
+// Tests whether the student's imitation error comes from the coarse `/ FIELD_HALF_L` scaling of
+// body-relative positions (a 100 uu difference is 0.02 in the standard features).
+__device__ __forceinline__ void write_nearfield(V3 ego_p, M3 ego_r, V3 wp, V3 rel_v, float* dst) {
+    V3 rel = m3_tmul_v(ego_r, vsub(wp, ego_p));
+    V3 bv = m3_tmul_v(ego_r, rel_v);
+    dst[0] = czero(tanhf(rel.x / 350.0f));
+    dst[1] = czero(tanhf(rel.y / 350.0f));
+    dst[2] = czero(tanhf(rel.z / 350.0f));
+    dst[3] = czero(tanhf(rel.x / 1400.0f));
+    dst[4] = czero(tanhf(rel.y / 1400.0f));
+    dst[5] = czero(tanhf(rel.z / 1400.0f));
+    dst[6] = czero(tanhf(bv.x / 900.0f));
+    dst[7] = czero(tanhf(bv.y / 900.0f));
+    dst[8] = czero(tanhf(bv.z / 900.0f));
+    dst[9] = czero(tanhf(vlen(rel) / 500.0f));
+}
+#endif
+
 // =========================================================================
 // Kernel 4: Update Active Vision (110° FOV + Occlusion + Dual-Channel Delay)
 //           AND Build Canonical 32x68 Observation Directly into BrainInputBatch
@@ -1636,6 +1658,9 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         write_norm_vel(bvel, 1.0f / BALL_MAX_SPD, t + 3);
         write_body_rel(ego_pos, ego_rot, bpos, t + 6);
         write_body_vel(ego_rot, vsub(bvel, ego_vel), 1.0f / BALL_MAX_SPD, t + 9);
+#ifdef THRIVE_DIAG_NEARFIELD
+        write_nearfield(ego_pos, ego_rot, bpos, vsub(bvel, ego_vel), t + 40);
+#endif
         t[12] = czero(bang.x / BALL_MAX_ANG);
         t[13] = czero(bang.y / BALL_MAX_ANG);
         t[14] = czero(bang.z / BALL_MAX_ANG);
@@ -1686,6 +1711,9 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         write_norm_vel(sv, 1.0f / BALL_MAX_SPD, t + 3);
         write_body_rel(ego_pos, ego_rot, sp, t + 6);
         write_body_vel(ego_rot, vsub(sv, ego_vel), 1.0f / BALL_MAX_SPD, t + 9);
+#ifdef THRIVE_DIAG_NEARFIELD
+        write_nearfield(ego_pos, ego_rot, sp, vsub(sv, ego_vel), t + 40);
+#endif
         t[12] = czero(sn.x); t[13] = czero(sn.y); t[14] = czero(sn.z);
         t[15] = czero(sdt / 3.0f);
         t[16] = s_bounce ? 1.0f : 0.0f;

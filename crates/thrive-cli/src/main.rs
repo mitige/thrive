@@ -204,8 +204,11 @@ enum Command {
         #[arg(long)]
         checkpoint: PathBuf,
         /// Opponent ids (`supersonic-tactical` or any calibrated corpus boss); repeatable.
-        #[arg(long, required = true)]
+        #[arg(long)]
         opponent: Vec<String>,
+        /// Opponent `thrive` checkpoints (played under `Profile::elite()`); repeatable.
+        #[arg(long)]
+        opponent_ckpt: Vec<PathBuf>,
         #[arg(long, default_value_t = 2)]
         team_size: u32,
         #[arg(long, default_value_t = 32)]
@@ -433,6 +436,7 @@ fn main() -> Result<()> {
             ordinal,
             checkpoint,
             opponent,
+            opponent_ckpt,
             team_size,
             games,
             secs,
@@ -444,6 +448,7 @@ fn main() -> Result<()> {
             ordinal,
             &checkpoint,
             &opponent,
+            &opponent_ckpt,
             team_size,
             games,
             secs,

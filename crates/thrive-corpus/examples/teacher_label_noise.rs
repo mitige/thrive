@@ -81,12 +81,41 @@ struct Stats {
     z_acc: [f64; 5],
     z_mae: [f64; 5],
     z_btn: [f64; 3],
+    // SOFT marginal target sensitivity: mean |delta| per output and button-threshold (p > 0.5) flips
+    m_prev_abs: [f64; 8],
+    m_prev_flip: [f64; 3],
+    m_noise_abs: [[f64; 8]; 3],
+    m_noise_flip: [[f64; 3]; 3],
+    m_btn_p: [f64; 3],
+    m_btn_over_half: [f64; 3],
     // perturbation sensitivity per sigma
     p_idx: [f64; 3],
     p_steer: [f64; 3],
     p_throttle: [f64; 3],
     p_jump: [f64; 3],
     p_boost: [f64; 3],
+}
+
+/// Soft factored target: per-output marginals of the temperature-1 softmax over the 90-row table
+/// (`[0..5]` = marginal MEAN of the 5 analog axes, `[5..8]` = marginal probability of the 3 buttons).
+fn marginals(lg: &[f32; NUM_LOOKUP_ACTIONS], table: &[[f32; 8]; NUM_LOOKUP_ACTIONS]) -> [f32; 8] {
+    let mx = lg.iter().copied().filter(|l| l.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+    let mut out = [0.0_f32; 8];
+    let mut z = 0.0_f32;
+    for (r, &l) in lg.iter().enumerate() {
+        if !l.is_finite() {
+            continue;
+        }
+        let p = (l - mx).exp();
+        z += p;
+        for k in 0..8 {
+            out[k] += p * table[r][k];
+        }
+    }
+    for v in &mut out {
+        *v /= z.max(1e-12);
+    }
+    out
 }
 
 fn logits90(raw: &[f32]) -> [f32; NUM_LOOKUP_ACTIONS] {
@@ -151,16 +180,18 @@ fn run_bot(
             let raws = model.infer_raw_batch(batch, &flat);
 
             // Perturbed copies of the same observations (labels only; never fed back into play).
+            let mut pert_marg: Vec<Vec<[f32; 8]>> = Vec::with_capacity(SIGMAS.len());
             let mut pert_idx: Vec<Vec<usize>> = Vec::with_capacity(SIGMAS.len());
             for &sigma in &SIGMAS {
                 let noisy: Vec<f32> = flat.iter().map(|&v| v + sigma * normal(&mut rng)).collect();
                 let praws = model.infer_raw_batch(batch, &noisy);
+                pert_marg.push(praws.iter().map(|r| marginals(&logits90(r), &table)).collect());
                 pert_idx.push(praws.iter().map(|r| decode_discrete_logits(&logits90(r), &table).0).collect());
             }
 
             // Same world state, teacher's own previous action hidden (zeroed). Only meaningful for
             // stateless observation builders (the second build must not advance obs timers).
-            let mut zero_rows: Vec<(usize, [f32; 8])> = Vec::new();
+            let mut zero_rows: Vec<(usize, [f32; 8], [f32; 8])> = Vec::new();
             if prev_zero {
                 let mut flat_z = Vec::with_capacity(batch * obs_dim);
                 for &(_, cid, team) in &ids {
@@ -168,8 +199,9 @@ fn run_bot(
                     push_legacy_obs(model.obs_kind, &world, cid, [0.0; 8], &mut scratch, &mut flat_z);
                 }
                 for r in model.infer_raw_batch(batch, &flat_z) {
-                    let (zi, _, zrow, _) = decode_continuous_action(&logits90(&r), &table, 0.85);
-                    zero_rows.push((zi, zrow));
+                    let zl = logits90(&r);
+                    let (zi, _, zrow, _) = decode_continuous_action(&zl, &table, 0.85);
+                    zero_rows.push((zi, zrow, marginals(&zl, &table)));
                 }
             }
 
@@ -213,7 +245,32 @@ fn run_bot(
                         second = p;
                     }
                 }
-                if let Some(&(zi, zrow)) = zero_rows.get(b) {
+                let m_true = marginals(&lg, &table);
+                for k in 0..3 {
+                    st.m_btn_p[k] += f64::from(m_true[5 + k]);
+                    if m_true[5 + k] > 0.5 {
+                        st.m_btn_over_half[k] += 1.0;
+                    }
+                }
+                for (s, pm) in pert_marg.iter().enumerate() {
+                    for k in 0..8 {
+                        st.m_noise_abs[s][k] += f64::from((pm[b][k] - m_true[k]).abs());
+                    }
+                    for k in 0..3 {
+                        if (pm[b][5 + k] > 0.5) != (m_true[5 + k] > 0.5) {
+                            st.m_noise_flip[s][k] += 1.0;
+                        }
+                    }
+                }
+                if let Some(&(zi, zrow, zm)) = zero_rows.get(b) {
+                    for k in 0..8 {
+                        st.m_prev_abs[k] += f64::from((zm[k] - m_true[k]).abs());
+                    }
+                    for k in 0..3 {
+                        if (zm[5 + k] > 0.5) != (m_true[5 + k] > 0.5) {
+                            st.m_prev_flip[k] += 1.0;
+                        }
+                    }
                     st.z_n += 1.0;
                     if zi != idx {
                         st.z_idx += 1.0;
@@ -380,6 +437,27 @@ fn main() {
             st.t_throttle / pr,
             st.t_jump / pr
         );
+        let f8 = |a: &[f64; 8], d: f64| a.iter().map(|v| format!("{:.3}", v / d)).collect::<Vec<_>>().join("/");
+        let f3 = |a: &[f64; 3], d: f64| a.iter().map(|v| format!("{:.3}", v / d)).collect::<Vec<_>>().join("/");
+        println!(
+            "  SOFT marginal target: mean P(jump/boost/hb)={} | fraction of steps with P>0.5: {}",
+            f3(&st.m_btn_p, n),
+            f3(&st.m_btn_over_half, n)
+        );
+        for (s, sigma) in SIGMAS.iter().enumerate() {
+            println!(
+                "  SOFT target under obs noise sigma={sigma:<7}: mean|delta| thr/str/pit/yaw/rol/Pjmp/Pbst/Phb={} | P>0.5 flips jmp/bst/hb={}",
+                f8(&st.m_noise_abs[s], n),
+                f3(&st.m_noise_flip[s], n)
+            );
+        }
+        if st.z_n > 0.0 {
+            println!(
+                "  SOFT target, prev_action zeroed vs true : mean|delta| thr/str/pit/yaw/rol/Pjmp/Pbst/Phb={} | P>0.5 flips jmp/bst/hb={}",
+                f8(&st.m_prev_abs, st.z_n),
+                f3(&st.m_prev_flip, st.z_n)
+            );
+        }
         if st.z_n > 0.0 {
             let acc: Vec<String> = st.z_acc.iter().map(|v| format!("{:.2}", v / st.z_n)).collect();
             let mae: Vec<String> = st.z_mae.iter().map(|v| format!("{:.2}", v / st.z_n)).collect();

@@ -176,6 +176,10 @@ fn parse_stage_enum(tag: &str) -> Stage {
 
 /// Adaptive PFSP + PSRO + MO-MF-PBT + EGGROLL + Dusk crash-resumable GPU trainer (`S1 -> S5+`).
 pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
+    anyhow::ensure!(
+        std::env::var_os("THRIVE_OBS_DIAG_NEARFIELD").is_none(),
+        "THRIVE_OBS_DIAG_NEARFIELD is a diagnostic observation switch without CPU-reference parity; refusing to train lineage weights with it"
+    );
     let rdir = results_dir();
     let cdir = checkpoints_dir();
     fs::create_dir_all(&rdir)?;
@@ -818,12 +822,6 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             };
             let pre_es_snap = brain.params.snapshot_trainable(&env)?;
             let es_gate_seed = args.seed ^ ((iter as u64 + 1) * 0xE577);
-            let mut pre_m = MergedLoopWeights::new(&env)?;
-            pre_m.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
-            let pre_ev = gpu_eval_brain_vs_opponent(
-                env.clone(), &kernels, &brain, &pre_m, &es_opp,
-                2, 32, 120.0, 8, args.k_rollout, true, false, false, es_gate_seed,
-            )?;
             let es_rep = gpu_eggroll_es_burst(
                 env.clone(),
                 &kernels,
@@ -844,29 +842,47 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 true,
                 args.seed ^ ((iter as u64 + 1) * 0xE5E5),
             )?;
-            pre_m.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
-            let post_ev = gpu_eval_brain_vs_opponent(
-                env.clone(), &kernels, &brain, &pre_m, &es_opp,
-                2, 32, 120.0, 8, args.k_rollout, true, false, false, es_gate_seed,
+            // Acceptance gate: the post-ES weights must BEAT the pre-ES weights head-to-head with the
+            // 95% Wilson lower bound above 50% (64 x 120 s 2v2). The previous gate compared two 32-game
+            // win rates against a third party (often a ~95% blowout opponent) and accepted on +2 wins,
+            // which is within noise; both steps it accepted in the v8 run were followed by weaker
+            // checkpoints in 128-game offline evaluation (results/ENGINEERING_STATUS_2026-12-05.md).
+            let mut pre_ml = MergedLoopWeights::new(&env)?;
+            pre_ml.refresh_from_snapshot(&env, &kernels, &brain.params.layout, &pre_es_snap, args.k_rollout)?;
+            let mut post_m = MergedLoopWeights::new(&env)?;
+            post_m.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
+            let h2h = gpu_eval_brain_vs_opponent(
+                env.clone(),
+                &kernels,
+                &brain,
+                &post_m,
+                &GpuBrainOpponent::BrainSnapshot {
+                    id: "pre-es".into(),
+                    snap: &pre_es_snap,
+                    merged: &pre_ml,
+                    k_passes: args.k_rollout,
+                    use_elite: true,
+                },
+                2, 64, 120.0, 8, args.k_rollout, true, false, false, es_gate_seed,
             )?;
-            let pre_gd = pre_ev.goals_for - pre_ev.goals_against;
-            let post_gd = post_ev.goals_for - post_ev.goals_against;
-            let accepted = post_ev.win_rate >= pre_ev.win_rate + 0.06 && post_gd >= pre_gd + 5;
+            let accepted = h2h.wilson_ci_low > 0.5;
             if !accepted {
                 brain.params.restore_snapshot(&env, &pre_es_snap)?;
             }
             let emsg = format!(
-                "  [EGGROLL {}] vs {} | M={} fit_mean={:+.3} max={:+.3} dW={:.4} | gate {:.1}%({:+})->{:.1}%({:+}) accepted={}",
+                "  [EGGROLL {}] burst vs {} | M={} fit_mean={:+.3} max={:+.3} dW={:.4} | h2h post-vs-pre {:.1}% ({}W-{}D-{}L, 95%CI [{:.1}%,{:.1}%]) accepted={}",
                 args.stage_tag,
                 es_opp_label,
                 es_rep.num_perturb,
                 es_rep.mean_fitness,
                 es_rep.max_fitness,
                 es_rep.weight_delta_l2,
-                pre_ev.win_rate * 100.0,
-                pre_gd,
-                post_ev.win_rate * 100.0,
-                post_gd,
+                h2h.win_rate * 100.0,
+                h2h.wins,
+                h2h.draws,
+                h2h.losses,
+                h2h.wilson_ci_low * 100.0,
+                h2h.wilson_ci_high * 100.0,
                 accepted,
             );
             println!("{emsg}");
@@ -1195,12 +1211,68 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
 
                 let prev_active = active_mind;
                 let next_mind = (active_mind + 1) % pbt_minds.len();
-                let mut exploited = false;
-                let mut weight_jumped = true;
-                if !front.is_empty() && !front.contains(&next_mind) {
-                    // Exploit-and-explore from a 3D Pareto front leader!
-                    let leader = front[(rng.next_u64() as usize) % front.len()];
-                    weight_jumped = leader != prev_active;
+                // Source of the next segment's weights under the Pareto rule: a front leader, or the
+                // next mind's own stored weights when it is itself on the front.
+                let mut source = if !front.is_empty() && !front.contains(&next_mind) {
+                    front[(rng.next_u64() as usize) % front.len()]
+                } else {
+                    next_mind
+                };
+                if source != prev_active {
+                    // Jumping means DISCARDING the weights just trained for an older snapshot. The stored
+                    // scores are 32-game estimates taken at different times, so comparing them with a
+                    // 1.5% floor rolled the v8 run back to its luckiest evaluation every 40 iterations
+                    // (iterations 81-160 were trained twice and thrown away twice). Jump only if the
+                    // current weights LOSE to the candidate head-to-head: 95% Wilson upper bound below 50%.
+                    let cand_snap =
+                        WeightSnapshot::from_host_bf16(&env, &kernels, &pbt_minds[source].weights_bf16)?;
+                    let mut cand_ml = MergedLoopWeights::new(&env)?;
+                    cand_ml.refresh_from_snapshot(&env, &kernels, &brain.params.layout, &cand_snap, args.k_rollout)?;
+                    let h2h = gpu_eval_brain_vs_opponent(
+                        env.clone(),
+                        &kernels,
+                        &brain,
+                        &eval_merged,
+                        &GpuBrainOpponent::BrainSnapshot {
+                            id: "pbt-candidate".into(),
+                            snap: &cand_snap,
+                            merged: &cand_ml,
+                            k_passes: args.k_rollout,
+                            use_elite: true,
+                        },
+                        args.uniform_team_size.unwrap_or(2),
+                        64,
+                        120.0,
+                        8,
+                        args.k_rollout,
+                        true,
+                        false,
+                        false,
+                        args.seed ^ ((iter as u64 + 1) * 0xB7B7),
+                    )?;
+                    let keep_current = h2h.wilson_ci_high >= 0.5;
+                    let hmsg = format!(
+                        "  [MO-MF-PBT h2h] current vs mind #{} snapshot: {:.1}% ({}W-{}D-{}L, 95%CI [{:.1}%,{:.1}%]) -> {}",
+                        pbt_minds[source].id,
+                        h2h.win_rate * 100.0,
+                        h2h.wins,
+                        h2h.draws,
+                        h2h.losses,
+                        h2h.wilson_ci_low * 100.0,
+                        h2h.wilson_ci_high * 100.0,
+                        if keep_current { "keep current weights" } else { "jump to snapshot" }
+                    );
+                    println!("{hmsg}");
+                    log.log_line(&hmsg);
+                    if keep_current {
+                        source = prev_active;
+                    }
+                }
+                let exploited = source != next_mind;
+                let weight_jumped = source != prev_active;
+                if exploited {
+                    // Exploit-and-explore: inherit weights + mutated genome / multipliers from `source`.
+                    let leader = source;
                     let leader_w = pbt_minds[leader].weights_bf16.clone();
                     let child_g = pbt_minds[leader].genome.mutated(&priors, stage, &mut rng);
                     let jitter = |r: &mut SplitMix64, v: f32, lo: f32, hi: f32| -> f32 {
@@ -1215,19 +1287,20 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                     pbt_minds[next_mind].lr_mult = jitter(&mut rng, l_lr, 0.55, 1.55);
                     pbt_minds[next_mind].ent_mult = jitter(&mut rng, l_ent, 0.45, 1.75);
                     pbt_minds[next_mind].caps_mult = jitter(&mut rng, l_caps, 0.50, 1.60);
-                    exploited = true;
                 }
                 active_mind = next_mind;
-                let next_snap = WeightSnapshot::from_host_bf16(
-                    &env,
-                    &kernels,
-                    &pbt_minds[active_mind].weights_bf16,
-                )?;
-                brain.params.restore_snapshot(&env, &next_snap)?;
                 if weight_jumped {
+                    let next_snap = WeightSnapshot::from_host_bf16(
+                        &env,
+                        &kernels,
+                        &pbt_minds[active_mind].weights_bf16,
+                    )?;
+                    brain.params.restore_snapshot(&env, &next_snap)?;
                     optim.reset_optimizer_state(&env, &kernels)?;
                     iters_since_reset = 0;
                 }
+                // When the current weights are kept, the live FP32 master weights and the optimizer
+                // state continue untouched (no BF16 round trip, no AdamW reset).
                 let pmsg = format!(
                     "  [MO-MF-PBT P={}] front={} -> active mind #{} (exploit={} lr_m={:.2} ent_m={:.2} caps_m={:.2})",
                     pbt_minds.len(),

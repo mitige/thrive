@@ -51,12 +51,24 @@ fn load_bot(root: &Path, id: &str, acts: &HashMap<String, String>) -> Option<Cor
     spec.load_with_activation(act).ok()
 }
 
+/// Deviation of the executed (smoothed) control from the teacher's single un-smoothed label.
+#[derive(Default, Clone, Copy)]
+struct Dev {
+    n: f64,
+    steer_abs: f64,
+    throttle_abs: f64,
+    jump_label: f64,
+    jump_exec: f64,
+    jump_both: f64,
+}
+
 /// One decision of the blue teacher variant for a single car.
 fn decide(
     model: &mut CorpusModel,
     variant: Variant,
     obs: &[f32],
     rng: &mut SplitMix64,
+    dev: &mut Dev,
 ) -> (CarControls, [f32; 8]) {
     let base_raw = model.infer_raw(obs);
     match variant {
@@ -99,12 +111,24 @@ fn decide(
                 boost: 2 * votes[1] > n,
                 handbrake: 2 * votes[2] > n,
             };
+            dev.n += 1.0;
+            dev.steer_abs += f64::from((ctrl.steer - base.controls.steer).abs());
+            dev.throttle_abs += f64::from((ctrl.throttle - base.controls.throttle).abs());
+            if base.controls.jump {
+                dev.jump_label += 1.0;
+            }
+            if ctrl.jump {
+                dev.jump_exec += 1.0;
+            }
+            if ctrl.jump && base.controls.jump {
+                dev.jump_both += 1.0;
+            }
             (ctrl, base.rl_action_row)
         }
     }
 }
 
-/// Returns `(blue_goals, orange_goals)`.
+/// Returns `(blue_goals, orange_goals, deviation stats)`.
 fn play(
     teacher: &mut CorpusModel,
     opponent: &mut CorpusModel,
@@ -112,7 +136,8 @@ fn play(
     secs: f64,
     kickoff_shift: usize,
     seed: u64,
-) -> (u32, u32) {
+) -> (u32, u32, Dev) {
+    let mut dev = Dev::default();
     let mut rng = SplitMix64::new(seed);
     let mut world = EventSimWorld::new_standard_match(2);
     world.match_length_secs = secs;
@@ -133,7 +158,7 @@ fn play(
                 let mut obs = Vec::new();
                 if team == Team::Blue {
                     push_legacy_obs(teacher.obs_kind, &world, cid, p, &mut st_blue, &mut obs);
-                    let (ctrl, row) = decide(teacher, variant, &obs, &mut rng);
+                    let (ctrl, row) = decide(teacher, variant, &obs, &mut rng, &mut dev);
                     controls[ci] = ctrl;
                     prev.insert(cid, row);
                 } else {
@@ -155,7 +180,7 @@ fn play(
             prev.clear();
         }
     }
-    (world.blue_score, world.orange_score)
+    (world.blue_score, world.orange_score, dev)
 }
 
 fn main() {
@@ -164,6 +189,8 @@ fn main() {
     let mut opponent_id = String::from("pluto-v1-1s");
     let mut secs = 120.0_f64;
     let mut games = 8usize;
+    let mut sigmas: Vec<f32> = vec![0.01, 0.03];
+    let mut baselines = true;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -172,6 +199,15 @@ fn main() {
             "--opponent" => opponent_id = args.next().expect("--opponent <id>"),
             "--secs" => secs = args.next().and_then(|v| v.parse().ok()).expect("--secs <f64>"),
             "--games" => games = args.next().and_then(|v| v.parse().ok()).expect("--games <usize>"),
+            "--sigmas" => {
+                sigmas = args
+                    .next()
+                    .expect("--sigmas a,b,c")
+                    .split(',')
+                    .map(|v| v.parse().expect("sigma must be a float"))
+                    .collect();
+            }
+            "--no-baselines" => baselines = false,
             other => panic!("unknown argument {other}"),
         }
     }
@@ -182,17 +218,19 @@ fn main() {
     let teacher = load_bot(&root, &teacher_id, &acts).expect("teacher could not be loaded");
     let opponent = load_bot(&root, &opponent_id, &acts).expect("opponent could not be loaded");
 
-    let variants = [
-        Variant::Argmax,
-        Variant::Equalized,
-        Variant::Smoothed { sigma: 0.01, n: 8 },
-        Variant::Smoothed { sigma: 0.03, n: 8 },
-    ];
+    let mut variants = Vec::new();
+    if baselines {
+        variants.push(Variant::Argmax);
+        variants.push(Variant::Equalized);
+    }
+    for &sigma in &sigmas {
+        variants.push(Variant::Smoothed { sigma, n: 8 });
+    }
     println!(
         "teacher={teacher_id} (blue, variant) vs opponent={opponent_id} (orange, argmax) | 2v2 raw controls, no envelope | {games} x {secs:.0}s per variant"
     );
     for variant in variants {
-        let results: Vec<(u32, u32)> = std::thread::scope(|scope| {
+        let results: Vec<(u32, u32, Dev)> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..games)
                 .map(|g| {
                     let mut t = teacher.clone();
@@ -203,7 +241,14 @@ fn main() {
             handles.into_iter().map(|h| h.join().expect("match thread panicked")).collect()
         });
         let (mut w, mut d, mut l, mut gf, mut ga) = (0, 0, 0, 0, 0);
-        for (b, o) in &results {
+        let mut dv = Dev::default();
+        for (b, o, d1) in &results {
+            dv.n += d1.n;
+            dv.steer_abs += d1.steer_abs;
+            dv.throttle_abs += d1.throttle_abs;
+            dv.jump_label += d1.jump_label;
+            dv.jump_exec += d1.jump_exec;
+            dv.jump_both += d1.jump_both;
             gf += b;
             ga += o;
             match b.cmp(o) {
@@ -212,6 +257,18 @@ fn main() {
                 std::cmp::Ordering::Less => l += 1,
             }
         }
-        println!("  {variant:?}: {w}W-{d}D-{l}L goals {gf}:{ga}");
+        if dv.n > 0.0 {
+            println!(
+                "  {variant:?}: {w}W-{d}D-{l}L goals {gf}:{ga} | vs single equalized label: steer mae={:.3} throttle mae={:.3} jump P/R={:.2}/{:.2} (label base {:.1}%, executed {:.1}%)",
+                dv.steer_abs / dv.n,
+                dv.throttle_abs / dv.n,
+                dv.jump_both / dv.jump_exec.max(1.0),
+                dv.jump_both / dv.jump_label.max(1.0),
+                100.0 * dv.jump_label / dv.n,
+                100.0 * dv.jump_exec / dv.n
+            );
+        } else {
+            println!("  {variant:?}: {w}W-{d}D-{l}L goals {gf}:{ga}");
+        }
     }
 }

@@ -7,7 +7,7 @@
 
 use crate::gpu_pipeline::load_calibrated_corpus_models;
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thrive_brain::{GpuBrain, MergedLoopWeights, PrecisionMode, load_bf16_checkpoint};
 use thrive_cuda::CudaEnv;
@@ -19,6 +19,7 @@ pub fn run_eval_vs_cmd(
     ordinal: usize,
     checkpoint: &Path,
     opponents: &[String],
+    opponent_ckpts: &[PathBuf],
     team_size: u32,
     games: usize,
     secs: f32,
@@ -51,6 +52,57 @@ pub fn run_eval_vs_cmd(
         secs,
         k_passes
     );
+    // Checkpoint-vs-checkpoint: the opponent is another `thrive` brain, always under `Profile::elite()`.
+    for ock in opponent_ckpts {
+        let mut obrain = GpuBrain::new_random(&env, &kernels, seed ^ 0x0BB0, PrecisionMode::Bf16TensorCore)?;
+        let (oparams, ometa) = load_bf16_checkpoint(&env, &kernels, ock)
+            .with_context(|| format!("Failed to load opponent checkpoint {}", ock.display()))?;
+        obrain.params = oparams;
+        let osnap = obrain.params.snapshot_trainable(&env)?;
+        let mut omerged = MergedLoopWeights::new(&env)?;
+        omerged.refresh_from_brain(&env, &kernels, &obrain, k_passes)?;
+        let label = format!(
+            "ckpt:{}({}M ev)",
+            ock.file_stem().and_then(|s| s.to_str()).unwrap_or("?"),
+            ometa.total_events / 1_000_000
+        );
+        let opp = GpuBrainOpponent::BrainSnapshot {
+            id: label.clone(),
+            snap: &osnap,
+            merged: &omerged,
+            k_passes,
+            use_elite: true,
+        };
+        let rep = gpu_eval_brain_vs_opponent(
+            env.clone(),
+            &kernels,
+            &brain,
+            &merged,
+            &opp,
+            team_size,
+            games,
+            secs,
+            8,
+            k_passes,
+            !machine,
+            stochastic,
+            false,
+            seed,
+        )?;
+        println!(
+            "  vs {:<34}: {:>5.1}% ({}W-{}D-{}L, goals {}:{}, 95%CI [{:.1}%,{:.1}%]) | {:.1}s",
+            label,
+            rep.win_rate * 100.0,
+            rep.wins,
+            rep.draws,
+            rep.losses,
+            rep.goals_for,
+            rep.goals_against,
+            rep.wilson_ci_low * 100.0,
+            rep.wilson_ci_high * 100.0,
+            rep.wall_secs
+        );
+    }
     for opp_id in opponents {
         let opp = if opp_id == "supersonic-tactical" {
             GpuBrainOpponent::SupersonicTactical

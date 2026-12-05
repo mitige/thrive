@@ -239,6 +239,10 @@ pub fn gpu_run_s0_distillation(
     let diag_machine_obs = std::env::var_os("THRIVE_S0_DIAG_MACHINE_OBS").is_some();
     //   THRIVE_S0_DIAG_FREEZE_AFTER=N -> stop harvesting after N chunks and keep training on the frozen
     //                                    ring (overfit sanity test: can the student fit a FIXED dataset?)
+    //   THRIVE_S0_DIAG_TRUE_PREV=1    -> in teacher arenas, let the student SEE the teacher's true previous
+    //                                    action (no anti-copycat randomisation) to measure how much of the
+    //                                    imitation error is the hidden `prev_action` input of the teacher.
+    let diag_true_prev = std::env::var_os("THRIVE_S0_DIAG_TRUE_PREV").is_some();
     let diag_freeze_after: Option<usize> = std::env::var("THRIVE_S0_DIAG_FREEZE_AFTER")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -461,6 +465,8 @@ pub fn gpu_run_s0_distillation(
             {
                 let bi = b_agents as i32;
                 let ti = t as i32;
+                // `-1` selects the kernel's exact-teacher-sync mode (true prev action in the student's obs).
+                let rec_arena_end = if diag_true_prev && !is_dagger { -1i32 } else { student_arena_end };
                 let step_seed = (chunk as u32)
                     .wrapping_mul(2654435761u32)
                     .wrapping_add((t as u32).wrapping_mul(40503u32))
@@ -475,7 +481,7 @@ pub fn gpu_run_s0_distillation(
                         .launch_builder(&ops.fn_rec_s0_teacher)
                         .arg(&bi)
                         .arg(&ti)
-                        .arg(&student_arena_end)
+                        .arg(&rec_arena_end)
                         .arg(&step_seed)
                         .arg(&blue_cars_d)
                         .arg(&mirror_x)
@@ -1078,8 +1084,11 @@ pub fn gpu_run_s0_distillation(
     }
 
     ensure!(
-        !diag_machine_obs && diag_freeze_after.is_none(),
-        "THRIVE_S0_DIAG_MACHINE_OBS / THRIVE_S0_DIAG_FREEZE_AFTER diagnostic run finished: aborting before audits/checkpoints (never part of the lineage)"
+        !diag_machine_obs
+            && diag_freeze_after.is_none()
+            && !diag_true_prev
+            && std::env::var_os("THRIVE_OBS_DIAG_NEARFIELD").is_none(),
+        "THRIVE_S0_DIAG_MACHINE_OBS / THRIVE_S0_DIAG_FREEZE_AFTER / THRIVE_S0_DIAG_TRUE_PREV / THRIVE_OBS_DIAG_NEARFIELD diagnostic run finished: aborting before audits/checkpoints (never part of the lineage)"
     );
 
     // =========================================================================

@@ -85,21 +85,28 @@ impl GpuVisionMotorBatch {
         let n_arenas = arenas.n_arenas;
         let n_cars = n_arenas * MAX_CARS_PER_ARENA;
 
-        let fn_init_cars = env.load_kernel("gpu_obs_motor", GPU_OBS_MOTOR_CU, "vm_init_cars")?;
+        // DIAGNOSTIC ONLY: `THRIVE_OBS_DIAG_NEARFIELD=1` compiles extra near-field ball features into
+        // unused token slots (see `write_nearfield` in the kernel). Default source is unchanged.
+        let obs_src = if std::env::var_os("THRIVE_OBS_DIAG_NEARFIELD").is_some() {
+            format!("#define THRIVE_DIAG_NEARFIELD 1\n{GPU_OBS_MOTOR_CU}")
+        } else {
+            GPU_OBS_MOTOR_CU.to_string()
+        };
+        let fn_init_cars = env.load_kernel("gpu_obs_motor", obs_src.as_str(), "vm_init_cars")?;
         let fn_push_ring = env.load_kernel(
             "gpu_obs_motor",
-            GPU_OBS_MOTOR_CU,
+            obs_src.as_str(),
             "vm_push_ring_and_handle_resets",
         )?;
         let fn_step_motor =
-            env.load_kernel("gpu_obs_motor", GPU_OBS_MOTOR_CU, "vm_step_motor_120hz")?;
+            env.load_kernel("gpu_obs_motor", obs_src.as_str(), "vm_step_motor_120hz")?;
         let fn_vision_obs = env.load_kernel(
             "gpu_obs_motor",
-            GPU_OBS_MOTOR_CU,
+            obs_src.as_str(),
             "vm_vision_and_canonical_obs",
         )?;
         let fn_sample_actor =
-            env.load_kernel("gpu_obs_motor", GPU_OBS_MOTOR_CU, "vm_sample_actor_to_motor")?;
+            env.load_kernel("gpu_obs_motor", obs_src.as_str(), "vm_sample_actor_to_motor")?;
 
         let last_kickoff_seen = env.alloc_u32(n_arenas)?;
         let ring_head = env.stream.alloc_zeros::<i32>(n_arenas)?;
