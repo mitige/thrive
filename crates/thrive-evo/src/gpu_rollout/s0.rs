@@ -4,7 +4,8 @@
 use anyhow::{Result, ensure};
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use thrive_brain::{
@@ -37,6 +38,7 @@ use super::rollout::{
 // =========================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GpuS0Config {
     pub n_arenas: usize,              // e.g. 512 mixed 70% 2v2 / 20% 1v1 / 10% 3v3
     pub steps_per_chunk: usize,       // e.g. 48 steps -> ~46.7k transitions/chunk
@@ -52,6 +54,18 @@ pub struct GpuS0Config {
     pub eval_games_vs_supersonic: usize, // e.g. 40 full 5-min 2v2 matches
     pub eval_match_secs: f32,         // 300.0 (full 5-min regulation + OT!)
     pub seed: u64,
+    // ---- S0-XL long-horizon DAgger controls (defaults reproduce the original short S0 run) ----
+    /// Run the strength probe (vs supersonic / pluto / kairo) every N chunks.
+    pub mid_eval_every_chunks: usize,
+    pub mid_eval_games: usize,
+    pub mid_eval_secs: f32,
+    /// Explicit chunk at which the late (high student share + deterministic tail) DAgger phase starts.
+    pub late_dagger_start_chunk: Option<usize>,
+    /// Crash-resumable rolling lineage checkpoints every N chunks (0 = disabled).
+    pub rolling_ckpt_every_chunks: usize,
+    pub rolling_ckpt_dir: Option<PathBuf>,
+    /// Parent lineage node every rolling checkpoint is chained to (the `--resume` checkpoint).
+    pub rolling_parent: Option<LineageMetadata>,
 }
 
 impl Default for GpuS0Config {
@@ -71,6 +85,13 @@ impl Default for GpuS0Config {
             eval_games_vs_supersonic: 40,
             eval_match_secs: 300.0,
             seed: 0x5060_2026,
+            mid_eval_every_chunks: 8,
+            mid_eval_games: 16,
+            mid_eval_secs: 60.0,
+            late_dagger_start_chunk: None,
+            rolling_ckpt_every_chunks: 0,
+            rolling_ckpt_dir: None,
+            rolling_parent: None,
         }
     }
 }
@@ -95,6 +116,89 @@ pub struct GpuS0Report {
     pub peak_vram_mib: f64,
     pub checkpoint_sha256: String,
     pub checkpoint_bytes: u64,
+}
+
+/// Honest per-channel imitation diagnostics (student `actor_g` mean vs teacher label) accumulated on
+/// the sampled-metric minibatches of one chunk: 3-class agreement + mean abs error on the analog axes,
+/// precision / recall / base-rate on the masked binary buttons.
+#[derive(Debug, Clone, Default)]
+struct ImitDiag {
+    rows: f64,
+    cont_abs: [f64; 5],
+    cont_acc: [f64; 5],
+    bin_n: [f64; 3],
+    bin_pos: [f64; 3],
+    bin_tp: [f64; 3],
+    bin_fp: [f64; 3],
+    bin_fn: [f64; 3],
+}
+
+impl ImitDiag {
+    fn class3(v: f32) -> i8 {
+        if v > 0.5 {
+            1
+        } else if v < -0.5 {
+            -1
+        } else {
+            0
+        }
+    }
+
+    fn accumulate(&mut self, actor: &[f32], tgt_cont: &[f32], tgt_bin: &[f32], bin_mask: &[u32], b: usize) {
+        let stride = 2 * ACTOR_CONT + ACTOR_BIN;
+        let sp = |x: f32| if x > 20.0 { x } else { x.exp().ln_1p() };
+        for r in 0..b {
+            let a = &actor[r * stride..(r + 1) * stride];
+            for i in 0..5 {
+                let al = sp(a[2 * i]) + 1.0;
+                let be = sp(a[2 * i + 1]) + 1.0;
+                let v_s = (2.24 * (al / (al + be)) - 1.12).clamp(-1.0, 1.0);
+                let v_t = (2.24 * tgt_cont[r * ACTOR_CONT + i] - 1.12).clamp(-1.0, 1.0);
+                self.cont_abs[i] += f64::from((v_s - v_t).abs());
+                if Self::class3(v_s) == Self::class3(v_t) {
+                    self.cont_acc[i] += 1.0;
+                }
+            }
+            for j in 0..3 {
+                if bin_mask[r * ACTOR_BIN + j] == 0 {
+                    continue;
+                }
+                let pred = a[2 * ACTOR_CONT + j] >= 0.0;
+                let pos = tgt_bin[r * ACTOR_BIN + j] > 0.5;
+                self.bin_n[j] += 1.0;
+                match (pred, pos) {
+                    (true, true) => {
+                        self.bin_tp[j] += 1.0;
+                        self.bin_pos[j] += 1.0;
+                    }
+                    (true, false) => self.bin_fp[j] += 1.0,
+                    (false, true) => {
+                        self.bin_fn[j] += 1.0;
+                        self.bin_pos[j] += 1.0;
+                    }
+                    (false, false) => {}
+                }
+            }
+        }
+        self.rows += b as f64;
+    }
+
+    fn summary(&self) -> String {
+        if self.rows < 1.0 {
+            return String::new();
+        }
+        let n = self.rows;
+        let acc: Vec<String> = self.cont_acc.iter().map(|v| format!("{:.2}", v / n)).collect();
+        let mae: Vec<String> = self.cont_abs.iter().map(|v| format!("{:.2}", v / n)).collect();
+        let mut s = format!(" | imit thr/str/pit/yaw/rol acc={} mae={}", acc.join("/"), mae.join("/"));
+        for (j, name) in ["jmp", "bst", "hb"].iter().enumerate() {
+            let prec = self.bin_tp[j] / (self.bin_tp[j] + self.bin_fp[j]).max(1.0);
+            let rec = self.bin_tp[j] / (self.bin_tp[j] + self.bin_fn[j]).max(1.0);
+            let base = 100.0 * self.bin_pos[j] / self.bin_n[j].max(1.0);
+            s.push_str(&format!(" {name} P/R={prec:.2}/{rec:.2}({base:.1}%)"));
+        }
+        s
+    }
 }
 
 /// Stage `S0` GPU-Resident High-SSL Distillation + `DAgger` + Cerebellar World-Model Lock +
@@ -123,7 +227,14 @@ pub fn gpu_run_s0_distillation(
     let orange_cars_d = env.stream.clone_htod(&orange_cars_h)?;
 
     let mut arenas = GpuArenaBatch::new_curriculum_mix(env.clone(), cfg.n_arenas, 45.0, cfg.seed)?;
-    let mut vm = GpuVisionMotorBatch::new(env.clone(), &arenas, true, cfg.seed ^ 0xE117)?;
+    // DIAGNOSTIC-ONLY switches (never used for lineage training; the run aborts before any checkpoint):
+    //   THRIVE_S0_DIAG=1              -> print teacher-label chatter statistics per chunk
+    //   THRIVE_S0_DIAG_MACHINE_OBS=1  -> build zero-lag omniscient `Profile::machine()` observations to
+    //                                    measure how much of the imitation error is perceptual.
+    let diag_labels = std::env::var_os("THRIVE_S0_DIAG").is_some();
+    let diag_machine_obs = std::env::var_os("THRIVE_S0_DIAG_MACHINE_OBS").is_some();
+    let obs_elite = !diag_machine_obs;
+    let mut vm = GpuVisionMotorBatch::new(env.clone(), &arenas, obs_elite, cfg.seed ^ 0xE117)?;
     let mut ctrl_mask_zero = vec![0u32; cfg.n_arenas * MAX_CARS_PER_ARENA];
     let mut ctrl_mask_blue = vec![0u32; cfg.n_arenas * MAX_CARS_PER_ARENA];
     for &c in &blue_cars_h {
@@ -207,6 +318,7 @@ pub fn gpu_run_s0_distillation(
     let mut final_critic_loss = 0.0_f32;
     let mut peak_vram_mib = nvml_vram_used_mib(&env);
     let chunk_rows = t_steps * b_agents;
+    let mut rolling_written: Vec<(usize, PathBuf)> = Vec::new();
 
     for chunk in 0..cfg.total_chunks {
         let th0 = Instant::now();
@@ -224,13 +336,15 @@ pub fn gpu_run_s0_distillation(
         // AND full open-play midgame, low-boost rotations, aerials, backboard clears, and sustained rallies!
         if chunk % 8 == 0 {
             arenas.reset_all(cfg.seed ^ ((chunk as u64).wrapping_mul(0x9E37_79B9)))?;
-            vm.reinit(&arenas, true, cfg.seed ^ (chunk as u64 + 17))?;
+            vm.reinit(&arenas, obs_elite, cfg.seed ^ (chunk as u64 + 17))?;
             boss_pool.reset_all_state(&arenas)?;
             brain.ops.zero_f32(&env, &mut brain_in.z_prev, b_agents * D_MODEL)?;
             env.stream.memcpy_dtod(&arenas.kickoff_idx, &mut prev_kick_z)?;
         }
 
-        let late_dagger_start = if cfg.dagger_start_chunk == 0 {
+        let late_dagger_start = if let Some(lds) = cfg.late_dagger_start_chunk {
+            lds.max(cfg.dagger_start_chunk)
+        } else if cfg.dagger_start_chunk == 0 {
             0
         } else {
             ((cfg.total_chunks * 55) / 100).max(cfg.dagger_start_chunk)
@@ -581,6 +695,53 @@ pub fn gpu_run_s0_distillation(
 
         total_harvested += chunk_rows as u64;
         env.sync()?;
+        if diag_labels && (chunk + 1) % 4 == 0 {
+            let raw = env.stream.clone_dtoh(&raw_ctrl_tb)?;
+            let cls = |v: f32| if v > 0.5 { 1i8 } else if v < -0.5 { -1 } else { 0 };
+            let (mut pairs, mut steer_chg, mut steer_flip, mut thr_chg, mut jmp_chg, mut d_steer) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut rows, mut steer_mid, mut thr_mid) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for t in 0..t_steps {
+                for b in 0..b_agents {
+                    let c1 = &raw[(t * b_agents + b) * 8..(t * b_agents + b) * 8 + 8];
+                    rows += 1.0;
+                    if c1[1].abs() > 0.1 && c1[1].abs() < 0.9 {
+                        steer_mid += 1.0;
+                    }
+                    if c1[0].abs() > 0.1 && c1[0].abs() < 0.9 {
+                        thr_mid += 1.0;
+                    }
+                    if t + 1 < t_steps {
+                        let c2 = &raw[((t + 1) * b_agents + b) * 8..((t + 1) * b_agents + b) * 8 + 8];
+                        pairs += 1.0;
+                        d_steer += f64::from((c2[1] - c1[1]).abs());
+                        if cls(c1[1]) != cls(c2[1]) {
+                            steer_chg += 1.0;
+                        }
+                        if cls(c1[1]) * cls(c2[1]) == -1 {
+                            steer_flip += 1.0;
+                        }
+                        if cls(c1[0]) != cls(c2[0]) {
+                            thr_chg += 1.0;
+                        }
+                        if (c1[5] > 0.5) != (c2[5] > 0.5) {
+                            jmp_chg += 1.0;
+                        }
+                    }
+                }
+            }
+            println!(
+                "  [S0 DIAG labels] machine_obs={} | steer class-change/step={:.3} sign-flip/step={:.3} mean|dsteer|={:.3} | thr change={:.3} | jump toggle={:.3} | analog-mid frac steer={:.3} thr={:.3}",
+                diag_machine_obs,
+                steer_chg / pairs.max(1.0),
+                steer_flip / pairs.max(1.0),
+                d_steer / pairs.max(1.0),
+                thr_chg / pairs.max(1.0),
+                jmp_chg / pairs.max(1.0),
+                steer_mid / rows.max(1.0),
+                thr_mid / rows.max(1.0)
+            );
+        }
         harvest_wall += th0.elapsed().as_secs_f64();
 
         // Shuffle & stream mini-batches uniformly across ALL filled slots of the 4-slot GPU Ring Replay Buffer!
@@ -591,6 +752,7 @@ pub fn gpu_run_s0_distillation(
         let mut chunk_wm_sum = 0.0_f64;
         let mut chunk_cr_sum = 0.0_f64;
         let mut chunk_cnt = 0usize;
+        let mut imit = ImitDiag::default();
 
         let n_mb = cfg.updates_per_chunk.max(1);
         let warmup_steps = (total_updates_planned / 20).clamp(50, 250);
@@ -665,6 +827,13 @@ pub fn gpu_run_s0_distillation(
                 &mut mb_sc.loss_tmp,
                 cfg.minibatch_size,
             )?;
+            if sample_metrics {
+                let ag_h = env.stream.clone_dtoh(&trace.actor_g_out)?;
+                let tc_h = env.stream.clone_dtoh(&mb_sc.cont_u01)?;
+                let tb_h = env.stream.clone_dtoh(&mb_sc.bin_taken)?;
+                let bm_h = env.stream.clone_dtoh(&mb_sc.bin_mask)?;
+                imit.accumulate(&ag_h, &tc_h, &tb_h, &bm_h, cfg.minibatch_size);
+            }
 
             // Cerebellar World-Model MSE loss (10.0x head / 0.35x trunk locks held-out wm_cos >= 0.95 cleanly!)
             ops.world_model_mse_grad(
@@ -762,7 +931,7 @@ pub fn gpu_run_s0_distillation(
         }
         if (chunk + 1) % 4 == 0 || chunk + 1 == cfg.total_chunks {
             println!(
-                "  [S0 GPU] chunk {:>2}/{} | harvested {:>9} | upd {:>5} | act_loss {:.4} | wm_loss {:.5} | cr_loss {:.4} | vram {:.0} MiB | {:.1}s",
+                "  [S0 GPU] chunk {:>2}/{} | harvested {:>9} | upd {:>5} | act_loss {:.4} | wm_loss {:.5} | cr_loss {:.4} | stu {}/{} | vram {:.0} MiB | {:.1}s{}",
                 chunk + 1,
                 cfg.total_chunks,
                 total_harvested,
@@ -770,11 +939,49 @@ pub fn gpu_run_s0_distillation(
                 final_actor_loss,
                 final_wm_loss,
                 final_critic_loss,
+                n_student_blue,
+                b_agents,
                 peak_vram_mib,
-                t0.elapsed().as_secs_f64()
+                t0.elapsed().as_secs_f64(),
+                imit.summary()
             );
+            let _ = std::io::stdout().flush();
         }
-        if (chunk + 1) % 8 == 0 && chunk + 1 < cfg.total_chunks {
+        // Crash-resumable rolling lineage checkpoint (child of the `--resume` parent; keeps last 4 + every 5th).
+        if cfg.rolling_ckpt_every_chunks > 0
+            && (chunk + 1) % cfg.rolling_ckpt_every_chunks == 0
+            && chunk + 1 < cfg.total_chunks
+            && let (Some(parent), Some(dir)) = (&cfg.rolling_parent, &cfg.rolling_ckpt_dir)
+        {
+            let sha_now = brain.params.weights_sha256_bf16(&env)?;
+            let child = LineageMetadata::child(
+                parent,
+                "S0-DAgger",
+                sha_now,
+                parent.total_events + total_harvested,
+                parent.total_updates + optim.step,
+                format!(
+                    "S0-XL rolling chunk {}/{} upd={} act_loss={:.4} wm_loss={:.5}",
+                    chunk + 1,
+                    cfg.total_chunks,
+                    global_update,
+                    final_actor_loss,
+                    final_wm_loss
+                ),
+            );
+            let idx = (chunk + 1) / cfg.rolling_ckpt_every_chunks;
+            let path = dir.join(format!("rolling_s0xl_c{:05}.thrv", chunk + 1));
+            let (_bytes, csha) = save_bf16_checkpoint(&env, &brain.params, &child, &path)?;
+            println!("  [S0 ROLLING] saved {} (sha={}..)", path.display(), &csha[..16]);
+            rolling_written.push((idx, path));
+            while rolling_written.len() > 4 {
+                let (old_idx, old_path) = rolling_written.remove(0);
+                if old_idx % 5 != 0 {
+                    let _ = std::fs::remove_file(&old_path);
+                }
+            }
+        }
+        if (chunk + 1) % cfg.mid_eval_every_chunks.max(1) == 0 && chunk + 1 < cfg.total_chunks {
             merged.refresh_from_brain(&env, kernels, brain, cfg.k_train)?;
             let probe = gpu_eval_brain_vs_opponent(
                 env.clone(),
@@ -783,8 +990,8 @@ pub fn gpu_run_s0_distillation(
                 &merged,
                 &GpuBrainOpponent::SupersonicTactical,
                 2,
-                16,
-                60.0,
+                cfg.mid_eval_games,
+                cfg.mid_eval_secs,
                 cfg.tick_skip,
                 cfg.k_train,
                 true,
@@ -818,8 +1025,8 @@ pub fn gpu_run_s0_distillation(
                             mode: *omode,
                         },
                         2,
-                        16,
-                        60.0,
+                        cfg.mid_eval_games,
+                        cfg.mid_eval_secs,
                         cfg.tick_skip,
                         cfg.k_train,
                         true,
@@ -844,8 +1051,14 @@ pub fn gpu_run_s0_distillation(
                 bst_pct,
                 probe.kinematics.car_cam_fraction * 100.0
             );
+            let _ = std::io::stdout().flush();
         }
     }
+
+    ensure!(
+        !diag_machine_obs,
+        "THRIVE_S0_DIAG_MACHINE_OBS diagnostic run finished: aborting before audits/checkpoints (never part of the lineage)"
+    );
 
     // =========================================================================
     // Held-out Cerebellar World-Model Cosine + Detached Zero-Leakage NeuralSelfMirror Audit!

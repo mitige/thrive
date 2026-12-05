@@ -89,6 +89,34 @@ enum Command {
         out_ckpt: PathBuf,
         #[arg(long, default_value_t = 0x5060_2026)]
         seed: u64,
+        /// S0-XL: Blue imitation teacher id (default `glaze-2s-147b`).
+        #[arg(long)]
+        teacher: Option<String>,
+        /// S0-XL: peak learning rate override (default 8.5e-4 fresh / 2.2e-4 resume).
+        #[arg(long)]
+        lr_start: Option<f32>,
+        /// S0-XL: final cosine learning rate override (default 3e-5).
+        #[arg(long)]
+        lr_end: Option<f32>,
+        #[arg(long, default_value_t = 256)]
+        minibatch_size: usize,
+        #[arg(long, default_value_t = 0.65)]
+        dagger_student_prob: f32,
+        /// S0-XL: first chunk with live `Profile::elite()` student DAgger arenas (default 20-25% of run).
+        #[arg(long)]
+        dagger_start_chunk: Option<usize>,
+        /// S0-XL: first chunk of the late (full student share) DAgger phase (default 55% of run).
+        #[arg(long)]
+        late_dagger_start_chunk: Option<usize>,
+        #[arg(long, default_value_t = 8)]
+        mid_eval_every: usize,
+        #[arg(long, default_value_t = 16)]
+        mid_eval_games: usize,
+        #[arg(long, default_value_t = 60.0)]
+        mid_eval_secs: f32,
+        /// S0-XL: crash-resumable rolling lineage checkpoint every N chunks (0 = off; needs --resume).
+        #[arg(long, default_value_t = 0)]
+        rolling_every: usize,
     },
     /// Crash-resumable GPU-resident RL + PFSP/PSRO + EGGROLL + Dusk training (`S1 -> S5+`) preserving unbroken SHA-256 lineage.
     GpuTrain {
@@ -258,6 +286,17 @@ fn main() -> Result<()> {
             eval_secs,
             out_ckpt,
             seed,
+            teacher,
+            lr_start,
+            lr_end,
+            minibatch_size,
+            dagger_student_prob,
+            dagger_start_chunk,
+            late_dagger_start_chunk,
+            mid_eval_every,
+            mid_eval_games,
+            mid_eval_secs,
+            rolling_every,
         } => cmd::s0::run_gpu_s0_cmd(
             ordinal,
             resume,
@@ -269,6 +308,19 @@ fn main() -> Result<()> {
             eval_secs,
             out_ckpt,
             seed,
+            &cmd::s0::S0XlOptions {
+                teacher,
+                lr_start,
+                lr_end,
+                minibatch_size,
+                dagger_student_prob,
+                dagger_start_chunk,
+                late_dagger_start_chunk,
+                mid_eval_every,
+                mid_eval_games,
+                mid_eval_secs,
+                rolling_every,
+            },
         ),
         Command::GpuTrain {
             ordinal,

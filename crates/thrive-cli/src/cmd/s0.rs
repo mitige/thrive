@@ -21,6 +21,22 @@ use thrive_kernels::KernelBank;
 // 1. Stage S0 GPU High-SSL Distillation & World-Model Lock (`thrive gpu-s0`)
 // =========================================================================
 
+/// Long-horizon S0-XL DAgger controls (all defaults reproduce the original short S0 run).
+#[derive(Debug, Clone)]
+pub struct S0XlOptions {
+    pub teacher: Option<String>,
+    pub lr_start: Option<f32>,
+    pub lr_end: Option<f32>,
+    pub minibatch_size: usize,
+    pub dagger_student_prob: f32,
+    pub dagger_start_chunk: Option<usize>,
+    pub late_dagger_start_chunk: Option<usize>,
+    pub mid_eval_every: usize,
+    pub mid_eval_games: usize,
+    pub mid_eval_secs: f32,
+    pub rolling_every: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_gpu_s0_cmd(
     ordinal: usize,
@@ -33,6 +49,7 @@ pub fn run_gpu_s0_cmd(
     eval_secs: f32,
     out_ckpt: PathBuf,
     seed: u64,
+    xl: &S0XlOptions,
 ) -> Result<()> {
     let rdir = results_dir();
     let cdir = checkpoints_dir();
@@ -49,7 +66,7 @@ pub fn run_gpu_s0_cmd(
     // 1-step (66.7 ms) cerebellar stick anticipation (empirically verified #1 teacher under strict
     // unmodified Profile::elite(): 84.4% (51:17) vs pluto-v1-1s vs mechanoid 65.6% / requv7 43.8%),
     // while Orange rotates across ALL 8 calibrated SSL corpus opponents!
-    let teacher_order = [
+    let mut teacher_order = vec![
         "glaze-2s-147b",
         "mechanoid-latest",
         "requv7-apex",
@@ -59,6 +76,14 @@ pub fn run_gpu_s0_cmd(
         "pluto-v1-1s",
         "nyxcontinuos-test",
     ];
+    if let Some(tid) = xl.teacher.as_deref() {
+        let pos = teacher_order
+            .iter()
+            .position(|id| *id == tid)
+            .with_context(|| format!("--teacher {tid} is not a calibrated corpus boss"))?;
+        let chosen = teacher_order.remove(pos);
+        teacher_order.insert(0, chosen);
+    }
     let mut teachers: Vec<(String, &CorpusModel, ActionMode)> = Vec::new();
     for (idx, id) in teacher_order.iter().enumerate() {
         if let Some((m, mode)) = models.get(*id) {
@@ -82,7 +107,8 @@ pub fn run_gpu_s0_cmd(
         teachers.len()
     );
     log.log_line(&format!(
-        "start S0 GPU distillation: n_arenas={n_arenas} steps={steps_per_chunk} chunks={total_chunks} upd/chunk={updates_per_chunk}"
+        "start S0 GPU distillation: n_arenas={n_arenas} steps={steps_per_chunk} chunks={total_chunks} upd/chunk={updates_per_chunk} teacher={} resume={:?} xl={xl:?}",
+        teachers[0].0, resume
     ));
 
     let mut brain = GpuBrain::new_random(&env, &kernels, seed, PrecisionMode::Bf16TensorCore)?;
@@ -101,7 +127,9 @@ pub fn run_gpu_s0_cmd(
         None
     };
     let is_dagger_resume = parent_meta_opt.is_some();
-    let mut optim = BrainOptimizer::new(&env, brain.param_count(), if is_dagger_resume { 2.2e-4 } else { 8.0e-4 })?;
+    let lr_start = xl.lr_start.unwrap_or(if is_dagger_resume { 2.2e-4 } else { 8.5e-4 });
+    let lr_end = xl.lr_end.unwrap_or(3.0e-5);
+    let mut optim = BrainOptimizer::new(&env, brain.param_count(), lr_start)?;
     optim.weight_decay = 0.005; // Respect MAGI guard: light WD < 0.03 on closed-init read gates & LoRA!
     optim.max_grad_norm = 4.0;
     let mut mirror = NeuralSelfMirror::new(seed ^ 0x5E1F, 0.035);
@@ -110,21 +138,28 @@ pub fn run_gpu_s0_cmd(
         n_arenas,
         steps_per_chunk,
         total_chunks,
-        dagger_start_chunk: if is_dagger_resume {
+        dagger_start_chunk: xl.dagger_start_chunk.unwrap_or(if is_dagger_resume {
             (total_chunks / 5).max(2).min(total_chunks.saturating_sub(1))
         } else {
             (total_chunks * 25 / 100).max(2).min(total_chunks.saturating_sub(1))
-        },
-        dagger_student_prob: 0.65,
+        }),
+        dagger_student_prob: xl.dagger_student_prob,
         tick_skip: 8,
-        minibatch_size: 256,
+        minibatch_size: xl.minibatch_size,
         updates_per_chunk,
-        lr_start: if is_dagger_resume { 2.2e-4 } else { 8.5e-4 },
-        lr_end: 3.0e-5,
+        lr_start,
+        lr_end,
         k_train: 2,
         eval_games_vs_supersonic: eval_games,
         eval_match_secs: eval_secs,
         seed,
+        mid_eval_every_chunks: xl.mid_eval_every,
+        mid_eval_games: xl.mid_eval_games,
+        mid_eval_secs: xl.mid_eval_secs,
+        late_dagger_start_chunk: xl.late_dagger_start_chunk,
+        rolling_ckpt_every_chunks: if is_dagger_resume { xl.rolling_every } else { 0 },
+        rolling_ckpt_dir: Some(cdir.clone()),
+        rolling_parent: parent_meta_opt.clone(),
     };
 
     let (mut rep, s0_meta) = gpu_run_s0_distillation(
