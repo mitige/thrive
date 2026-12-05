@@ -403,6 +403,111 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bf16_residual_fused_kernels_match_cast_aware_cpu_reference() {
+        let env = CudaEnv::new_required(0).expect("CUDA RTX 3060 required");
+        let ops = BrainOps::new(&env).expect("BrainOps");
+        let (rows, scale) = (65usize, 0.5f32);
+        let mut rng = SplitMix64::new(0xBF16_5EED);
+        let mut host = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.next_f32() - 0.5).collect() };
+        let x_h: Vec<half::bf16> = host(rows * D_MODEL).into_iter().map(half::bf16::from_f32).collect();
+        let raw_h: Vec<half::bf16> = host(rows * D_MODEL).into_iter().map(half::bf16::from_f32).collect();
+        let w_post = host(D_MODEL);
+        let w_ffn = host(D_MODEL);
+        let mut mask_h = vec![1u32; rows];
+        for r in (0..rows).step_by(7) {
+            mask_h[r] = 0;
+        }
+        let x = env.stream.clone_htod(&x_h).unwrap();
+        let raw = env.stream.clone_htod(&raw_h).unwrap();
+        let wp = env.stream.clone_htod(&w_post).unwrap();
+        let wf = env.stream.clone_htod(&w_ffn).unwrap();
+        let mask = env.stream.clone_htod(&mask_h).unwrap();
+        let mut pre = env.alloc_bf16(rows * D_MODEL).unwrap();
+        let mut pre_ir = env.alloc_f32(rows).unwrap();
+        let mut hm = env.alloc_bf16(rows * D_MODEL).unwrap();
+        let mut ffn = env.alloc_bf16(rows * D_MODEL).unwrap();
+        let mut ir_post = env.alloc_f32(rows).unwrap();
+        let mut ir_ffn = env.alloc_f32(rows).unwrap();
+        let mut out_bf = env.alloc_bf16(rows * D_MODEL).unwrap();
+        let mut out_f = env.alloc_f32(rows * D_MODEL).unwrap();
+        let mut ir_out_bf = env.alloc_f32(rows).unwrap();
+        let mut ir_out_f = env.alloc_f32(rows).unwrap();
+        ops.fused_rmsnorm_mask_bf16_train(&env, &x, &wp, &mask, &mut pre, &mut pre_ir, rows, RMS_EPS).unwrap();
+        ops.fused_attn_post_to_ffn_in_bf16_train(
+            &env, &x, &raw, &wp, &wf, &mask, &mut hm, &mut ffn, &mut ir_post, &mut ir_ffn,
+            rows, scale, RMS_EPS,
+        ).unwrap();
+        ops.fused_rmsnorm_resid_mask_bf16_train(
+            &env, &hm, &raw, &wp, &mask, &mut out_bf, &mut ir_out_bf, rows, scale, RMS_EPS,
+        ).unwrap();
+        ops.fused_rmsnorm_resid_mask_bf16_to_f32_train(
+            &env, &hm, &raw, &wp, &mask, &mut out_f, &mut ir_out_f, rows, scale, RMS_EPS,
+        ).unwrap();
+        env.sync().unwrap();
+        let pre_g = env.stream.clone_dtoh(&pre).unwrap();
+        let pre_ir_g = env.stream.clone_dtoh(&pre_ir).unwrap();
+        let hm_g = env.stream.clone_dtoh(&hm).unwrap();
+        let ffn_g = env.stream.clone_dtoh(&ffn).unwrap();
+        let ir_post_g = env.stream.clone_dtoh(&ir_post).unwrap();
+        let ir_ffn_g = env.stream.clone_dtoh(&ir_ffn).unwrap();
+        let out_bf_g = env.stream.clone_dtoh(&out_bf).unwrap();
+        let out_f_g = env.stream.clone_dtoh(&out_f).unwrap();
+        let ir_out_bf_g = env.stream.clone_dtoh(&ir_out_bf).unwrap();
+        let ir_out_f_g = env.stream.clone_dtoh(&ir_out_f).unwrap();
+        let (mut max_y, mut max_ir, mut max_out) = (0.0f64, 0.0f64, 0.0f64);
+        for r in 0..rows {
+            if mask_h[r] == 0 {
+                for d in 0..D_MODEL {
+                    let i = r * D_MODEL + d;
+                    assert_eq!(pre_g[i].to_bits(), 0);
+                    assert_eq!(hm_g[i].to_bits(), 0);
+                    assert_eq!(ffn_g[i].to_bits(), 0);
+                    assert_eq!(out_bf_g[i].to_bits(), 0);
+                    assert_eq!(out_f_g[i], 0.0);
+                }
+                for ir in [&pre_ir_g, &ir_post_g, &ir_ffn_g, &ir_out_bf_g, &ir_out_f_g] {
+                    assert_eq!(ir[r], 0.0);
+                }
+                continue;
+            }
+            let inv = |values: &[f64]| -> f64 {
+                let ss: f64 = values.iter().map(|v| v * v).sum();
+                (ss / D_MODEL as f64 + RMS_EPS as f64).sqrt().recip()
+            };
+            let xv: Vec<f64> = x_h[r * D_MODEL..(r + 1) * D_MODEL].iter().map(|v| v.to_f32() as f64).collect();
+            let qv: Vec<f64> = raw_h[r * D_MODEL..(r + 1) * D_MODEL].iter().map(|v| v.to_f32() as f64).collect();
+            let ix = inv(&xv);
+            let iq = inv(&qv);
+            max_ir = max_ir.max((pre_ir_g[r] as f64 - ix).abs());
+            max_ir = max_ir.max((ir_post_g[r] as f64 - iq).abs());
+            max_ir = max_ir.max((ir_out_bf_g[r] as f64 - iq).abs());
+            max_ir = max_ir.max((ir_out_f_g[r] as f64 - iq).abs());
+            let hmv: Vec<f64> = (0..D_MODEL).map(|d| {
+                let hm = xv[d] + scale as f64 * qv[d] * iq * w_post[d] as f64;
+                half::bf16::from_f32(hm as f32).to_f32() as f64
+            }).collect();
+            let ihm = inv(&hmv);
+            max_ir = max_ir.max((ir_ffn_g[r] as f64 - ihm).abs());
+            for d in 0..D_MODEL {
+                let i = r * D_MODEL + d;
+                let y = half::bf16::from_f32((xv[d] * ix * w_post[d] as f64) as f32).to_f32() as f64;
+                let f = half::bf16::from_f32((hmv[d] * ihm * w_ffn[d] as f64) as f32).to_f32() as f64;
+                let ob = half::bf16::from_f32((hmv[d] + scale as f64 * qv[d] * iq * w_post[d] as f64) as f32).to_f32() as f64;
+                let of = hmv[d] + scale as f64 * qv[d] * iq * w_post[d] as f64;
+                max_y = max_y.max((pre_g[i].to_f32() as f64 - y).abs());
+                max_y = max_y.max((hm_g[i].to_f32() as f64 - hmv[d]).abs());
+                max_y = max_y.max((ffn_g[i].to_f32() as f64 - f).abs());
+                max_out = max_out.max((out_bf_g[i].to_f32() as f64 - ob).abs());
+                max_out = max_out.max((out_f_g[i] as f64 - of).abs());
+            }
+        }
+        println!("[BF16 residual fused kernels] max_norm_out={max_y:.3e} max_inv_rms={max_ir:.3e} max_terminal_out={max_out:.3e}");
+        assert!(max_y < 2e-3, "BF16 fused norm output mismatch: {max_y}");
+        assert!(max_ir < 2e-5, "BF16 fused inverse-RMS mismatch: {max_ir}");
+        assert!(max_out < 2e-3, "BF16 fused residual output mismatch: {max_out}");
+    }
+
     /// The coda run as ego-query cross-attention must be the same function as the full
     /// self-attention coda it replaces: same head outputs, same gradient for every parameter
     /// (coda weights, and everything upstream of the coda input), in training and in inference.
@@ -954,7 +1059,7 @@ mod tests {
     /// Interleaved full-model A/B: the BF16 training forward+backward with the fused RMSNorm
     /// backward vs the separate dx+dw kernels, same process, best-of-N. Controls for desktop-GPU
     /// contention that makes separate-process e2e runs unreliable at the 10-20% level.
-    /// Run with `cargo test --release -p thrive-brain bench_rmsnorm_fullmodel -- --ignored --nocapture`.
+    /// Run with `cargo test --release -p thrive-brain bench_rmsnorm_fused_vs_separate_fullmodel -- --ignored --nocapture`.
     #[test]
     #[ignore = "benchmark"]
     fn bench_rmsnorm_fused_vs_separate_fullmodel() {

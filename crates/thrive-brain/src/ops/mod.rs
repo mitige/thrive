@@ -54,6 +54,7 @@ pub struct BrainOps {
     l2_sq_block_reduce_f32: CudaFunction,
     shrink_perturb_f32: CudaFunction,
     extract_ego_only_f32: CudaFunction,
+    extract_ego_only_bf16: CudaFunction,
     concat_wm_in_f32: CudaFunction,
     slice_dwm_in_to_dego_f32: CudaFunction,
     fused_rmsnorm_mask_to_bf16: CudaFunction,
@@ -65,6 +66,10 @@ pub struct BrainOps {
     fused_add_resid_mask_f32: CudaFunction,
     gather_ego_mask_u32: CudaFunction,
     fused_add_ego_resid_mask_f32: CudaFunction,
+    fused_rmsnorm_mask_bf16_train: CudaFunction,
+    fused_attn_post_to_ffn_in_bf16_train: CudaFunction,
+    fused_rmsnorm_resid_mask_bf16_train: CudaFunction,
+    fused_rmsnorm_resid_mask_bf16_to_f32_train: CudaFunction,
 }
 
 impl BrainOps {
@@ -98,6 +103,7 @@ impl BrainOps {
             l2_sq_block_reduce_f32: m.load_function("l2_sq_block_reduce_f32")?,
             shrink_perturb_f32: m.load_function("shrink_perturb_f32")?,
             extract_ego_only_f32: m.load_function("extract_ego_only_f32")?,
+            extract_ego_only_bf16: m.load_function("extract_ego_only_bf16")?,
             concat_wm_in_f32: m.load_function("concat_wm_in_f32")?,
             slice_dwm_in_to_dego_f32: m.load_function("slice_dwm_in_to_dego_f32")?,
             fused_rmsnorm_mask_to_bf16: m.load_function("fused_rmsnorm_mask_to_bf16")?,
@@ -109,6 +115,13 @@ impl BrainOps {
             fused_add_resid_mask_f32: m.load_function("fused_add_resid_mask_f32")?,
             gather_ego_mask_u32: m.load_function("gather_ego_mask_u32")?,
             fused_add_ego_resid_mask_f32: m.load_function("fused_add_ego_resid_mask_f32")?,
+            fused_rmsnorm_mask_bf16_train: m.load_function("fused_rmsnorm_mask_bf16_train")?,
+            fused_attn_post_to_ffn_in_bf16_train: m
+                .load_function("fused_attn_post_to_ffn_in_bf16_train")?,
+            fused_rmsnorm_resid_mask_bf16_train: m
+                .load_function("fused_rmsnorm_resid_mask_bf16_train")?,
+            fused_rmsnorm_resid_mask_bf16_to_f32_train: m
+                .load_function("fused_rmsnorm_resid_mask_bf16_to_f32_train")?,
         })
     }
 }

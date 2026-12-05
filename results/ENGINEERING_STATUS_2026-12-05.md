@@ -312,3 +312,44 @@ Snapshot PPO `m`/`v`/`step` before Dusk, let Dusk reset+consolidate on the fresh
 
 ### State
 Lineage head unchanged `anchor_s3_v8_i0060.thrv` (73.73M ev). v9 `rolling_s3_i0100` (84.3M ev, sha 4b1c1fec) measured stronger than the anchor (53–55% h2h) but is a v9 scratch file, not promoted. Agent still ~1000 Elo / 0% vs pluto; pro-beating objective NOT achieved, goal active.
+
+## Session "lead" — goal round 12 (2026-12-06): BF16 Transformer residual streams
+
+### External evidence and scope
+- [RLF](https://github.com/RickieeeDev/RLFPublic) confirms the value of GPU-resident rollouts, collector/learner overlap and CUDA graphs, but its MLP/RocketSim design is not a transformer-on-RTX-3060 benchmark. With thrive's measured ~5 s rollout / ~30 s update, perfect overlap has only a ~1.17× ceiling before single-GPU contention; update-kernel work remains first.
+- [NitroLearn](https://nitrolearn.net/) reports 3.8× GigaLearn, but its own footnote compares different precision and arena counts (FP32/1024 vs FP16/8192), fastest settings and best-of-three on another GPU. It is system-level vendor evidence, not an attributable speedup for this model. Its FP16-sums profiling also treats action KL/PPO-ratio/gradient drift as acceptance criteria.
+- Ego-query cross-attention was already implemented in round 9 following [Perceiver IO](https://arxiv.org/abs/2107.14795) and [EARLPerceiver](https://github.com/Rolv-Arild/EARL-pytorch/blob/master/earl_pytorch/model/earl_perceiver.py). No redundant attention rewrite was made.
+
+### Replaced defective local WIP
+The unpushed `3b98ccf` WIP was not publishable: it never computed `dw`, ignored `rpb`, loaded a missing symbol from `m_cfc`, used incompatible Rust tensor types/shared-memory sizing, and was not called by `TrainScratch`. `RUSTFLAGS="-D warnings" cargo check` failed. It was replaced rather than repaired cosmetically.
+
+### Implementation
+- `TrainBlockSlot::{x_in,o_proj,h_mid,ffn_down}` and internal block links are now BF16. Post-attention/post-FFN residual fusion and pre-attention/pre-FFN norms read/write BF16 with FP32 arithmetic, reductions and inverse-RMS caches. The second norm explicitly uses the rounded/stored BF16 `h_mid`, keeping forward and backward on the same tensor.
+- Outer CfC/GLM streams (`h_pre`, `h_raw`, `h_coda_pre_norm`) and all gradient, parameter-gradient and optimizer buffers stay FP32. Three producer boundaries cast once into BF16; terminal block fusion returns directly to FP32 without a separate conversion.
+- New `rmsnorm_bwd_fused_xbf16` computes mixed BF16-saved-input / FP32-gradient `dx+dw` with deterministic row tiling and the existing FP32 partial reduction. Separate mixed `dx`/`dw` kernels provide an independent reference and keep the full-model A/B switch honest.
+- The default ego-query coda and full-self-attention reference both use the same BF16 path; BF16 ego gathering is included. Masked rows write zero outputs and zero inverse RMS.
+
+### Correctness (RTX 3060, release, `THRIVE_REQUIRE_CUDA=1`, `-D warnings`)
+- Cast-aware fused-kernel CPU reference (65 rows, valid/masked, scale 0.5): max inverse-RMS error `3.02e-7`, terminal-output error `9.35e-8`, max norm-output error `1.953e-3` (one-BF16-ULP-scale). PASS.
+- Mixed backward vs FP32 reference on exactly the stored BF16 values, rows `1/31/32/33/384/1000/12288`, `rpb=1/16/32/64`: `dx` bit-equal, `dw` within the strict test bounds, repeat runs bit-reproducible, masked rows exact zero. PASS.
+- TrainScratch vs strict-FP32 reference: K=1/K=2 gradient cosine `0.999979`, norm ratio `1.00010/1.00011`; actor output max diff `0.00066`. PASS without relaxing existing gates.
+- Ego-query vs full-self coda K=1/K=2: gradient cosine `0.9999967`; strict-reference cosine `0.999965`; inference max diff `0.00911`. PASS.
+- Affected suites: thrive-brain 7/7 (+3 ignored benchmarks), thrive-cuda 2/2, thrive-kernels 9/9, thrive-evo 5/5; KS-4 full-BPTT finite differences and KS-5 mirror checks included. `cargo build --release -p thrive-cli` clean. PASS.
+
+### Interleaved full-model benchmark (free RTX 3060, mb=384 K=2, three alternating baseline/new processes)
+Baseline is detached `origin/main@962ce6f` in `/tmp/thrive-fp32-baseline`; both cells use their fused RMSNorm default. Each reported cell is itself an interleaved 15-repetition median.
+
+| cell | old FP32-residual fused median (ms) | new BF16-residual fused median (ms) |
+|---|---:|---:|
+| 1 | 57.20 | 56.16 |
+| 2 | 56.88 | 55.35 |
+| 3 | 56.76 | 55.81 |
+| median of medians | **56.88** | **55.81** |
+
+Measured full-model fwd+bwd speedup **1.0192×** (6,751 → 6,880 samples/s); median-of-minima gives 1.0125×. The narrowed buffers reduce static activation allocation by **168 MiB** at `mb=384, K=2` (`7 block slots × 12,288 rows × 4 tensors × 256 channels × 2 saved bytes`). This is a small measured gain, not the earlier hypothetical 1.3–1.8× claim. Gradient and PPO arithmetic remain FP32; long-run learning equivalence is not established by microbenchmarks.
+
+### End-to-end PPO smoke
+Four S3 iterations per cell from the same `anchor_s3_v8_i0060` weights, scratch results/checkpoint directories, ES/Dusk/eval disabled during the loop. Both paths completed rollout + two-epoch PPO updates without a CUDA error or KS trip. Old update times were 31.6/30.9 s at 6331/6323 MiB; new were 30.2/31.1 s at 6142/6134 MiB. The **189 MiB lower live VRAM reading** agrees with the static 168 MiB activation reduction plus allocator effects. A workspace compilation overlapped the second new update, so these e2e timings are recorded as smoke evidence, **not** as a clean speedup claim; use the controlled 1.0192× microbenchmark above. The remaining final 32×300 s evaluation blocks were deliberately skipped after the measured updates. The first post-smoke hist-S3 blocks were old 59.4% (19W-13L) vs new 43.8% (14W-18L); these independent 32-game blocks have wide intervals and diverged four-update trajectories, so they are **not** a powered learning-equivalence comparison and were not used for acceptance. Long-run strength remains a separate validation requirement.
+
+### Training state
+v10 was paused for validation after iteration 180 because successive in-run evaluations had regressed (hist-S3 50.0% at i40 → 31.2% at i80 → 37.5% at i120 → 34.4% at i160; still 0–3% vs pluto). The last completed rolling checkpoint was preserved as `checkpoints/anchor_s3_v10_i0160.thrv` (101.23M ev at i160, file SHA-256 `5038627b9381e604167aa2ee9be5e4ef1b2dee7790a8346422f8f843de9b9ae6`). Iterations 161–180 were not checkpointed and are not promoted. `anchor_s3_v8_i0060.thrv` remains the measured healthy reference. No claim of pro-level or unbeatable play is supported.

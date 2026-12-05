@@ -571,6 +571,94 @@ extern "C" __global__ void rmsnorm_bwd_fused_f32(
     if (tid < D) dw_partial[(size_t)blockIdx.x * D + tid] = dw_acc;
 }
 
+extern "C" __global__ void rmsnorm_bwd_dx_xbf16(
+    const float* __restrict__ dy,
+    const unsigned short* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ inv_rms,
+    float* __restrict__ dx,
+    int N,
+    int D
+) {
+    extern __shared__ float smem[];
+    int row = blockIdx.x;
+    if (row >= N) return;
+    int tid = threadIdx.x;
+    float r = inv_rms[row];
+    float dot = 0.0f;
+    for (int d = tid; d < D; d += blockDim.x) {
+        float xhat = bf16_to_f32_rn(x[(size_t)row * D + d]) * r;
+        dot += dy[(size_t)row * D + d] * w[d] * xhat;
+    }
+    float mean_dot = block_reduce_sum(dot, smem) / (float)D;
+    for (int d = tid; d < D; d += blockDim.x) {
+        float xhat = bf16_to_f32_rn(x[(size_t)row * D + d]) * r;
+        dx[(size_t)row * D + d] = r * (dy[(size_t)row * D + d] * w[d] - xhat * mean_dot);
+    }
+}
+
+extern "C" __global__ void rmsnorm_bwd_dw_xbf16(
+    const float* __restrict__ dy,
+    const unsigned short* __restrict__ x,
+    const float* __restrict__ inv_rms,
+    float* __restrict__ dw,
+    int N,
+    int D
+) {
+    extern __shared__ float smem[];
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int d = blockIdx.x * 32 + tx;
+    float acc = 0.0f;
+    if (d < D) {
+        for (int row = ty; row < N; row += blockDim.y) {
+            size_t idx = (size_t)row * D + d;
+            acc += dy[idx] * bf16_to_f32_rn(x[idx]) * inv_rms[row];
+        }
+    }
+    smem[ty * 33 + tx] = acc;
+    __syncthreads();
+    if (ty == 0 && d < D) {
+        float total = 0.0f;
+        for (int y = 0; y < blockDim.y; ++y) total += smem[y * 33 + tx];
+        dw[d] += total;
+    }
+}
+
+// Mixed BF16-residual / FP32-gradient backward. dy, dx, dw and every reduction stay FP32;
+// only the saved residual input x is BF16. Same deterministic rpb reduction as the FP32 kernel.
+extern "C" __global__ void rmsnorm_bwd_fused_xbf16(
+    const float* __restrict__ dy,
+    const unsigned short* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ inv_rms,
+    float* __restrict__ dx,
+    float* __restrict__ dw_partial,
+    int N,
+    int D,
+    int rpb
+) {
+    extern __shared__ float smem[];
+    int tid = threadIdx.x;
+    int row0 = blockIdx.x * rpb;
+    if (row0 >= N) return;
+    int row_end = min(row0 + rpb, N);
+    float wv = (tid < D) ? w[tid] : 0.0f;
+    float dw_acc = 0.0f;
+    for (int r = row0; r < row_end; ++r) {
+        float ir = inv_rms[r];
+        float dyv = (tid < D) ? dy[(size_t)r * D + tid] : 0.0f;
+        float xv = (tid < D) ? bf16_to_f32_rn(x[(size_t)r * D + tid]) : 0.0f;
+        float gw = dyv * wv;
+        float xhat = xv * ir;
+        float mean_dot = block_reduce_sum(gw * xhat, smem) / (float)D;
+        if (tid < D) dx[(size_t)r * D + tid] = ir * (gw - xhat * mean_dot);
+        dw_acc += dyv * xv * ir;
+        __syncthreads();
+    }
+    if (tid < D) dw_partial[(size_t)blockIdx.x * D + tid] = dw_acc;
+}
+
 // dw[col] += sum_j dw_partial[j, col]. gridDim.x = ceil(D/256), blockDim.x = 256.
 extern "C" __global__ void rmsnorm_dw_reduce_f32(
     const float* __restrict__ dw_partial,

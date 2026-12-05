@@ -650,6 +650,19 @@ extern "C" __global__ void extract_ego_only_f32(
     ego_out[(size_t)b * D + d] = h[((size_t)b * N) * D + d];
 }
 
+extern "C" __global__ void extract_ego_only_bf16(
+    const unsigned short* __restrict__ h,
+    unsigned short* __restrict__ ego_out,
+    int B,
+    int N,
+    int D
+) {
+    int b = blockIdx.x;
+    int d = threadIdx.x;
+    if (b >= B || d >= D) return;
+    ego_out[(size_t)b * D + d] = h[((size_t)b * N) * D + d];
+}
+
 // 17. Concatenate [h_ego (512), action (11), dt (1)] -> wm_in [B, 524]
 extern "C" __global__ void concat_wm_in_f32(
     const float* __restrict__ h_ego,
@@ -901,6 +914,135 @@ extern "C" __global__ void fused_add_resid_mask_f32(
     if (idx >= total) return;
     int tok = (int)(idx / D);
     out[idx] = (valid_mask[tok] != 0u) ? (a[idx] + b[idx]) : 0.0f;
+}
+
+// BF16 residual-stream training variants. All reductions and residual arithmetic are FP32;
+// only the stored stream/branch activations are BF16. The backward gradient stream remains FP32.
+extern "C" __global__ void fused_rmsnorm_mask_bf16_train(
+    const unsigned short* __restrict__ x,
+    const float* __restrict__ w,
+    const unsigned int* __restrict__ valid_mask,
+    unsigned short* __restrict__ y_bf16,
+    float* __restrict__ inv_rms_out,
+    int rows,
+    float eps
+) {
+    int row = blockIdx.x;
+    int d = threadIdx.x;
+    if (row >= rows || d >= 256) return;
+    size_t idx = (size_t)row * 256 + d;
+    if (valid_mask[row] == 0u) {
+        y_bf16[idx] = 0u;
+        if (d == 0) inv_rms_out[row] = 0.0f;
+        return;
+    }
+    float v = bf16_to_f32_rn(x[idx]);
+    float ss = block_reduce_sum_256_fast(v * v);
+    float inv_rms = rsqrtf(ss * (1.0f / 256.0f) + eps);
+    if (d == 0) inv_rms_out[row] = inv_rms;
+    y_bf16[idx] = f32_to_bf16_rn(v * inv_rms * w[d]);
+}
+
+extern "C" __global__ void fused_attn_post_to_ffn_in_bf16_train(
+    const unsigned short* __restrict__ x_resid,
+    const unsigned short* __restrict__ raw_attn_o,
+    const float* __restrict__ wn_post,
+    const float* __restrict__ wn_ffn_in,
+    const unsigned int* __restrict__ valid_mask,
+    unsigned short* __restrict__ h_mid_out,
+    unsigned short* __restrict__ ffn_in_bf16,
+    float* __restrict__ inv_rms1_out,
+    float* __restrict__ inv_rms2_out,
+    int rows,
+    float resid_scale,
+    float eps
+) {
+    int row = blockIdx.x;
+    int d = threadIdx.x;
+    if (row >= rows || d >= 256) return;
+    size_t idx = (size_t)row * 256 + d;
+    if (valid_mask[row] == 0u) {
+        h_mid_out[idx] = 0u;
+        ffn_in_bf16[idx] = 0u;
+        if (d == 0) {
+            inv_rms1_out[row] = 0.0f;
+            inv_rms2_out[row] = 0.0f;
+        }
+        return;
+    }
+    float q = bf16_to_f32_rn(raw_attn_o[idx]);
+    float ss1 = block_reduce_sum_256_fast(q * q);
+    float inv_rms1 = rsqrtf(ss1 * (1.0f / 256.0f) + eps);
+    float hm = bf16_to_f32_rn(x_resid[idx]) + resid_scale * (q * inv_rms1 * wn_post[d]);
+    unsigned short hm_bf = f32_to_bf16_rn(hm);
+    h_mid_out[idx] = hm_bf;
+    // The pre-FFN norm sees the actual stored BF16 residual value, including its rounding.
+    hm = bf16_to_f32_rn(hm_bf);
+    float ss2 = block_reduce_sum_256_fast(hm * hm);
+    float inv_rms2 = rsqrtf(ss2 * (1.0f / 256.0f) + eps);
+    if (d == 0) {
+        inv_rms1_out[row] = inv_rms1;
+        inv_rms2_out[row] = inv_rms2;
+    }
+    ffn_in_bf16[idx] = f32_to_bf16_rn(hm * inv_rms2 * wn_ffn_in[d]);
+}
+
+extern "C" __global__ void fused_rmsnorm_resid_mask_bf16_train(
+    const unsigned short* __restrict__ x_resid,
+    const unsigned short* __restrict__ raw_out,
+    const float* __restrict__ wn_post,
+    const unsigned int* __restrict__ valid_mask,
+    unsigned short* __restrict__ h_out,
+    float* __restrict__ inv_rms_out,
+    int rows,
+    float resid_scale,
+    float eps
+) {
+    int row = blockIdx.x;
+    int d = threadIdx.x;
+    if (row >= rows || d >= 256) return;
+    size_t idx = (size_t)row * 256 + d;
+    if (valid_mask[row] == 0u) {
+        h_out[idx] = 0u;
+        if (d == 0) inv_rms_out[row] = 0.0f;
+        return;
+    }
+    float v = bf16_to_f32_rn(raw_out[idx]);
+    float ss = block_reduce_sum_256_fast(v * v);
+    float inv_rms = rsqrtf(ss * (1.0f / 256.0f) + eps);
+    if (d == 0) inv_rms_out[row] = inv_rms;
+    h_out[idx] = f32_to_bf16_rn(
+        bf16_to_f32_rn(x_resid[idx]) + resid_scale * (v * inv_rms * wn_post[d])
+    );
+}
+
+// Outer recurrent/CfC streams remain FP32. This variant avoids a separate conversion when a
+// block leaves the BF16 Transformer residual chain and enters one of those FP32 streams.
+extern "C" __global__ void fused_rmsnorm_resid_mask_bf16_to_f32_train(
+    const unsigned short* __restrict__ x_resid,
+    const unsigned short* __restrict__ raw_out,
+    const float* __restrict__ wn_post,
+    const unsigned int* __restrict__ valid_mask,
+    float* __restrict__ h_out,
+    float* __restrict__ inv_rms_out,
+    int rows,
+    float resid_scale,
+    float eps
+) {
+    int row = blockIdx.x;
+    int d = threadIdx.x;
+    if (row >= rows || d >= 256) return;
+    size_t idx = (size_t)row * 256 + d;
+    if (valid_mask[row] == 0u) {
+        h_out[idx] = 0.0f;
+        if (d == 0) inv_rms_out[row] = 0.0f;
+        return;
+    }
+    float v = bf16_to_f32_rn(raw_out[idx]);
+    float ss = block_reduce_sum_256_fast(v * v);
+    float inv_rms = rsqrtf(ss * (1.0f / 256.0f) + eps);
+    if (d == 0) inv_rms_out[row] = inv_rms;
+    h_out[idx] = bf16_to_f32_rn(x_resid[idx]) + resid_scale * (v * inv_rms * wn_post[d]);
 }
 
 // Validity of the ego token (token 0) of every sample: ego_mask[b] = valid_mask[b * N].

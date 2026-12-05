@@ -1854,4 +1854,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_rmsnorm_bwd_fused_xbf16_matches_fp32_reference() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 CUDA init");
+        let bank = KernelBank::new(&env).expect("KernelBank init");
+        for &(n, d) in &[(1usize, 256usize), (31, 256), (32, 256), (33, 256), (384, 256), (1000, 256), (12288, 256)] {
+            let dy = to_f32(&det_vec(n * d, 32001, 0.5));
+            let x_bf: Vec<bf16> = det_vec(n * d, 32002, 0.5)
+                .into_iter()
+                .map(|v| bf16::from_f32(v as f32))
+                .collect();
+            // The independent FP32 reference sees exactly the stored BF16 values.
+            let x: Vec<f32> = x_bf.iter().map(|v| v.to_f32()).collect();
+            let w = to_f32(&det_vec(d, 32003, 0.5));
+            let mut inv_rms = to_f32(&det_vec(n, 32004, 0.5));
+            for r in (0..n).step_by(7) {
+                inv_rms[r] = 0.0;
+            }
+            let dw_init = to_f32(&det_vec(d, 32005, 0.1));
+            let dy_d = env.stream.clone_htod(&dy).unwrap();
+            let x_ref_d = env.stream.clone_htod(&x).unwrap();
+            let x_bf_d = env.stream.clone_htod(&x_bf).unwrap();
+            let w_d = env.stream.clone_htod(&w).unwrap();
+            let ir_d = env.stream.clone_htod(&inv_rms).unwrap();
+
+            for rpb in [1u32, 16, 32, 64] {
+                bank.set_rmsnorm_fused_rpb(rpb).unwrap();
+                let mut dx_ref = env.alloc_f32(n * d).unwrap();
+                let mut dw_ref = env.stream.clone_htod(&dw_init).unwrap();
+                let mut dx_mixed = env.alloc_f32(n * d).unwrap();
+                let mut dw_mixed = env.stream.clone_htod(&dw_init).unwrap();
+                bank.rmsnorm_bwd_fused(&env, &dy_d, &x_ref_d, &w_d, &ir_d, &mut dx_ref, &mut dw_ref, n, d).unwrap();
+                bank.rmsnorm_bwd_fused_xbf16(&env, &dy_d, &x_bf_d, &w_d, &ir_d, &mut dx_mixed, &mut dw_mixed, n, d).unwrap();
+                env.sync().unwrap();
+                let dxr = env.stream.clone_dtoh(&dx_ref).unwrap();
+                let dxm = env.stream.clone_dtoh(&dx_mixed).unwrap();
+                let dwr = env.stream.clone_dtoh(&dw_ref).unwrap();
+                let dwm = env.stream.clone_dtoh(&dw_mixed).unwrap();
+                assert!(
+                    dxr.iter().map(|v| v.to_bits()).eq(dxm.iter().map(|v| v.to_bits())),
+                    "mixed dx differs from FP32 reference at n={n} rpb={rpb}"
+                );
+                let dwr64: Vec<f64> = dwr.iter().map(|&v| v as f64).collect();
+                let (max_rel, l2_rel) = compare_rel(&dwm, &dwr64);
+                assert!(max_rel < 1e-6 && l2_rel < 1e-7, "mixed dw mismatch at n={n} rpb={rpb}: max_rel={max_rel:.3e} l2={l2_rel:.3e}");
+                for r in (0..n).step_by(7) {
+                    assert!(dxm[r * d..(r + 1) * d].iter().all(|&v| v == 0.0), "masked-row dx nonzero");
+                }
+                let mut dx_repeat = env.alloc_f32(n * d).unwrap();
+                let mut dw_repeat = env.stream.clone_htod(&dw_init).unwrap();
+                bank.rmsnorm_bwd_fused_xbf16(&env, &dy_d, &x_bf_d, &w_d, &ir_d, &mut dx_repeat, &mut dw_repeat, n, d).unwrap();
+                env.sync().unwrap();
+                assert!(dxm.iter().map(|v| v.to_bits()).eq(env.stream.clone_dtoh(&dx_repeat).unwrap().iter().map(|v| v.to_bits())));
+                assert!(dwm.iter().map(|v| v.to_bits()).eq(env.stream.clone_dtoh(&dw_repeat).unwrap().iter().map(|v| v.to_bits())));
+            }
+            bank.set_rmsnorm_fused_rpb(32).unwrap();
+            println!("[rmsnorm mixed BF16 residual / FP32 grad n={n} d={d}] rpb=1/16/32/64 dx bit-equal, dw parity, deterministic");
+        }
+    }
+
 }
