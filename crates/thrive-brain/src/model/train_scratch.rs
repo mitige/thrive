@@ -233,6 +233,16 @@ pub struct TrainScratch {
     pub h_coda_pre_norm: CudaSlice<f32>,
     pub h_out: CudaSlice<f32>,
     pub coda_inv_rms: CudaSlice<f32>,
+    /// Run the coda as ego-query cross-attention (see [`coda_cross_attention_default`]). In that
+    /// mode the coda's query/output/FFN buffers, `h_coda_pre_norm`, `h_out` and `coda_inv_rms`
+    /// hold one compact row per sample (the ego token) instead of one per token.
+    pub coda_cross: bool,
+    /// Which coda path the last forward took; the backward must mirror it.
+    pub coda_cross_executed: bool,
+    /// Ego-token residual input of the coda, `[B, D]`.
+    pub coda_x_ego: CudaSlice<f32>,
+    /// Validity of each sample's ego token, `[B]`.
+    pub ego_mask: CudaSlice<u32>,
     pub h_ego: CudaSlice<f32>,
     pub actor_h: MlpTrainSlot,
     pub actor_g: MlpTrainSlot,
@@ -282,6 +292,10 @@ impl TrainScratch {
             h_coda_pre_norm: env.alloc_uninit_f32(rows * D_MODEL)?,
             h_out: env.alloc_uninit_f32(rows * D_MODEL)?,
             coda_inv_rms: env.alloc_uninit_f32(rows)?,
+            coda_cross: coda_cross_attention_default(),
+            coda_cross_executed: false,
+            coda_x_ego: env.alloc_uninit_f32(max_batch * D_MODEL)?,
+            ego_mask: env.alloc_u32(max_batch)?,
             h_ego: env.alloc_uninit_f32(max_batch * H_EGO_DIM)?,
             actor_h: MlpTrainSlot::new(env, max_batch, layout.actor_h.w1.rows, ACTOR_OUT)?,
             actor_g: MlpTrainSlot::new(env, max_batch, layout.actor_g.w1.rows, ACTOR_OUT)?,
@@ -675,6 +689,341 @@ impl GpuBrain {
         Ok(())
     }
 
+    /// Coda block + final norm + `h_ego` as ego-query cross-attention.
+    ///
+    /// Identical in function to `block_fwd_train_scratch(coda)` + final `RMSNorm` + ego extraction,
+    /// because every step of a block except the attention itself is row-wise: the ego output
+    /// depends on the other tokens only through their keys and values. So the pre-attention norm
+    /// and the K/V projections run on all 32 tokens, while Q, the attention, the O projection, both
+    /// residual/norm steps, the SwiGLU FFN and the final norm run on the ego row alone.
+    fn coda_ego_fwd_train_scratch(
+        &self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        valid_mask: &CudaSlice<u32>,
+        sc: &mut TrainScratch,
+        b: usize,
+    ) -> Result<()> {
+        let rows = b * N_TOKENS;
+        let ego_stride = N_TOKENS * D_MODEL;
+        let layout = &self.params.layout;
+        let blk = &layout.coda;
+        let slot = &mut sc.coda;
+
+        // 1. Pre-attention RMSNorm of every token (the keys/values need all of them).
+        {
+            let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
+            self.ops.fused_rmsnorm_mask_to_bf16_train(
+                env,
+                &slot.x_in,
+                &wn1,
+                valid_mask,
+                &mut slot.xn1_bf,
+                &mut slot.inv_rms_attn_in,
+                rows,
+                RMS_EPS,
+            )?;
+        }
+
+        // 2. K, V for all tokens; Q for the ego token only (row stride = one sample, no gather).
+        {
+            let wq = self.params.w_bf16.slice(blk.w_q.range());
+            let wk = self.params.w_bf16.slice(blk.w_k.range());
+            let wv = self.params.w_bf16.slice(blk.w_v.range());
+            env.gemm_bf16(false, true, rows, D_KV, D_MODEL, 1.0, &slot.xn1_bf, &wk, 0.0, &mut slot.k_bf)?;
+            env.gemm_bf16(false, true, rows, D_KV, D_MODEL, 1.0, &slot.xn1_bf, &wv, 0.0, &mut slot.v_bf)?;
+            env.gemm_bf16_strided(
+                false, true, b, D_MODEL, D_MODEL, 1.0, &slot.xn1_bf, ego_stride, &wq, 0, 0.0, &mut slot.q_bf, 0,
+            )?;
+        }
+
+        // 3. One query row against 32 keys; `slot.lse` holds the probabilities [B, H_q, 32].
+        let scale = 1.0 / (D_H as f32).sqrt();
+        kernels.entity_xattn_ego_fwd_bf16(
+            env,
+            &slot.q_bf,
+            &slot.k_bf,
+            &slot.v_bf,
+            valid_mask,
+            &mut slot.o_bf,
+            &mut slot.lse,
+            b,
+            H_Q,
+            H_KV,
+            EGO_TOKEN,
+            scale,
+        )?;
+        {
+            let wo = self.params.w_bf16.slice(blk.w_o.range());
+            env.gemm_bf16_to_f32(false, true, b, D_MODEL, D_MODEL, 1.0, &slot.o_bf, &wo, 0.0, &mut slot.o_proj)?;
+        }
+
+        // 4. Ego residual stream: post-attention norm + residual + pre-FFN norm.
+        self.ops.extract_ego_only_f32(env, &slot.x_in, &mut sc.coda_x_ego, b, N_TOKENS, D_MODEL)?;
+        self.ops.gather_ego_mask_u32(env, valid_mask, &mut sc.ego_mask, b, N_TOKENS)?;
+        {
+            let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
+            let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
+            self.ops.fused_attn_post_to_ffn_in_train(
+                env,
+                &sc.coda_x_ego,
+                &slot.o_proj,
+                &wn2,
+                &wn3,
+                &sc.ego_mask,
+                &mut slot.h_mid,
+                &mut slot.hn2_bf,
+                &mut slot.inv_rms_attn_out,
+                &mut slot.inv_rms_ffn_in,
+                b,
+                1.0,
+                RMS_EPS,
+            )?;
+        }
+
+        // 5. SwiGLU FFN + post-FFN norm + residual on the ego row.
+        {
+            let wg = self.params.w_bf16.slice(blk.w_gate.range());
+            let wu = self.params.w_bf16.slice(blk.w_up.range());
+            let wd = self.params.w_bf16.slice(blk.w_down.range());
+            env.gemm_bf16(false, true, b, D_FF, D_MODEL, 1.0, &slot.hn2_bf, &wg, 0.0, &mut slot.ffn_u_bf)?;
+            env.gemm_bf16(false, true, b, D_FF, D_MODEL, 1.0, &slot.hn2_bf, &wu, 0.0, &mut slot.ffn_v_bf)?;
+            kernels.swiglu_fwd_bf16(env, &slot.ffn_u_bf, &slot.ffn_v_bf, &mut slot.swi_bf, b * D_FF)?;
+            env.gemm_bf16_to_f32(false, true, b, D_MODEL, D_FF, 1.0, &slot.swi_bf, &wd, 0.0, &mut slot.ffn_down)?;
+        }
+        {
+            let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
+            self.ops.fused_rmsnorm_resid_mask_train(
+                env,
+                &slot.h_mid,
+                &slot.ffn_down,
+                &wn4,
+                &sc.ego_mask,
+                &mut sc.h_coda_pre_norm,
+                &mut slot.inv_rms_ffn_out,
+                b,
+                1.0,
+                RMS_EPS,
+            )?;
+        }
+
+        // 6. Final norm of the ego row and h_ego = ego || z_t.
+        {
+            let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
+            kernels.rmsnorm_fwd(env, &sc.h_coda_pre_norm, &cn, &mut sc.h_out, &mut sc.coda_inv_rms, b, D_MODEL, RMS_EPS)?;
+        }
+        self.ops.apply_token_mask_f32(env, &mut sc.h_out, &sc.ego_mask, b, D_MODEL)?;
+        self.ops.extract_ego_concat_f32(env, &sc.h_out, &sc.z_t, &mut sc.h_ego, b, 1, D_MODEL)
+    }
+
+    /// Exact backward of [`Self::coda_ego_fwd_train_scratch`]: `sc.wk.dh_ego` -> `sc.dh_loop_a`
+    /// (gradient wrt the coda input, all tokens) and `sc.wk.dz_t` (accumulated), plus parameter
+    /// gradients. The ego row receives gradient through its own residual stream and its query;
+    /// every token receives gradient through its key and value.
+    fn coda_ego_bwd_train_scratch(
+        &mut self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        valid_mask: &CudaSlice<u32>,
+        layout: &crate::params::BrainLayout,
+        sc: &mut TrainScratch,
+        b: usize,
+    ) -> Result<()> {
+        let rows = b * N_TOKENS;
+        let ed = b * D_MODEL;
+        let ego_stride = N_TOKENS * D_MODEL;
+        let blk = &layout.coda;
+        let slot = &sc.coda;
+        let wk = &mut sc.wk;
+
+        // h_ego = ego || z_t  ->  d(ego) in sc.dh_loop_b[..B], dz_t accumulated.
+        self.ops.zero_f32(env, &mut sc.dh_loop_b, ed)?;
+        self.ops.extract_ego_concat_bwd_f32(env, &wk.dh_ego, &mut sc.dh_loop_b, &mut wk.dz_t, b, 1, D_MODEL)?;
+        self.ops.apply_token_mask_f32(env, &mut sc.dh_loop_b, &sc.ego_mask, b, D_MODEL)?;
+
+        // Final RMSNorm bwd -> wk.dy (gradient wrt the coda block's ego output).
+        {
+            let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
+            let mut dcn = self.params.grad_f32.slice_mut(layout.coda_final_norm.range());
+            kernels.rmsnorm_bwd(
+                env,
+                &sc.dh_loop_b,
+                &sc.h_coda_pre_norm,
+                &cn,
+                &sc.coda_inv_rms,
+                &mut wk.dy,
+                &mut dcn,
+                b,
+                D_MODEL,
+            )?;
+        }
+        self.ops.apply_token_mask_f32(env, &mut wk.dy, &sc.ego_mask, b, D_MODEL)?;
+
+        // 1. Post-FFN RMSNorm bwd -> wk.tmp1_f32 (dffn_down)
+        {
+            let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
+            let mut dwn4 = self.params.grad_f32.slice_mut(blk.norm_ffn_out.range());
+            kernels.rmsnorm_bwd(
+                env,
+                &wk.dy,
+                &slot.ffn_down,
+                &wn4,
+                &slot.inv_rms_ffn_out,
+                &mut wk.tmp1_f32,
+                &mut dwn4,
+                b,
+                D_MODEL,
+            )?;
+        }
+
+        // 2. SwiGLU FFN backward on the ego row
+        kernels.f32_to_bf16(env, &wk.tmp1_f32, &mut wk.d_bf, ed)?;
+        {
+            let wd = self.params.w_bf16.slice(blk.w_down.range());
+            env.gemm_bf16(false, false, b, D_FF, D_MODEL, 1.0, &wk.d_bf, &wd, 0.0, &mut wk.ff1_bf)?;
+            let mut dwd = self.params.grad_f32.slice_mut(blk.w_down.range());
+            env.gemm_bf16_to_f32(true, false, D_MODEL, D_FF, b, 1.0, &wk.d_bf, &slot.swi_bf, 1.0, &mut dwd)?;
+        }
+        kernels.swiglu_bwd_bf16(
+            env,
+            &wk.ff1_bf,
+            &slot.ffn_u_bf,
+            &slot.ffn_v_bf,
+            &mut wk.ff2_bf,
+            &mut wk.ff3_bf,
+            b * D_FF,
+        )?;
+        {
+            let wg = self.params.w_bf16.slice(blk.w_gate.range());
+            let wu = self.params.w_bf16.slice(blk.w_up.range());
+            env.gemm_bf16_to_f32(false, false, b, D_MODEL, D_FF, 1.0, &wk.ff2_bf, &wg, 0.0, &mut wk.tmp1_f32)?;
+            env.gemm_bf16_to_f32(false, false, b, D_MODEL, D_FF, 1.0, &wk.ff3_bf, &wu, 1.0, &mut wk.tmp1_f32)?;
+            {
+                let mut dwg = self.params.grad_f32.slice_mut(blk.w_gate.range());
+                env.gemm_bf16_to_f32(true, false, D_FF, D_MODEL, b, 1.0, &wk.ff2_bf, &slot.hn2_bf, 1.0, &mut dwg)?;
+            }
+            {
+                let mut dwu = self.params.grad_f32.slice_mut(blk.w_up.range());
+                env.gemm_bf16_to_f32(true, false, D_FF, D_MODEL, b, 1.0, &wk.ff3_bf, &slot.hn2_bf, 1.0, &mut dwu)?;
+            }
+        }
+        self.ops.apply_token_mask_f32(env, &mut wk.tmp1_f32, &sc.ego_mask, b, D_MODEL)?;
+
+        // 3. Pre-FFN RMSNorm bwd + residual combine -> wk.dh_mid (ego row)
+        {
+            let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
+            let mut dwn3 = self.params.grad_f32.slice_mut(blk.norm_ffn_in.range());
+            kernels.rmsnorm_bwd(
+                env,
+                &wk.tmp1_f32,
+                &slot.h_mid,
+                &wn3,
+                &slot.inv_rms_ffn_in,
+                &mut wk.tmp2_f32,
+                &mut dwn3,
+                b,
+                D_MODEL,
+            )?;
+        }
+        self.ops.fused_add_resid_mask_f32(env, &wk.dy, &wk.tmp2_f32, &sc.ego_mask, &mut wk.dh_mid, b, D_MODEL)?;
+
+        // 4. Post-Attn RMSNorm bwd -> wk.tmp1_f32 (do_proj, ego row)
+        {
+            let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
+            let mut dwn2 = self.params.grad_f32.slice_mut(blk.norm_attn_out.range());
+            kernels.rmsnorm_bwd(
+                env,
+                &wk.dh_mid,
+                &slot.o_proj,
+                &wn2,
+                &slot.inv_rms_attn_out,
+                &mut wk.tmp1_f32,
+                &mut dwn2,
+                b,
+                D_MODEL,
+            )?;
+        }
+
+        // 5. O-proj bwd, cross-attention bwd, Q (ego) / K, V (all tokens) projection bwd
+        kernels.f32_to_bf16(env, &wk.tmp1_f32, &mut wk.d_bf, ed)?;
+        {
+            let wo = self.params.w_bf16.slice(blk.w_o.range());
+            env.gemm_bf16_to_f32(false, false, b, D_MODEL, D_MODEL, 1.0, &wk.d_bf, &wo, 0.0, &mut wk.tmp2_f32)?;
+            let mut dwo = self.params.grad_f32.slice_mut(blk.w_o.range());
+            env.gemm_bf16_to_f32(true, false, D_MODEL, D_MODEL, b, 1.0, &wk.d_bf, &slot.o_bf, 1.0, &mut dwo)?;
+        }
+        let scale = 1.0 / (D_H as f32).sqrt();
+        kernels.f32_to_bf16(env, &wk.tmp2_f32, &mut wk.d_bf, ed)?;
+        kernels.entity_xattn_ego_bwd_bf16(
+            env,
+            &slot.q_bf,
+            &slot.k_bf,
+            &slot.v_bf,
+            &slot.lse,
+            &wk.d_bf,
+            &mut wk.dq_bf,
+            &mut wk.dk_bf,
+            &mut wk.dv_bf,
+            b,
+            H_Q,
+            H_KV,
+            scale,
+        )?;
+        {
+            let wq = self.params.w_bf16.slice(blk.w_q.range());
+            let wk_w = self.params.w_bf16.slice(blk.w_k.range());
+            let wv = self.params.w_bf16.slice(blk.w_v.range());
+            // d(xn1) for every token through K and V, plus the ego rows through Q.
+            env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_KV, 1.0, &wk.dk_bf, &wk_w, 0.0, &mut wk.tmp1_f32)?;
+            env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_KV, 1.0, &wk.dv_bf, &wv, 1.0, &mut wk.tmp1_f32)?;
+            env.gemm_bf16_to_f32_strided(
+                false, false, b, D_MODEL, D_MODEL, 1.0, &wk.dq_bf, 0, &wq, 0, 1.0, &mut wk.tmp1_f32, ego_stride,
+            )?;
+            {
+                let mut dwq = self.params.grad_f32.slice_mut(blk.w_q.range());
+                env.gemm_bf16_to_f32_strided(
+                    true, false, D_MODEL, D_MODEL, b, 1.0, &wk.dq_bf, 0, &slot.xn1_bf, ego_stride, 1.0, &mut dwq, 0,
+                )?;
+            }
+            {
+                let mut dwk = self.params.grad_f32.slice_mut(blk.w_k.range());
+                env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &wk.dk_bf, &slot.xn1_bf, 1.0, &mut dwk)?;
+            }
+            {
+                let mut dwv = self.params.grad_f32.slice_mut(blk.w_v.range());
+                env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &wk.dv_bf, &slot.xn1_bf, 1.0, &mut dwv)?;
+            }
+        }
+        self.ops.apply_token_mask_f32(env, &mut wk.tmp1_f32, valid_mask, rows, D_MODEL)?;
+
+        // 6. Pre-Attn RMSNorm bwd (all tokens) + ego residual -> sc.dh_loop_a
+        {
+            let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
+            let mut dwn1 = self.params.grad_f32.slice_mut(blk.norm_attn_in.range());
+            kernels.rmsnorm_bwd(
+                env,
+                &wk.tmp1_f32,
+                &slot.x_in,
+                &wn1,
+                &slot.inv_rms_attn_in,
+                &mut wk.tmp2_f32,
+                &mut dwn1,
+                rows,
+                D_MODEL,
+            )?;
+        }
+        self.ops.fused_add_ego_resid_mask_f32(
+            env,
+            &wk.tmp2_f32,
+            &wk.dh_mid,
+            valid_mask,
+            &mut sc.dh_loop_a,
+            rows,
+            N_TOKENS,
+            D_MODEL,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mlp_head_bwd_scratch(
         &mut self,
@@ -889,23 +1238,28 @@ impl GpuBrain {
         }
 
         // 5. Coda + Final Norm + h_ego
-        self.block_fwd_train_scratch(
-            env,
-            kernels,
-            &input.valid_mask,
-            &layout.coda,
-            None,
-            &mut sc.coda,
-            &mut sc.h_coda_pre_norm,
-            b,
-            1.0,
-        )?;
-        {
-            let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
-            kernels.rmsnorm_fwd(env, &sc.h_coda_pre_norm, &cn, &mut sc.h_out, &mut sc.coda_inv_rms, rows, D_MODEL, RMS_EPS)?;
+        sc.coda_cross_executed = sc.coda_cross;
+        if sc.coda_cross {
+            self.coda_ego_fwd_train_scratch(env, kernels, &input.valid_mask, sc, b)?;
+        } else {
+            self.block_fwd_train_scratch(
+                env,
+                kernels,
+                &input.valid_mask,
+                &layout.coda,
+                None,
+                &mut sc.coda,
+                &mut sc.h_coda_pre_norm,
+                b,
+                1.0,
+            )?;
+            {
+                let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
+                kernels.rmsnorm_fwd(env, &sc.h_coda_pre_norm, &cn, &mut sc.h_out, &mut sc.coda_inv_rms, rows, D_MODEL, RMS_EPS)?;
+            }
+            self.ops.apply_token_mask_f32(env, &mut sc.h_out, &input.valid_mask, rows, D_MODEL)?;
+            self.ops.extract_ego_concat_f32(env, &sc.h_out, &sc.z_t, &mut sc.h_ego, b, N_TOKENS, D_MODEL)?;
         }
-        self.ops.apply_token_mask_f32(env, &mut sc.h_out, &input.valid_mask, rows, D_MODEL)?;
-        self.ops.extract_ego_concat_f32(env, &sc.h_out, &sc.z_t, &mut sc.h_ego, b, N_TOKENS, D_MODEL)?;
 
         // 6. Specialized FP32 MLP Heads (zero allocs!)
         self.mlp_head_infer_f32_into(env, &self.params.w_f32, &sc.h_ego, &layout.actor_h, b, &mut sc.actor_h.hid_pre, &mut sc.actor_h.hid, &mut sc.actor_h.out)?;
@@ -1033,34 +1387,39 @@ impl GpuBrain {
             self.mlp_head_bwd_scratch(env, kernels, d_vp, &sc.h_ego, &layout.veto_ponder, &sc.veto_ponder, b, &mut sc.wk.dhid, &mut sc.wk.dhid_pre, &mut sc.wk.dh_ego, 1.0)?;
         }
 
-        // Split dh_ego -> sc.dh_loop_a (dh_out) and sc.wk.dz_t (ZERO allocations!)
-        self.ops.zero_f32(env, &mut sc.dh_loop_a, td)?;
+        // Split dh_ego -> dh_out (ego token) and sc.wk.dz_t, then Coda Final RMSNorm + Coda Block
+        // backward -> sc.dh_loop_a (ZERO allocations!)
         self.ops.zero_f32(env, &mut sc.wk.dz_t, b * D_MODEL)?;
         if let Some(dz_extra) = grads.d_z_t_extra {
             self.ops.add_inplace_f32(env, &mut sc.wk.dz_t, dz_extra, 1.0, b * D_MODEL)?;
         }
-        self.ops.extract_ego_concat_bwd_f32(env, &sc.wk.dh_ego, &mut sc.dh_loop_a, &mut sc.wk.dz_t, b, N_TOKENS, D_MODEL)?;
-        self.ops.apply_token_mask_f32(env, &mut sc.dh_loop_a, &input.valid_mask, rows, D_MODEL)?;
+        if sc.coda_cross_executed {
+            self.coda_ego_bwd_train_scratch(env, kernels, &input.valid_mask, &layout, sc, b)?;
+        } else {
+            self.ops.zero_f32(env, &mut sc.dh_loop_a, td)?;
+            self.ops.extract_ego_concat_bwd_f32(env, &sc.wk.dh_ego, &mut sc.dh_loop_a, &mut sc.wk.dz_t, b, N_TOKENS, D_MODEL)?;
+            self.ops.apply_token_mask_f32(env, &mut sc.dh_loop_a, &input.valid_mask, rows, D_MODEL)?;
 
-        // 5. Coda Final RMSNorm -> sc.dh_loop_b (dh_coda_pre) -> Coda Block Bwd -> sc.dh_loop_a
-        {
-            let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
-            let mut dcn = self.params.grad_f32.slice_mut(layout.coda_final_norm.range());
-            kernels.rmsnorm_bwd(
-                env,
-                &sc.dh_loop_a,
-                &sc.h_coda_pre_norm,
-                &cn,
-                &sc.coda_inv_rms,
-                &mut sc.dh_loop_b,
-                &mut dcn,
-                rows,
-                D_MODEL,
+            // 5. Coda Final RMSNorm -> sc.dh_loop_b (dh_coda_pre) -> Coda Block Bwd -> sc.dh_loop_a
+            {
+                let cn = self.params.w_f32.slice(layout.coda_final_norm.range());
+                let mut dcn = self.params.grad_f32.slice_mut(layout.coda_final_norm.range());
+                kernels.rmsnorm_bwd(
+                    env,
+                    &sc.dh_loop_a,
+                    &sc.h_coda_pre_norm,
+                    &cn,
+                    &sc.coda_inv_rms,
+                    &mut sc.dh_loop_b,
+                    &mut dcn,
+                    rows,
+                    D_MODEL,
+                )?;
+            }
+            self.block_bwd_train_scratch(
+                env, kernels, &sc.dh_loop_b, &input.valid_mask, &layout.coda, None, &sc.coda, &mut sc.wk, &mut sc.dh_loop_a, b, 1.0,
             )?;
         }
-        self.block_bwd_train_scratch(
-            env, kernels, &sc.dh_loop_b, &input.valid_mask, &layout.coda, None, &sc.coda, &mut sc.wk, &mut sc.dh_loop_a, b, 1.0,
-        )?;
         // Now sc.dh_loop_a holds dh_loop!
 
         // 4. Recurrent Looped Core Exact Full BPTT (k = k_executed-1 ..= 0)

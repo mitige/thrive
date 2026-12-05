@@ -469,50 +469,54 @@ impl CudaEnv {
         beta: f32,
         c: &mut C,
     ) -> Result<()> {
+        self.gemm_bf16_strided(trans_a, trans_b, m, n, k, alpha, a, 0, b, 0, beta, c, 0)
+    }
+
+    /// Row-strided variant of [`Self::gemm_bf16`]. A `*_row_stride` of `0` means "contiguous rows"
+    /// (the natural leading dimension); a larger value addresses every `stride`-th element as the
+    /// start of a stored row, e.g. `N_TOKENS * D` selects only token 0 of each sample from a
+    /// `[B, N_TOKENS, D]` tensor without a gather/scatter kernel. The stride is measured in
+    /// elements and applies to the rows of each matrix *as stored* (before `trans_*`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_strided<A: DevicePtr<bf16>, B: DevicePtr<bf16>, C: DevicePtrMut<bf16>>(
+        &self,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &A,
+        a_row_stride: usize,
+        b: &B,
+        b_row_stride: usize,
+        beta: f32,
+        c: &mut C,
+        c_row_stride: usize,
+    ) -> Result<()> {
         if m == 0 || n == 0 {
             return Ok(());
         }
-        let op_b = if trans_b {
-            cublas_sys::cublasOperation_t::CUBLAS_OP_T
-        } else {
-            cublas_sys::cublasOperation_t::CUBLAS_OP_N
-        };
-        let op_a = if trans_a {
-            cublas_sys::cublasOperation_t::CUBLAS_OP_T
-        } else {
-            cublas_sys::cublasOperation_t::CUBLAS_OP_N
-        };
-        let ldb = if trans_b { k } else { n } as i32;
-        let lda = if trans_a { m } else { k } as i32;
-        let ldc = n as i32;
-
         let (a_ptr, _ga) = a.device_ptr(&self.stream);
         let (b_ptr, _gb) = b.device_ptr(&self.stream);
         let (c_ptr, _gc) = c.device_ptr_mut(&self.stream);
-        unsafe {
-            cublas_result::gemm_ex(
-                *self.blas.handle(),
-                op_b,
-                op_a,
-                n as i32,
-                m as i32,
-                k as i32,
-                (&alpha) as *const f32 as *const c_void,
-                b_ptr as *const c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_16BF,
-                ldb,
-                a_ptr as *const c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_16BF,
-                lda,
-                (&beta) as *const f32 as *const c_void,
-                c_ptr as *mut c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_16BF,
-                ldc,
-                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-            )
-        }
-        .map_err(|e| anyhow!("cuBLAS GemmEx BF16->BF16 failed: {e:?}"))
+        self.gemm_ex_bf16_raw(
+            trans_a,
+            trans_b,
+            m,
+            n,
+            k,
+            alpha,
+            a_ptr,
+            a_row_stride,
+            b_ptr,
+            b_row_stride,
+            beta,
+            c_ptr,
+            c_row_stride,
+            cublas_sys::cudaDataType_t::CUDA_R_16BF,
+        )
+        .map_err(|e| anyhow!("cuBLAS GemmEx BF16->BF16 failed: {e}"))
     }
 
     /// Zero-churn row-major BF16 Tensor-Core GEMM accumulating directly into FP32 via `cublasGemmEx`.
@@ -530,9 +534,76 @@ impl CudaEnv {
         beta: f32,
         c: &mut C,
     ) -> Result<()> {
+        self.gemm_bf16_to_f32_strided(trans_a, trans_b, m, n, k, alpha, a, 0, b, 0, beta, c, 0)
+    }
+
+    /// Row-strided variant of [`Self::gemm_bf16_to_f32`]; see [`Self::gemm_bf16_strided`] for the
+    /// stride convention. With `c_row_stride > n` and `beta == 1.0` only the addressed rows of `c`
+    /// are touched, which scatters a compact `[B, n]` product into token 0 of a `[B, N_TOKENS, n]`
+    /// tensor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_bf16_to_f32_strided<A: DevicePtr<bf16>, B: DevicePtr<bf16>, C: DevicePtrMut<f32>>(
+        &self,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &A,
+        a_row_stride: usize,
+        b: &B,
+        b_row_stride: usize,
+        beta: f32,
+        c: &mut C,
+        c_row_stride: usize,
+    ) -> Result<()> {
         if m == 0 || n == 0 {
             return Ok(());
         }
+        let (a_ptr, _ga) = a.device_ptr(&self.stream);
+        let (b_ptr, _gb) = b.device_ptr(&self.stream);
+        let (c_ptr, _gc) = c.device_ptr_mut(&self.stream);
+        self.gemm_ex_bf16_raw(
+            trans_a,
+            trans_b,
+            m,
+            n,
+            k,
+            alpha,
+            a_ptr,
+            a_row_stride,
+            b_ptr,
+            b_row_stride,
+            beta,
+            c_ptr,
+            c_row_stride,
+            cublas_sys::cudaDataType_t::CUDA_R_32F,
+        )
+        .map_err(|e| anyhow!("cuBLAS GemmEx BF16->F32 failed: {e}"))
+    }
+
+    /// Shared `cublasGemmEx` call for row-major `C[m, n] = alpha * op(A) * op(B) + beta * C` with BF16
+    /// inputs. Row-major operands are passed to column-major cuBLAS as the transposed product
+    /// `C^T = op(B)^T * op(A)^T`, so a row stride is exactly a cuBLAS leading dimension.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_ex_bf16_raw(
+        &self,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a_ptr: u64,
+        a_row_stride: usize,
+        b_ptr: u64,
+        b_row_stride: usize,
+        beta: f32,
+        c_ptr: u64,
+        c_row_stride: usize,
+        c_type: cublas_sys::cudaDataType_t,
+    ) -> Result<()> {
         let op_b = if trans_b {
             cublas_sys::cublasOperation_t::CUBLAS_OP_T
         } else {
@@ -543,13 +614,21 @@ impl CudaEnv {
         } else {
             cublas_sys::cublasOperation_t::CUBLAS_OP_N
         };
-        let ldb = if trans_b { k } else { n } as i32;
-        let lda = if trans_a { m } else { k } as i32;
-        let ldc = n as i32;
-
-        let (a_ptr, _ga) = a.device_ptr(&self.stream);
-        let (b_ptr, _gb) = b.device_ptr(&self.stream);
-        let (c_ptr, _gc) = c.device_ptr_mut(&self.stream);
+        let ldb_min = if trans_b { k } else { n };
+        let lda_min = if trans_a { m } else { k };
+        let ldc_min = n;
+        let pick = |stride: usize, min: usize, name: &str| -> Result<i32> {
+            if stride == 0 {
+                return Ok(min as i32);
+            }
+            if stride < min {
+                return Err(anyhow!("row stride of {name} ({stride}) is smaller than its row length ({min})"));
+            }
+            i32::try_from(stride).map_err(|_| anyhow!("row stride of {name} ({stride}) exceeds i32"))
+        };
+        let lda = pick(a_row_stride, lda_min, "A")?;
+        let ldb = pick(b_row_stride, ldb_min, "B")?;
+        let ldc = pick(c_row_stride, ldc_min, "C")?;
         unsafe {
             cublas_result::gemm_ex(
                 *self.blas.handle(),
@@ -567,13 +646,13 @@ impl CudaEnv {
                 lda,
                 (&beta) as *const f32 as *const c_void,
                 c_ptr as *mut c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_32F,
+                c_type,
                 ldc,
                 cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
             )
         }
-        .map_err(|e| anyhow!("cuBLAS GemmEx BF16->F32 failed: {e:?}"))
+        .map_err(|e| anyhow!("{e:?}"))
     }
 
     /// Zero-churn strided batched row-major BF16 Tensor-Core GEMM (`BF16 -> BF16`, FP32 acc).

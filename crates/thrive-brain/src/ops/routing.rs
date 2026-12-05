@@ -465,6 +465,85 @@ impl BrainOps {
         Ok(())
     }
 
+    /// `ego_mask[b] = valid_mask[b * n]`: validity of the ego token (token 0) of every sample.
+    pub fn gather_ego_mask_u32<M: DevicePtr<u32>, E: DevicePtrMut<u32>>(
+        &self,
+        env: &CudaEnv,
+        valid_mask: &M,
+        ego_mask: &mut E,
+        b: usize,
+        n: usize,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (grid_1d(b, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (bi, ni) = (b as i32, n as i32);
+        let (mp, _gm) = valid_mask.device_ptr(&env.stream);
+        let (ep, _ge) = ego_mask.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.gather_ego_mask_u32)
+                .arg(&mp)
+                .arg(&ep)
+                .arg(&bi)
+                .arg(&ni)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// `out[B, N, D] = mask * (a[B, N, D] + (token == 0 ? ego[B, D] : 0))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_add_ego_resid_mask_f32<
+        A: DevicePtr<f32>,
+        E: DevicePtr<f32>,
+        M: DevicePtr<u32>,
+        O: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        a: &A,
+        ego: &E,
+        valid_mask: &M,
+        out: &mut O,
+        total_tokens: usize,
+        n: usize,
+        d: usize,
+    ) -> Result<()> {
+        let total = total_tokens * d;
+        if total == 0 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (grid_1d(total, 256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (tti, ni, di) = (total_tokens as i32, n as i32, d as i32);
+        let (ap, _ga) = a.device_ptr(&env.stream);
+        let (ep, _ge) = ego.device_ptr(&env.stream);
+        let (mp, _gm) = valid_mask.device_ptr(&env.stream);
+        let (op, _go) = out.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.fused_add_ego_resid_mask_f32)
+                .arg(&ap)
+                .arg(&ep)
+                .arg(&mp)
+                .arg(&op)
+                .arg(&tti)
+                .arg(&ni)
+                .arg(&di)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn concat_wm_in_f32<E: DevicePtr<f32>, A: DevicePtr<f32>, O: DevicePtrMut<f32>>(
         &self,

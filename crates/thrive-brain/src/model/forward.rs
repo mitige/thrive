@@ -8,7 +8,7 @@ use thrive_cuda::CudaEnv;
 use thrive_kernels::{GLM_WRITE_GATE_BIAS, KernelBank};
 
 use super::{
-    BlockCache, BrainForwardTrace, BrainInputBatch, GpuBrain, HeadsOnlyTrace, LoopControl,
+    BlockCache, BrainForwardTrace, BrainInputBatch, EGO_TOKEN, GpuBrain, HeadsOnlyTrace, LoopControl,
     LoopPassCache, MergedLoopWeights, MlpCache, PrecisionMode, WorldModelTrace, sigmoid_f32,
     softplus_f32,
 };
@@ -1021,14 +1021,19 @@ impl GpuBrain {
         }
 
         // 5. Coda + Final Norm + h_ego
-        // Note: sc.h_b already equals sc.h_curr right after the loop! Pass a_to_b = false (reads sc.h_b -> writes sc.h_a)!
-        self.block_infer_zero_alloc_split(env, kernels, w_f32, w_bf16, &input.valid_mask, &layout.coda, None, None, b, 1.0, false, sc)?;
-        {
-            let cn = w_f32.slice(layout.coda_final_norm.range());
-            kernels.rmsnorm_fwd(env, &sc.h_a, &cn, &mut sc.h_b, &mut sc.inv_rms, rows, D_MODEL, RMS_EPS)?;
+        // Note: sc.h_b already equals sc.h_curr right after the loop!
+        if sc.coda_cross {
+            self.coda_ego_infer_zero_alloc(env, kernels, w_f32, w_bf16, &input.valid_mask, b, sc)?;
+        } else {
+            // Pass a_to_b = false (reads sc.h_b -> writes sc.h_a)!
+            self.block_infer_zero_alloc_split(env, kernels, w_f32, w_bf16, &input.valid_mask, &layout.coda, None, None, b, 1.0, false, sc)?;
+            {
+                let cn = w_f32.slice(layout.coda_final_norm.range());
+                kernels.rmsnorm_fwd(env, &sc.h_a, &cn, &mut sc.h_b, &mut sc.inv_rms, rows, D_MODEL, RMS_EPS)?;
+            }
+            self.ops.apply_token_mask_f32(env, &mut sc.h_b, &input.valid_mask, rows, D_MODEL)?;
+            self.ops.extract_ego_concat_f32(env, &sc.h_b, &sc.z_t, &mut sc.h_ego, b, N_TOKENS, D_MODEL)?;
         }
-        self.ops.apply_token_mask_f32(env, &mut sc.h_b, &input.valid_mask, rows, D_MODEL)?;
-        self.ops.extract_ego_concat_f32(env, &sc.h_b, &sc.z_t, &mut sc.h_ego, b, N_TOKENS, D_MODEL)?;
 
         // 6. Specialized Heads (Exact FP32, zero allocs -> < 0.05ms & tight old_logp vs new_logp PPO parity!)
         self.mlp_head_infer_f32_into(env, w_f32, &sc.h_ego, &layout.actor_g, b, &mut sc.mlp_hid_pre, &mut sc.mlp_hid, &mut sc.actor_g_out)?;
@@ -1067,6 +1072,116 @@ impl GpuBrain {
             )?;
         }
         Ok(())
+    }
+
+    /// Coda block + final norm + `h_ego` as ego-query cross-attention (inference).
+    /// Reads the coda input from `sc.h_b`; same function as the full coda block followed by the
+    /// final norm and ego extraction, see `coda_ego_fwd_train_scratch`.
+    #[allow(clippy::too_many_arguments)]
+    fn coda_ego_infer_zero_alloc(
+        &self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        w_f32: &CudaSlice<f32>,
+        w_bf16: &CudaSlice<half::bf16>,
+        valid_mask: &CudaSlice<u32>,
+        b: usize,
+        sc: &mut InferScratch,
+    ) -> Result<()> {
+        let rows = b * N_TOKENS;
+        let ego_stride = N_TOKENS * D_MODEL;
+        let layout = &self.params.layout;
+        let blk = &layout.coda;
+
+        // Pre-attention RMSNorm of every token; K, V for all tokens; Q for the ego token only.
+        {
+            let wn = w_f32.slice(blk.norm_attn_in.range());
+            self.ops.fused_rmsnorm_mask_to_bf16(env, &sc.h_b, &wn, valid_mask, &mut sc.buf_d_bf16, rows, RMS_EPS)?;
+        }
+        {
+            let wq = w_bf16.slice(blk.w_q.range());
+            let wk = w_bf16.slice(blk.w_k.range());
+            let wv = w_bf16.slice(blk.w_v.range());
+            env.gemm_bf16(false, true, rows, D_KV, D_MODEL, 1.0, &sc.buf_d_bf16, &wk, 0.0, &mut sc.k_bf16)?;
+            env.gemm_bf16(false, true, rows, D_KV, D_MODEL, 1.0, &sc.buf_d_bf16, &wv, 0.0, &mut sc.v_bf16)?;
+            env.gemm_bf16_strided(
+                false, true, b, D_MODEL, D_MODEL, 1.0, &sc.buf_d_bf16, ego_stride, &wq, 0, 0.0, &mut sc.q_bf16, 0,
+            )?;
+        }
+
+        let scale = 1.0 / (D_H as f32).sqrt();
+        kernels.entity_xattn_ego_fwd_bf16(
+            env,
+            &sc.q_bf16,
+            &sc.k_bf16,
+            &sc.v_bf16,
+            valid_mask,
+            &mut sc.o_bf16,
+            &mut sc.lse,
+            b,
+            H_Q,
+            H_KV,
+            EGO_TOKEN,
+            scale,
+        )?;
+        {
+            let wo = w_bf16.slice(blk.w_o.range());
+            env.gemm_bf16_to_f32(false, true, b, D_MODEL, D_MODEL, 1.0, &sc.o_bf16, &wo, 0.0, &mut sc.q_f32)?;
+        }
+
+        // Ego residual stream.
+        self.ops.extract_ego_only_f32(env, &sc.h_b, &mut sc.x_ego, b, N_TOKENS, D_MODEL)?;
+        self.ops.gather_ego_mask_u32(env, valid_mask, &mut sc.ego_mask, b, N_TOKENS)?;
+        {
+            let wn2 = w_f32.slice(blk.norm_attn_out.range());
+            let wn3 = w_f32.slice(blk.norm_ffn_in.range());
+            self.ops.fused_attn_post_to_ffn_in(
+                env,
+                &sc.x_ego,
+                &sc.q_f32,
+                &wn2,
+                &wn3,
+                &sc.ego_mask,
+                &mut sc.h_mid,
+                &mut sc.buf_d_bf16,
+                b,
+                1.0,
+                RMS_EPS,
+            )?;
+        }
+        {
+            let wg = w_bf16.slice(blk.w_gate.range());
+            let wu = w_bf16.slice(blk.w_up.range());
+            env.gemm_bf16(false, true, b, D_FF, D_MODEL, 1.0, &sc.buf_d_bf16, &wg, 0.0, &mut sc.ff_u_bf16)?;
+            env.gemm_bf16(false, true, b, D_FF, D_MODEL, 1.0, &sc.buf_d_bf16, &wu, 0.0, &mut sc.ff_v_bf16)?;
+        }
+        kernels.swiglu_fwd_bf16(env, &sc.ff_u_bf16, &sc.ff_v_bf16, &mut sc.ff_swi_bf16, b * D_FF)?;
+        {
+            let wd = w_bf16.slice(blk.w_down.range());
+            env.gemm_bf16_to_f32(false, true, b, D_MODEL, D_FF, 1.0, &sc.ff_swi_bf16, &wd, 0.0, &mut sc.q_f32)?;
+        }
+        {
+            let wn4 = w_f32.slice(blk.norm_ffn_out.range());
+            self.ops.fused_rmsnorm_resid_mask_f32(
+                env,
+                &sc.h_mid,
+                &sc.q_f32,
+                &wn4,
+                &sc.ego_mask,
+                &mut sc.h_a,
+                b,
+                1.0,
+                RMS_EPS,
+            )?;
+        }
+
+        // Final norm of the ego row (compact [B, D] in sc.h_b) and h_ego = ego || z_t.
+        {
+            let cn = w_f32.slice(layout.coda_final_norm.range());
+            kernels.rmsnorm_fwd(env, &sc.h_a, &cn, &mut sc.h_b, &mut sc.inv_rms, b, D_MODEL, RMS_EPS)?;
+        }
+        self.ops.apply_token_mask_f32(env, &mut sc.h_b, &sc.ego_mask, b, D_MODEL)?;
+        self.ops.extract_ego_concat_f32(env, &sc.h_b, &sc.z_t, &mut sc.h_ego, b, 1, D_MODEL)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1241,6 +1356,12 @@ impl GpuBrain {
 /// Pre-allocated zero-churn GPU scratch workspace for [`GpuBrain::forward_infer`].
 pub struct InferScratch {
     pub max_batch: usize,
+    /// Run the coda as ego-query cross-attention (see `coda_cross_attention_default`).
+    pub coda_cross: bool,
+    /// Ego-token residual input of the coda, `[B, D]`.
+    pub x_ego: CudaSlice<f32>,
+    /// Validity of each sample's ego token, `[B]`.
+    pub ego_mask: CudaSlice<u32>,
     pub h_a: CudaSlice<f32>,
     pub h_b: CudaSlice<f32>,
     pub h_pre: CudaSlice<f32>,
@@ -1287,6 +1408,9 @@ impl InferScratch {
         let rows = max_batch * N_TOKENS;
         Ok(Self {
             max_batch,
+            coda_cross: super::coda_cross_attention_default(),
+            x_ego: env.alloc_f32(max_batch * D_MODEL)?,
+            ego_mask: env.alloc_u32(max_batch)?,
             h_a: env.alloc_f32(rows * D_MODEL)?,
             h_b: env.alloc_f32(rows * D_MODEL)?,
             h_pre: env.alloc_f32(rows * D_MODEL)?,

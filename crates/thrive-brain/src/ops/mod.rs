@@ -63,6 +63,8 @@ pub struct BrainOps {
     fused_attn_post_to_ffn_in_train: CudaFunction,
     fused_rmsnorm_resid_mask_train: CudaFunction,
     fused_add_resid_mask_f32: CudaFunction,
+    gather_ego_mask_u32: CudaFunction,
+    fused_add_ego_resid_mask_f32: CudaFunction,
 }
 
 impl BrainOps {
@@ -105,6 +107,8 @@ impl BrainOps {
             fused_attn_post_to_ffn_in_train: m.load_function("fused_attn_post_to_ffn_in_train")?,
             fused_rmsnorm_resid_mask_train: m.load_function("fused_rmsnorm_resid_mask_train")?,
             fused_add_resid_mask_f32: m.load_function("fused_add_resid_mask_f32")?,
+            gather_ego_mask_u32: m.load_function("gather_ego_mask_u32")?,
+            fused_add_ego_resid_mask_f32: m.load_function("fused_add_ego_resid_mask_f32")?,
         })
     }
 }

@@ -496,6 +496,12 @@ extern "C" __global__ void rmsnorm_bwd_dx_f32(
     }
 }
 
+// Column reduction dw[d] += sum_row dy[row, d] * x[row, d] * inv_rms[row].
+// blockDim = (TX columns, TY row lanes), gridDim.x = ceil(D / TX). Each block owns a tile of TX
+// adjacent columns, so a narrow tile (TX = 8 -> 32 blocks for D = 256) spreads the reduction
+// over every SM while each row's TX floats still form one coalesced 32-byte read. Rows are summed
+// per lane and the lanes combined in a fixed order: deterministic, no atomics.
+// smem = TY * (TX + 1) floats.
 extern "C" __global__ void rmsnorm_bwd_dw_f32(
     const float* __restrict__ dy,
     const float* __restrict__ x,
@@ -507,7 +513,8 @@ extern "C" __global__ void rmsnorm_bwd_dw_f32(
     extern __shared__ float smem[];
     int tx = threadIdx.x;
     int ty = threadIdx.y;
-    int d = blockIdx.x * 32 + tx;
+    int stride = blockDim.x + 1;
+    int d = blockIdx.x * blockDim.x + tx;
     float acc = 0.0f;
     if (d < D) {
         for (int row = ty; row < N; row += blockDim.y) {
@@ -515,12 +522,12 @@ extern "C" __global__ void rmsnorm_bwd_dw_f32(
             acc += dy[idx] * x[idx] * inv_rms[row];
         }
     }
-    smem[ty * 33 + tx] = acc;
+    smem[ty * stride + tx] = acc;
     __syncthreads();
     if (ty == 0 && d < D) {
         float total = 0.0f;
         for (int y = 0; y < blockDim.y; ++y) {
-            total += smem[y * 33 + tx];
+            total += smem[y * stride + tx];
         }
         dw[d] += total;
     }

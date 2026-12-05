@@ -18,7 +18,8 @@ pub use es::{
 pub use model::{
     BlockCache, BrainForwardTrace, BrainHeadGradients, BrainInputBatch, DecodedAction, GpuBrain,
     HeadsOnlyTrace, InferScratch, LoopControl, LoopPassCache, MergedLoopWeights, MlpCache,
-    PrecisionMode, TrainScratch, WorldModelTrace, decode_actor_output, sample_distributed_k,
+    PrecisionMode, TrainScratch, WorldModelTrace, coda_cross_attention_default,
+    decode_actor_output, sample_distributed_k,
 };
 pub use ops::BrainOps;
 pub use params::{
@@ -399,6 +400,523 @@ mod tests {
             bytes as f64 / (1024.0 * 1024.0),
             es_rep.weight_delta_l2,
             &sha0[..16]
+        );
+    }
+
+    /// The coda run as ego-query cross-attention must be the same function as the full
+    /// self-attention coda it replaces: same head outputs, same gradient for every parameter
+    /// (coda weights, and everything upstream of the coda input), in training and in inference.
+    #[test]
+    fn coda_cross_attention_matches_full_self_attention_coda() {
+        let env = CudaEnv::new_required(0).expect("CUDA RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let mut brain = GpuBrain::new_random(&env, &kernels, 0x0C0D_A0E6, PrecisionMode::Bf16TensorCore)
+            .expect("GpuBrain");
+
+        // Heterogeneous batch: 1v1 and 2v2 worlds (different valid-token masks), both teams, mirrored.
+        let w1 = make_test_world();
+        let mut w2 = make_test_world();
+        let mut c3 = CarState::new(3, Team::Blue, HitboxPreset::Octane);
+        c3.pos = Vec3::new(1500.0, -2400.0, 17.01);
+        c3.vel = Vec3::new(-300.0, 1200.0, 0.0);
+        c3.boost = 12.0;
+        let mut c4 = CarState::new(4, Team::Orange, HitboxPreset::Octane);
+        c4.pos = Vec3::new(-1900.0, 3100.0, 640.0);
+        c4.vel = Vec3::new(900.0, -400.0, -250.0);
+        c4.boost = 91.0;
+        w2.cars.push(c3);
+        w2.cars.push(c4);
+        let worlds = [
+            w1.clone(),
+            invert_world_teams(&w1),
+            mirror_world_x(&w1),
+            w2.clone(),
+            invert_world_teams(&w2),
+            mirror_world_x(&w2),
+        ];
+        let b = 24usize;
+        let mut obs: Vec<_> = (0..b)
+            .map(|i| build_canonical_observation(&worlds[i % worlds.len()], 1, None, &ObsContext::default()))
+            .collect();
+        // Edge case: one sample whose ego token is masked out.
+        obs[b - 1].valid_mask[0] = 0.0;
+        let masks: Vec<f32> = obs.iter().flat_map(|o| o.valid_mask.iter().copied()).collect();
+        let valid_per_sample: Vec<usize> =
+            masks.chunks(N_TOKENS).map(|m| m.iter().filter(|&&v| v != 0.0).count()).collect();
+        assert!(
+            valid_per_sample.iter().any(|&c| c != valid_per_sample[0]),
+            "test batch should mix different valid-token counts: {valid_per_sample:?}"
+        );
+
+        let mut rng = SplitMix64::new(0x5EED_C0DA);
+        let z_prev: Vec<f32> = (0..b * D_MODEL).map(|_| (rng.next_f32() - 0.5) * 0.4).collect();
+        let dt_e: Vec<f32> = (0..b).map(|i| (4 + (i % 9)) as f32 / 120.0).collect();
+        let batch = BrainInputBatch::from_observations(&env, &obs, &z_prev, &dt_e).unwrap();
+        let mut rand_dev = |n: usize| {
+            let h: Vec<f32> = (0..n).map(|_| rng.next_f32() - 0.5).collect();
+            env.stream.clone_htod(&h).unwrap()
+        };
+        let act_dt = rand_dev(b * WORLD_AUX_DIM);
+        let d_ah = rand_dev(b * ACTOR_OUT);
+        let d_ag = rand_dev(b * ACTOR_OUT);
+        let d_cp = rand_dev(b * CRITIC_BINS);
+        let d_cc = rand_dev(b * CRITIC_BINS);
+        let d_wm = rand_dev(b * WORLD_PRED_DIM);
+
+        let layout = brain.params.layout.clone();
+        let named: Vec<(&str, std::ops::Range<usize>)> = vec![
+            ("coda.w_q", layout.coda.w_q.range()),
+            ("coda.w_k", layout.coda.w_k.range()),
+            ("coda.w_v", layout.coda.w_v.range()),
+            ("coda.w_o", layout.coda.w_o.range()),
+            ("coda.w_gate", layout.coda.w_gate.range()),
+            ("coda.w_up", layout.coda.w_up.range()),
+            ("coda.w_down", layout.coda.w_down.range()),
+            ("coda.norm_attn_in", layout.coda.norm_attn_in.range()),
+            ("coda.norm_attn_out", layout.coda.norm_attn_out.range()),
+            ("coda.norm_ffn_in", layout.coda.norm_ffn_in.range()),
+            ("coda.norm_ffn_out", layout.coda.norm_ffn_out.range()),
+            ("coda_final_norm", layout.coda_final_norm.range()),
+            ("loop1.w_down", layout.loop_blocks[1].w_down.range()),
+            ("loop0.w_q", layout.loop_blocks[0].w_q.range()),
+            ("glm_w", layout.glm_w.range()),
+            ("cfc_w", layout.cfc_w.range()),
+            ("prelude0.w_q", layout.prelude[0].w_q.range()),
+            ("enc_w", layout.enc_w.range()),
+            ("actor_g.w1", layout.actor_g.w1.range()),
+        ];
+        let cos_ratio = |x: &[f32], y: &[f32]| -> (f64, f64) {
+            let (mut dot, mut n1, mut n2) = (0.0f64, 0.0f64, 0.0f64);
+            for (&a, &c) in x.iter().zip(y) {
+                dot += a as f64 * c as f64;
+                n1 += (a as f64).powi(2);
+                n2 += (c as f64).powi(2);
+            }
+            (dot / (n1.sqrt() * n2.sqrt() + 1e-30), n2.sqrt() / (n1.sqrt() + 1e-30))
+        };
+        let max_diff = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, c)| (a - c).abs()).fold(0.0f32, f32::max);
+
+        struct Out {
+            grad: Vec<f32>,
+            heads: Vec<f32>,
+            h_ego: Vec<f32>,
+        }
+        for k_run in [1usize, 2usize] {
+            let mut run = |coda_cross: bool| -> Out {
+                let mut sc = TrainScratch::new(&env, b, 2).unwrap();
+                sc.coda_cross = coda_cross;
+                brain.params.zero_grad(&env, &brain.ops).unwrap();
+                brain.forward_train_scratch(&env, &kernels, &batch, k_run, &mut sc).unwrap();
+                assert_eq!(sc.coda_cross_executed, coda_cross);
+                brain.forward_wm_scratch(&env, &act_dt, &mut sc).unwrap();
+                brain.backward_wm_scratch(&env, &kernels, &d_wm, &mut sc).unwrap();
+                let hg = BrainHeadGradients {
+                    d_actor_h: Some(&d_ah),
+                    d_actor_g: Some(&d_ag),
+                    d_critic_proxy_logits: Some(&d_cp),
+                    d_critic_canon_logits: Some(&d_cc),
+                    d_veto_ponder: None,
+                    d_h_ego_extra: None,
+                    d_z_t_extra: None,
+                    actor_h_trunk_scale: Some(0.5),
+                    critic_trunk_scale: Some(0.25),
+                    wm_trunk_scale: Some(0.15),
+                };
+                brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, true).unwrap();
+                let mut heads = env.stream.clone_dtoh(&sc.actor_h.out).unwrap();
+                heads.extend(env.stream.clone_dtoh(&sc.actor_g.out).unwrap());
+                heads.extend(env.stream.clone_dtoh(&sc.critic_proxy.out).unwrap());
+                heads.extend(env.stream.clone_dtoh(&sc.critic_canon.out).unwrap());
+                heads.extend(env.stream.clone_dtoh(&sc.world_model.out).unwrap());
+                Out {
+                    grad: env.stream.clone_dtoh(&brain.params.grad_f32).unwrap(),
+                    heads,
+                    h_ego: env.stream.clone_dtoh(&sc.h_ego).unwrap()[..b * H_EGO_DIM].to_vec(),
+                }
+            };
+            let full = run(false);
+            let cross = run(true);
+            let cross2 = run(true);
+            assert!(
+                cross.grad.iter().map(|x| x.to_bits()).eq(cross2.grad.iter().map(|x| x.to_bits())),
+                "cross-attention coda gradient is not bit-reproducible"
+            );
+            assert!(cross.grad.iter().all(|x| x.is_finite()) && cross.heads.iter().all(|x| x.is_finite()));
+
+            let h_ego_diff = max_diff(&full.h_ego, &cross.h_ego);
+            let heads_diff = max_diff(&full.heads, &cross.heads);
+            let (cos, ratio) = cos_ratio(&full.grad, &cross.grad);
+            println!(
+                "[coda x-attn vs self-attn, train K={k_run}] h_ego_max_diff={h_ego_diff:.3e} heads_max_diff={heads_diff:.3e} | grad_cos={cos:.7} norm_ratio={ratio:.5}"
+            );
+            // The ego-masked sample: the ego half of h_ego is exactly zero on both paths.
+            let last = (b - 1) * H_EGO_DIM;
+            assert!(full.h_ego[last..last + D_MODEL].iter().all(|&x| x == 0.0));
+            assert!(cross.h_ego[last..last + D_MODEL].iter().all(|&x| x == 0.0));
+            assert!(h_ego_diff < 2e-2, "h_ego differs: {h_ego_diff}");
+            assert!(heads_diff < 2e-2, "head outputs differ: {heads_diff}");
+            assert!(cos > 0.9995, "gradient cosine too low: {cos}");
+            assert!((0.995..=1.005).contains(&ratio), "gradient norm ratio off: {ratio}");
+            for (name, r) in &named {
+                let (c, nr) = cos_ratio(&full.grad[r.clone()], &cross.grad[r.clone()]);
+                println!("    {name:<20} cos={c:.7} norm_ratio={nr:.5}");
+                assert!(c > 0.999, "{name}: gradient cosine too low: {c}");
+                assert!((0.99..=1.01).contains(&nr), "{name}: gradient norm ratio off: {nr}");
+            }
+
+            // Ground truth: the strict-FP32 trace path (the one KS-4 finite-difference checks),
+            // which keeps the coda as full self-attention. The cross-attention coda must be at
+            // least as close to it as the BF16 self-attention coda is.
+            brain.precision = PrecisionMode::F32Strict;
+            brain.params.zero_grad(&env, &brain.ops).unwrap();
+            let tr = brain.forward(&env, &kernels, &batch, LoopControl::fixed(k_run)).unwrap();
+            let wm_tr = brain.forward_world_model(&env, &kernels, &tr.h_ego, &act_dt, b).unwrap();
+            let dh_wm = brain.backward_world_model(&env, &kernels, &wm_tr, &d_wm).unwrap();
+            let hg_ref = BrainHeadGradients {
+                d_actor_h: Some(&d_ah),
+                d_actor_g: Some(&d_ag),
+                d_critic_proxy_logits: Some(&d_cp),
+                d_critic_canon_logits: Some(&d_cc),
+                d_veto_ponder: None,
+                d_h_ego_extra: Some(&dh_wm),
+                d_z_t_extra: None,
+                actor_h_trunk_scale: Some(0.5),
+                critic_trunk_scale: Some(0.25),
+                wm_trunk_scale: Some(0.15),
+            };
+            let _ = brain.backward(&env, &kernels, &batch, &tr, &hg_ref).unwrap();
+            let ref_grad = env.stream.clone_dtoh(&brain.params.grad_f32).unwrap();
+            let mut ref_heads = env.stream.clone_dtoh(&tr.actor_h_out).unwrap();
+            ref_heads.extend(env.stream.clone_dtoh(&tr.actor_g_out).unwrap());
+            ref_heads.extend(env.stream.clone_dtoh(&tr.critic_proxy_logits).unwrap());
+            ref_heads.extend(env.stream.clone_dtoh(&tr.critic_canon_logits).unwrap());
+            ref_heads.extend(env.stream.clone_dtoh(&wm_tr.pred).unwrap());
+            drop(tr);
+            drop(wm_tr);
+            drop(dh_wm);
+            brain.precision = PrecisionMode::Bf16TensorCore;
+            let (cos_full_ref, _) = cos_ratio(&ref_grad, &full.grad);
+            let (cos_cross_ref, ratio_cross_ref) = cos_ratio(&ref_grad, &cross.grad);
+            let heads_full_ref = max_diff(&ref_heads, &full.heads);
+            let heads_cross_ref = max_diff(&ref_heads, &cross.heads);
+            println!(
+                "[vs strict-FP32 self-attn reference K={k_run}] grad_cos: self-attn BF16={cos_full_ref:.6} x-attn BF16={cos_cross_ref:.6} (norm_ratio={ratio_cross_ref:.5}) | heads_max_diff: self-attn BF16={heads_full_ref:.3e} x-attn BF16={heads_cross_ref:.3e}"
+            );
+            assert!(cos_cross_ref > 0.997, "x-attn gradient vs FP32 reference: {cos_cross_ref}");
+            assert!((0.98..=1.02).contains(&ratio_cross_ref));
+            assert!(
+                cos_cross_ref >= cos_full_ref - 2e-4,
+                "x-attn coda is further from the FP32 reference than the BF16 self-attn coda: {cos_cross_ref} vs {cos_full_ref}"
+            );
+            assert!(heads_cross_ref <= heads_full_ref * 1.5 + 1e-3);
+
+            // Inference path.
+            let infer = |coda_cross: bool| -> Vec<f32> {
+                let mut isc = InferScratch::new(&env, b).unwrap();
+                isc.coda_cross = coda_cross;
+                brain.forward_infer(&env, &kernels, &batch, k_run, &mut isc).unwrap();
+                let mut o = env.stream.clone_dtoh(&isc.actor_g_out).unwrap()[..b * ACTOR_OUT].to_vec();
+                o.extend(&env.stream.clone_dtoh(&isc.actor_h_out).unwrap()[..b * ACTOR_OUT]);
+                o.extend(&env.stream.clone_dtoh(&isc.v_proxy).unwrap()[..b]);
+                o.extend(&env.stream.clone_dtoh(&isc.v_canon).unwrap()[..b]);
+                o.extend(&env.stream.clone_dtoh(&isc.h_ego).unwrap()[..b * H_EGO_DIM]);
+                o.extend(&env.stream.clone_dtoh(&isc.z_t).unwrap()[..b * D_MODEL]);
+                o
+            };
+            let inf_full = infer(false);
+            let inf_cross = infer(true);
+            let inf_diff = max_diff(&inf_full, &inf_cross);
+            println!("[coda x-attn vs self-attn, infer K={k_run}] max_diff={inf_diff:.3e}");
+            assert!(inf_cross.iter().all(|x| x.is_finite()));
+            assert!(inf_diff < 2e-2, "inference outputs differ: {inf_diff}");
+        }
+    }
+
+    /// Interleaved A/B timing of the coda as full self-attention vs ego-query cross-attention at
+    /// the production PPO minibatch (mb = 384, K = 2) and a rollout-sized inference batch.
+    /// Interleaving keeps the comparison fair when other processes share the GPU.
+    /// Run with `cargo test --release -p thrive-brain bench_coda -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_coda_cross_vs_self_attention() {
+        let env = CudaEnv::new_required(0).expect("CUDA RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let mut brain = GpuBrain::new_random(&env, &kernels, 0xBE_7C4, PrecisionMode::Bf16TensorCore)
+            .expect("GpuBrain");
+        let world = make_test_world();
+        let obs_one = build_canonical_observation(&world, 1, None, &ObsContext::default());
+        let median = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+
+        // --- Training forward + backward ---
+        let (mb, k_run) = (384usize, 2usize);
+        let batch = BrainInputBatch::from_observations(
+            &env,
+            &vec![obs_one.clone(); mb],
+            &vec![0.0_f32; mb * D_MODEL],
+            &vec![8.0_f32 / 120.0; mb],
+        )
+        .unwrap();
+        let act_dt = env.alloc_f32(mb * WORLD_AUX_DIM).unwrap();
+        let d_ah = env.alloc_f32(mb * ACTOR_OUT).unwrap();
+        let d_ag = env.alloc_f32(mb * ACTOR_OUT).unwrap();
+        let d_cp = env.alloc_f32(mb * CRITIC_BINS).unwrap();
+        let d_cc = env.alloc_f32(mb * CRITIC_BINS).unwrap();
+        let d_wm = env.alloc_f32(mb * WORLD_PRED_DIM).unwrap();
+        let mut sc = TrainScratch::new(&env, mb, k_run).unwrap();
+        let step = |brain: &mut GpuBrain, sc: &mut TrainScratch, cross: bool, iters: usize| -> f64 {
+            sc.coda_cross = cross;
+            env.sync().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                brain.forward_train_scratch(&env, &kernels, &batch, k_run, sc).unwrap();
+                brain.forward_wm_scratch(&env, &act_dt, sc).unwrap();
+                brain.backward_wm_scratch(&env, &kernels, &d_wm, sc).unwrap();
+                let hg = BrainHeadGradients {
+                    d_actor_h: Some(&d_ah),
+                    d_actor_g: Some(&d_ag),
+                    d_critic_proxy_logits: Some(&d_cp),
+                    d_critic_canon_logits: Some(&d_cc),
+                    d_veto_ponder: None,
+                    d_h_ego_extra: None,
+                    d_z_t_extra: None,
+                    actor_h_trunk_scale: Some(0.0),
+                    critic_trunk_scale: Some(0.25),
+                    wm_trunk_scale: Some(0.15),
+                };
+                brain.backward_train_scratch(&env, &kernels, &batch, sc, &hg, true).unwrap();
+            }
+            env.sync().unwrap();
+            t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+        };
+        for cross in [false, true, false, true] {
+            step(&mut brain, &mut sc, cross, 3);
+        }
+        let (mut t_full, mut t_cross) = (Vec::new(), Vec::new());
+        for _ in 0..15 {
+            t_full.push(step(&mut brain, &mut sc, false, 6));
+            t_cross.push(step(&mut brain, &mut sc, true, 6));
+        }
+        let (mf, mc) = (median(&mut t_full), median(&mut t_cross));
+        println!(
+            "[BENCH train fwd+bwd mb={mb} K={k_run}] self-attn coda: median {mf:.2} ms (min {:.2}) | x-attn coda: median {mc:.2} ms (min {:.2}) | speedup x{:.3} | {:.0} -> {:.0} samples/s",
+            t_full[0],
+            t_cross[0],
+            mf / mc,
+            mb as f64 / (mf * 1e-3),
+            mb as f64 / (mc * 1e-3),
+        );
+        drop(sc);
+
+        // --- Rollout inference ---
+        let bi = 1024usize;
+        let batch_i = BrainInputBatch::from_observations(
+            &env,
+            &vec![obs_one; bi],
+            &vec![0.0_f32; bi * D_MODEL],
+            &vec![8.0_f32 / 120.0; bi],
+        )
+        .unwrap();
+        let mut isc = InferScratch::new(&env, bi).unwrap();
+        let infer = |isc: &mut InferScratch, cross: bool, iters: usize| -> f64 {
+            isc.coda_cross = cross;
+            env.sync().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                brain.forward_infer(&env, &kernels, &batch_i, k_run, isc).unwrap();
+            }
+            env.sync().unwrap();
+            t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+        };
+        for cross in [false, true, false, true] {
+            infer(&mut isc, cross, 3);
+        }
+        let (mut i_full, mut i_cross) = (Vec::new(), Vec::new());
+        for _ in 0..15 {
+            i_full.push(infer(&mut isc, false, 6));
+            i_cross.push(infer(&mut isc, true, 6));
+        }
+        let (mf, mc) = (median(&mut i_full), median(&mut i_cross));
+        println!(
+            "[BENCH infer fwd b={bi} K={k_run}] self-attn coda: median {mf:.2} ms (min {:.2}) | x-attn coda: median {mc:.2} ms (min {:.2}) | speedup x{:.3} | {:.0} -> {:.0} decisions/s",
+            i_full[0],
+            i_cross[0],
+            mf / mc,
+            bi as f64 / (mf * 1e-3),
+            bi as f64 / (mc * 1e-3),
+        );
+    }
+
+    /// Per-op cost of one full transformer block (forward + backward) at the production PPO
+    /// minibatch shape (384 samples x 32 tokens), each op timed in isolation and multiplied by
+    /// how often a block calls it. Shows where update time goes: big GEMMs, rank-16 LoRA GEMMs,
+    /// attention, or elementwise kernels.
+    /// Run with `cargo test --release -p thrive-brain bench_trunk_op -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_trunk_op_breakdown() {
+        use crate::params::{D_FF, D_H, D_KV, H_KV, H_Q, LORA_RANK};
+        let env = CudaEnv::new_required(0).expect("CUDA RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let ops = BrainOps::new(&env).expect("BrainOps");
+        let b = 384usize;
+        let rows = b * N_TOKENS;
+        let mut rng = SplitMix64::new(7);
+        let mut rf = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.next_f32() - 0.5).collect() };
+        let f32d = |v: &[f32]| env.stream.clone_htod(v).unwrap();
+        let bfd = |v: &[f32]| {
+            let h: Vec<half::bf16> = v.iter().map(|&x| half::bf16::from_f32(x)).collect();
+            env.stream.clone_htod(&h).unwrap()
+        };
+        // Activations
+        let x_f = f32d(&rf(rows * D_MODEL));
+        let x2_f = f32d(&rf(rows * D_MODEL));
+        let mut y_f = env.alloc_f32(rows * D_MODEL).unwrap();
+        let mut y2_f = env.alloc_f32(rows * D_MODEL).unwrap();
+        let x_bf = bfd(&rf(rows * D_MODEL));
+        let mut y_bf = env.alloc_bf16(rows * D_MODEL).unwrap();
+        let mut y2_bf = env.alloc_bf16(rows * D_MODEL).unwrap();
+        let kv_bf = bfd(&rf(rows * D_KV));
+        let kv2_bf = bfd(&rf(rows * D_KV));
+        let mut kv_out = env.alloc_bf16(rows * D_KV).unwrap();
+        let mut kv_out2 = env.alloc_bf16(rows * D_KV).unwrap();
+        let ff_bf = bfd(&rf(rows * D_FF));
+        let ff2_bf = bfd(&rf(rows * D_FF));
+        let mut ff_out = env.alloc_bf16(rows * D_FF).unwrap();
+        let mut ff_out2 = env.alloc_bf16(rows * D_FF).unwrap();
+        let r_bf = bfd(&rf(rows * LORA_RANK));
+        let mut r_out = env.alloc_bf16(rows * LORA_RANK).unwrap();
+        let mut inv_rms = env.alloc_f32(rows).unwrap();
+        let mut inv_rms2 = env.alloc_f32(rows).unwrap();
+        let mut lse = env.alloc_f32(b * H_Q * N_TOKENS).unwrap();
+        let mask = env.stream.clone_htod(&vec![1u32; rows]).unwrap();
+        // Weights
+        let w_dd = bfd(&rf(D_MODEL * D_MODEL));
+        let w_kd = bfd(&rf(D_KV * D_MODEL));
+        let w_fd = bfd(&rf(D_FF * D_MODEL));
+        let w_df = bfd(&rf(D_MODEL * D_FF));
+        let w_rd = bfd(&rf(LORA_RANK * D_MODEL));
+        let w_dr = bfd(&rf(D_MODEL * LORA_RANK));
+        let wn = f32d(&rf(D_MODEL));
+        let mut g_dd = env.alloc_f32(D_MODEL * D_MODEL).unwrap();
+        let mut g_kd = env.alloc_f32(D_KV * D_MODEL).unwrap();
+        let mut g_fd = env.alloc_f32(D_FF * D_MODEL).unwrap();
+        let mut g_df = env.alloc_f32(D_MODEL * D_FF).unwrap();
+        let mut g_rd = env.alloc_f32(LORA_RANK * D_MODEL).unwrap();
+        let mut g_dr = env.alloc_f32(D_MODEL * LORA_RANK).unwrap();
+        let mut g_n = env.alloc_f32(D_MODEL).unwrap();
+        let scale = 1.0 / (D_H as f32).sqrt();
+
+        let iters = 40usize;
+        let reps = 9usize;
+        let mut rows_out: Vec<(&str, &str, f64, f64, f64)> = Vec::new(); // (group, name, ms/call, calls fwd+bwd per block, calls per lora block)
+        macro_rules! time_op {
+            ($group:expr, $name:expr, $calls:expr, $lora_calls:expr, $body:expr) => {{
+                for _ in 0..4 {
+                    $body;
+                }
+                // Best of several repetitions: other GPU users can only add time.
+                let mut ms = f64::INFINITY;
+                for _ in 0..reps {
+                    env.sync().unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        $body;
+                    }
+                    env.sync().unwrap();
+                    ms = ms.min(t0.elapsed().as_secs_f64() * 1e3 / iters as f64);
+                }
+                rows_out.push(($group, $name, ms, $calls as f64, $lora_calls as f64));
+            }};
+        }
+
+        // --- Main GEMMs ---
+        time_op!("gemm", "fwd Q 256->256 bf16", 1, 0, env.gemm_bf16(false, true, rows, D_MODEL, D_MODEL, 1.0, &x_bf, &w_dd, 0.0, &mut y_bf).unwrap());
+        time_op!("gemm", "fwd K/V 256->128 bf16", 2, 0, env.gemm_bf16(false, true, rows, D_KV, D_MODEL, 1.0, &x_bf, &w_kd, 0.0, &mut kv_out).unwrap());
+        time_op!("gemm", "fwd O 256->256 f32", 1, 0, env.gemm_bf16_to_f32(false, true, rows, D_MODEL, D_MODEL, 1.0, &x_bf, &w_dd, 0.0, &mut y_f).unwrap());
+        time_op!("gemm", "fwd gate/up 256->768 bf16", 2, 0, env.gemm_bf16(false, true, rows, D_FF, D_MODEL, 1.0, &x_bf, &w_fd, 0.0, &mut ff_out).unwrap());
+        time_op!("gemm", "fwd down 768->256 f32", 1, 0, env.gemm_bf16_to_f32(false, true, rows, D_MODEL, D_FF, 1.0, &ff_bf, &w_df, 0.0, &mut y_f).unwrap());
+        time_op!("gemm", "bwd dx 256->768 bf16", 1, 0, env.gemm_bf16(false, false, rows, D_FF, D_MODEL, 1.0, &x_bf, &w_df, 0.0, &mut ff_out).unwrap());
+        time_op!("gemm", "bwd dx 768->256 f32", 2, 0, env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_FF, 1.0, &ff_bf, &w_fd, 1.0, &mut y_f).unwrap());
+        time_op!("gemm", "bwd dx 256->256 f32", 2, 0, env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_MODEL, 1.0, &x_bf, &w_dd, 0.0, &mut y_f).unwrap());
+        time_op!("gemm", "bwd dx 128->256 f32", 2, 0, env.gemm_bf16_to_f32(false, false, rows, D_MODEL, D_KV, 1.0, &kv_bf, &w_kd, 1.0, &mut y_f).unwrap());
+        time_op!("gemm", "bwd dW 256x768", 1, 0, env.gemm_bf16_to_f32(true, false, D_MODEL, D_FF, rows, 1.0, &x_bf, &ff_bf, 1.0, &mut g_df).unwrap());
+        time_op!("gemm", "bwd dW 768x256", 2, 0, env.gemm_bf16_to_f32(true, false, D_FF, D_MODEL, rows, 1.0, &ff_bf, &x_bf, 1.0, &mut g_fd).unwrap());
+        time_op!("gemm", "bwd dW 256x256", 2, 0, env.gemm_bf16_to_f32(true, false, D_MODEL, D_MODEL, rows, 1.0, &x_bf, &x_bf, 1.0, &mut g_dd).unwrap());
+        time_op!("gemm", "bwd dW 128x256", 2, 0, env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &kv_bf, &x_bf, 1.0, &mut g_kd).unwrap());
+
+        // --- Rank-16 LoRA GEMMs (loop blocks only) ---
+        time_op!("lora", "fwd A 256->16 bf16", 0, 4, env.gemm_bf16(false, true, rows, LORA_RANK, D_MODEL, 1.0, &x_bf, &w_rd, 0.0, &mut r_out).unwrap());
+        time_op!("lora", "fwd B 16->256 bf16 (+=)", 0, 4, env.gemm_bf16(false, true, rows, D_MODEL, LORA_RANK, 1.0, &r_bf, &w_dr, 1.0, &mut y2_bf).unwrap());
+        time_op!("lora", "bwd d*B 256->16 bf16", 0, 4, env.gemm_bf16(false, false, rows, LORA_RANK, D_MODEL, 1.0, &x_bf, &w_dr, 0.0, &mut r_out).unwrap());
+        time_op!("lora", "bwd dB 256x16", 0, 4, env.gemm_bf16_to_f32(true, false, D_MODEL, LORA_RANK, rows, 1.0, &x_bf, &r_bf, 1.0, &mut g_dr).unwrap());
+        time_op!("lora", "bwd dx 16->256 f32 (+=)", 0, 4, env.gemm_bf16_to_f32(false, false, rows, D_MODEL, LORA_RANK, 1.0, &r_bf, &w_rd, 1.0, &mut y_f).unwrap());
+        time_op!("lora", "bwd dA 16x256", 0, 4, env.gemm_bf16_to_f32(true, false, LORA_RANK, D_MODEL, rows, 1.0, &r_bf, &x_bf, 1.0, &mut g_rd).unwrap());
+
+        // --- Attention ---
+        time_op!("attn", "fa2 fwd", 1, 0, kernels.entity_fa2_fwd_bf16(&env, &x_bf, &kv_bf, &kv2_bf, &mask, &mut y_bf, &mut lse, None, b, H_Q, H_KV, scale).unwrap());
+        time_op!("attn", "fa2 bwd", 1, 0, kernels.entity_fa2_bwd_dq_dkdv_bf16(&env, &x_bf, &kv_bf, &kv2_bf, &y_bf, &x_bf, &lse, &mask, &mut y2_bf, &mut kv_out, &mut kv_out2, b, H_Q, H_KV, scale).unwrap());
+
+        // --- Elementwise / norm kernels ---
+        time_op!("elem", "fwd rmsnorm+mask->bf16", 1, 0, ops.fused_rmsnorm_mask_to_bf16_train(&env, &x_f, &wn, &mask, &mut y_bf, &mut inv_rms, rows, RMS_EPS).unwrap());
+        time_op!("elem", "fwd attn_post->ffn_in", 1, 0, ops.fused_attn_post_to_ffn_in_train(&env, &x_f, &x2_f, &wn, &wn, &mask, &mut y_f, &mut y_bf, &mut inv_rms, &mut inv_rms2, rows, 1.0, RMS_EPS).unwrap());
+        time_op!("elem", "fwd swiglu bf16", 1, 0, kernels.swiglu_fwd_bf16(&env, &ff_bf, &ff2_bf, &mut ff_out, rows * D_FF).unwrap());
+        time_op!("elem", "fwd rmsnorm+resid+mask", 1, 0, ops.fused_rmsnorm_resid_mask_train(&env, &x_f, &x2_f, &wn, &mask, &mut y_f, &mut inv_rms, rows, 1.0, RMS_EPS).unwrap());
+        time_op!("elem", "bwd memcpy dy", 1, 0, env.stream.memcpy_dtod(&x_f, &mut y_f).unwrap());
+        time_op!("elem", "bwd token mask f32", 3, 0, ops.apply_token_mask_f32(&env, &mut y_f, &mask, rows, D_MODEL).unwrap());
+        time_op!("elem", "bwd rmsnorm_bwd (dx+dw)", 4, 0, kernels.rmsnorm_bwd(&env, &x_f, &x2_f, &wn, &inv_rms, &mut y_f, &mut g_n, rows, D_MODEL).unwrap());
+        time_op!("elem", "bwd f32->bf16", 3, 0, kernels.f32_to_bf16(&env, &x_f, &mut y_bf, rows * D_MODEL).unwrap());
+        time_op!("elem", "bwd swiglu bf16", 1, 0, kernels.swiglu_bwd_bf16(&env, &ff_bf, &ff2_bf, &ff_bf, &mut ff_out, &mut ff_out2, rows * D_FF).unwrap());
+        time_op!("elem", "bwd add_resid+mask", 2, 0, ops.fused_add_resid_mask_f32(&env, &x_f, &x2_f, &mask, &mut y2_f, rows, D_MODEL).unwrap());
+
+        // RMSNorm dW reduction block shape, interleaved best-of sweep.
+        {
+            let shapes = [(32u32, 32u32), (16, 64), (8, 128), (8, 64)];
+            let mut best = [f64::INFINITY; 4];
+            for _ in 0..reps {
+                for (i, &(cx, ly)) in shapes.iter().enumerate() {
+                    kernels.set_rmsnorm_dw_tile(cx, ly).unwrap();
+                    env.sync().unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        kernels.rmsnorm_bwd(&env, &x_f, &x2_f, &wn, &inv_rms, &mut y_f, &mut g_n, rows, D_MODEL).unwrap();
+                    }
+                    env.sync().unwrap();
+                    best[i] = best[i].min(t0.elapsed().as_secs_f64() * 1e3 / iters as f64);
+                }
+            }
+            kernels.set_rmsnorm_dw_tile(16, 64).unwrap();
+            print!("[rmsnorm_bwd dx+dw, dW block shape sweep]");
+            for (i, &(cx, ly)) in shapes.iter().enumerate() {
+                print!(" {cx}x{ly}: {:.4} ms |", best[i]);
+            }
+            println!();
+        }
+
+        println!("\n=== per-op cost at rows = {rows} (mb {b} x {N_TOKENS} tokens), ms per call, best of {reps} x {iters} queued calls ===");
+        let mut group_tot: std::collections::BTreeMap<&str, (f64, f64)> = Default::default();
+        for (g, name, ms, calls, lcalls) in &rows_out {
+            println!("  {g:<5} {name:<28} {ms:8.4} ms  x{calls:<2} per block  x{lcalls:<2} extra per LoRA block");
+            let e = group_tot.entry(g).or_insert((0.0, 0.0));
+            e.0 += ms * calls;
+            e.1 += ms * lcalls;
+        }
+        let plain: f64 = group_tot.values().map(|v| v.0).sum();
+        let lora_extra: f64 = group_tot.values().map(|v| v.1).sum();
+        println!("--- one block, forward + backward ---");
+        for (g, (p, l)) in &group_tot {
+            println!("  {g:<5} {p:8.3} ms plain  +{l:7.3} ms LoRA extra");
+        }
+        // K = 2: 2 prelude + 4 loop (LoRA) block passes; the coda is ego-query cross-attention.
+        let est = 6.0 * plain + 4.0 * lora_extra;
+        println!(
+            "--- estimate for K = 2 trunk (6 full block passes, 4 with LoRA): {est:.1} ms/minibatch | main GEMM {:.0}% | LoRA GEMM {:.0}% | attention {:.0}% | elementwise {:.0}% ---",
+            100.0 * 6.0 * group_tot["gemm"].0 / est,
+            100.0 * 4.0 * group_tot["lora"].1 / est,
+            100.0 * 6.0 * group_tot["attn"].0 / est,
+            100.0 * 6.0 * group_tot["elem"].0 / est,
         );
     }
 

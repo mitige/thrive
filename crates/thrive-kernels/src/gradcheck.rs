@@ -948,6 +948,240 @@ pub fn run_all_gradchecks(env: &CudaEnv, bank: &KernelBank) -> Result<GradCheckR
     })
 }
 
+/// Summary metrics from verifying the ego-query cross-attention kernels.
+#[derive(Debug, Clone)]
+pub struct EntityXattnEgoReport {
+    /// Errors against the independent CPU `f64` reference (query row `q_tok` of full attention).
+    pub o_max_abs_err: f64,
+    pub probs_max_abs_err: f64,
+    pub dq_max_abs_err: f64,
+    pub dk_max_abs_err: f64,
+    pub dv_max_abs_err: f64,
+    pub dq_l2_rel_err: f64,
+    pub dk_l2_rel_err: f64,
+    pub dv_l2_rel_err: f64,
+    /// Errors against row `q_tok` of the BF16 Tensor-Core self-attention kernels it replaces.
+    pub o_vs_self_attn_max_abs: f64,
+    pub dq_vs_self_attn_l2_rel: f64,
+    pub dk_vs_self_attn_l2_rel: f64,
+    pub dv_vs_self_attn_l2_rel: f64,
+    pub deterministic_bit_exact: bool,
+    pub any_nonfinite: bool,
+}
+
+/// Verify `entity_xattn_ego_{fwd,bwd}_bf16` against (a) the CPU `f64` attention reference
+/// evaluated with an output gradient that is nonzero only on the query row, and (b) the same row
+/// of the BF16 Tensor-Core self-attention kernels. Covers padded keys, partially masked samples,
+/// a fully masked sample and a sample whose query token itself is masked.
+pub fn verify_entity_xattn_ego_bf16(env: &CudaEnv, bank: &KernelBank) -> Result<EntityXattnEgoReport> {
+    let (b, n, h_q, h_kv, dh) = (5usize, 32usize, 8usize, 4usize, 32usize);
+    let q_tok = 0usize;
+    let scale = 1.0 / (dh as f64).sqrt();
+
+    // Full-layout tensors; the cross-attention kernels only see row `q_tok` of Q / dO.
+    let q_full_bf = to_bf16(&det_vec(b * n * h_q * dh, 22001, 0.5));
+    let k_bf = to_bf16(&det_vec(b * n * h_kv * dh, 22002, 0.5));
+    let v_bf = to_bf16(&det_vec(b * n * h_kv * dh, 22003, 0.5));
+    let do_ego_src = to_bf16(&det_vec(b * h_q * dh, 22004, 0.5));
+
+    let mut mask = vec![1u32; b * n];
+    for bi in 0..b {
+        for p in 28..32 {
+            mask[bi * n + p] = 0;
+        }
+    }
+    mask[n + 5] = 0;
+    mask[n + 6] = 0;
+    mask[n + 8] = 0;
+    mask[n + 9] = 0;
+    mask[2 * n + 6] = 0;
+    mask[2 * n + 9] = 0;
+    for i in 0..n {
+        mask[3 * n + i] = 0; // fully masked sample
+    }
+    mask[4 * n + q_tok] = 0; // query token masked, keys valid
+
+    let row = h_q * dh;
+    let mut q_ego_bf = vec![bf16::from_f32(0.0); b * row];
+    let mut do_full_bf = vec![bf16::from_f32(0.0); b * n * row];
+    for bi in 0..b {
+        let src = (bi * n + q_tok) * row;
+        q_ego_bf[bi * row..(bi + 1) * row].copy_from_slice(&q_full_bf[src..src + row]);
+        do_full_bf[src..src + row].copy_from_slice(&do_ego_src[bi * row..(bi + 1) * row]);
+    }
+
+    let (q_q, k_q, v_q, do_q) = (
+        bf16_to_f64(&q_full_bf),
+        bf16_to_f64(&k_bf),
+        bf16_to_f64(&v_bf),
+        bf16_to_f64(&do_full_bf),
+    );
+    let (o_cpu_full, _lse_cpu, aw_cpu_full) =
+        cpu_ref::entity_fa2_fwd_cpu(&q_q, &k_q, &v_q, &mask, b, h_q, h_kv, scale);
+    let (_, dq_cpu_full, dk_cpu, dv_cpu) =
+        cpu_ref::entity_fa2_fwd_bwd_exact_cpu(&q_q, &k_q, &v_q, &do_q, &mask, b, h_q, h_kv, scale);
+    let ego_rows = |full: &[f64]| -> Vec<f64> {
+        let mut out = Vec::with_capacity(b * row);
+        for bi in 0..b {
+            let src = (bi * n + q_tok) * row;
+            out.extend_from_slice(&full[src..src + row]);
+        }
+        out
+    };
+    let o_cpu = ego_rows(&o_cpu_full);
+    let dq_cpu = ego_rows(&dq_cpu_full);
+    // The reference must leave every non-query dQ row at exactly zero (dO is zero there).
+    for bi in 0..b {
+        for i in 0..n {
+            if i != q_tok {
+                let src = (bi * n + i) * row;
+                assert!(dq_cpu_full[src..src + row].iter().all(|&x| x == 0.0));
+            }
+        }
+    }
+    let mut p_cpu = vec![0.0f64; b * h_q * n];
+    for bi in 0..b {
+        for hq in 0..h_q {
+            let src = ((bi * h_q + hq) * n + q_tok) * n;
+            p_cpu[(bi * h_q + hq) * n..(bi * h_q + hq + 1) * n].copy_from_slice(&aw_cpu_full[src..src + n]);
+        }
+    }
+
+    let q_d = env.stream.clone_htod(&q_ego_bf)?;
+    let k_d = env.stream.clone_htod(&k_bf)?;
+    let v_d = env.stream.clone_htod(&v_bf)?;
+    let do_d = env.stream.clone_htod(&do_ego_src)?;
+    let mask_d = env.stream.clone_htod(&mask)?;
+
+    let run = |o_d: &mut cudarc::driver::CudaSlice<bf16>,
+               p_d: &mut cudarc::driver::CudaSlice<f32>,
+               dq_d: &mut cudarc::driver::CudaSlice<bf16>,
+               dk_d: &mut cudarc::driver::CudaSlice<bf16>,
+               dv_d: &mut cudarc::driver::CudaSlice<bf16>|
+     -> Result<()> {
+        bank.entity_xattn_ego_fwd_bf16(
+            env, &q_d, &k_d, &v_d, &mask_d, o_d, p_d, b, h_q, h_kv, q_tok, scale as f32,
+        )?;
+        bank.entity_xattn_ego_bwd_bf16(
+            env, &q_d, &k_d, &v_d, &*p_d, &do_d, dq_d, dk_d, dv_d, b, h_q, h_kv, scale as f32,
+        )?;
+        env.sync()
+    };
+
+    // Outputs start as garbage (0x7fc0 = NaN) so any element the kernels fail to write is caught.
+    let nan_bf = |len: usize| vec![bf16::from_bits(0x7fc0); len];
+    let mut o_d = env.stream.clone_htod(&nan_bf(b * row))?;
+    let mut p_d = env.stream.clone_htod(&vec![f32::NAN; b * h_q * n])?;
+    let mut dq_d = env.stream.clone_htod(&nan_bf(b * row))?;
+    let mut dk_d = env.stream.clone_htod(&nan_bf(k_bf.len()))?;
+    let mut dv_d = env.stream.clone_htod(&nan_bf(v_bf.len()))?;
+    run(&mut o_d, &mut p_d, &mut dq_d, &mut dk_d, &mut dv_d)?;
+    let o_h = env.stream.clone_dtoh(&o_d)?;
+    let p_h = env.stream.clone_dtoh(&p_d)?;
+    let dq_h = env.stream.clone_dtoh(&dq_d)?;
+    let dk_h = env.stream.clone_dtoh(&dk_d)?;
+    let dv_h = env.stream.clone_dtoh(&dv_d)?;
+
+    let mut o2_d = env.stream.clone_htod(&nan_bf(b * row))?;
+    let mut p2_d = env.stream.clone_htod(&vec![f32::NAN; b * h_q * n])?;
+    let mut dq2_d = env.stream.clone_htod(&nan_bf(b * row))?;
+    let mut dk2_d = env.stream.clone_htod(&nan_bf(k_bf.len()))?;
+    let mut dv2_d = env.stream.clone_htod(&nan_bf(v_bf.len()))?;
+    run(&mut o2_d, &mut p2_d, &mut dq2_d, &mut dk2_d, &mut dv2_d)?;
+    let deterministic_bit_exact = o_h == env.stream.clone_dtoh(&o2_d)?
+        && p_h.iter().map(|x| x.to_bits()).eq(env.stream.clone_dtoh(&p2_d)?.iter().map(|x| x.to_bits()))
+        && dq_h == env.stream.clone_dtoh(&dq2_d)?
+        && dk_h == env.stream.clone_dtoh(&dk2_d)?
+        && dv_h == env.stream.clone_dtoh(&dv2_d)?;
+
+    let any_nonfinite = has_nonfinite_bf16(&o_h)
+        || has_nonfinite_f32(&p_h)
+        || has_nonfinite_bf16(&dq_h)
+        || has_nonfinite_bf16(&dk_h)
+        || has_nonfinite_bf16(&dv_h);
+
+    // Masking: masked keys get exactly zero probability and zero dK / dV; a sample whose query is
+    // masked (or that is fully masked) produces exact zeros everywhere.
+    for bi in 0..b {
+        let q_masked = mask[bi * n + q_tok] == 0;
+        for hq in 0..h_q {
+            let mut psum = 0.0f64;
+            for j in 0..n {
+                let pv = p_h[(bi * h_q + hq) * n + j];
+                if mask[bi * n + j] == 0 || q_masked {
+                    assert_eq!(pv, 0.0, "cross-attn probability on a masked pair is nonzero");
+                }
+                psum += pv as f64;
+            }
+            if q_masked {
+                assert_eq!(psum, 0.0);
+            } else {
+                assert!((psum - 1.0).abs() < 1e-5, "cross-attn probabilities sum to {psum}");
+            }
+        }
+        if q_masked {
+            assert!(o_h[bi * row..(bi + 1) * row].iter().all(|x| x.to_f32() == 0.0));
+            assert!(dq_h[bi * row..(bi + 1) * row].iter().all(|x| x.to_f32() == 0.0));
+        }
+        for j in 0..n {
+            if mask[bi * n + j] == 0 || q_masked {
+                let off = (bi * n + j) * h_kv * dh;
+                assert!(dk_h[off..off + h_kv * dh].iter().all(|x| x.to_f32() == 0.0), "masked dK nonzero");
+                assert!(dv_h[off..off + h_kv * dh].iter().all(|x| x.to_f32() == 0.0), "masked dV nonzero");
+            }
+        }
+    }
+
+    // Row `q_tok` of the BF16 Tensor-Core self-attention kernels on the same inputs.
+    let qf_d = env.stream.clone_htod(&q_full_bf)?;
+    let dof_d = env.stream.clone_htod(&do_full_bf)?;
+    let mut of_d = env.alloc_bf16(q_full_bf.len())?;
+    let mut lse_d = env.alloc_f32(b * h_q * n)?;
+    let mut dqf_d = env.alloc_bf16(q_full_bf.len())?;
+    let mut dkf_d = env.alloc_bf16(k_bf.len())?;
+    let mut dvf_d = env.alloc_bf16(v_bf.len())?;
+    bank.entity_fa2_fwd_bf16(
+        env, &qf_d, &k_d, &v_d, &mask_d, &mut of_d, &mut lse_d, None, b, h_q, h_kv, scale as f32,
+    )?;
+    bank.entity_fa2_bwd_dq_dkdv_bf16(
+        env, &qf_d, &k_d, &v_d, &of_d, &dof_d, &lse_d, &mask_d, &mut dqf_d, &mut dkf_d, &mut dvf_d,
+        b, h_q, h_kv, scale as f32,
+    )?;
+    env.sync()?;
+    let of_h = bf16_to_f64(&env.stream.clone_dtoh(&of_d)?);
+    let dqf_h = bf16_to_f64(&env.stream.clone_dtoh(&dqf_d)?);
+    let dkf_h = bf16_to_f64(&env.stream.clone_dtoh(&dkf_d)?);
+    let dvf_h = bf16_to_f64(&env.stream.clone_dtoh(&dvf_d)?);
+
+    let o_f32 = bf16_to_f32(&o_h);
+    let dq_f32 = bf16_to_f32(&dq_h);
+    let dk_f32 = bf16_to_f32(&dk_h);
+    let dv_f32 = bf16_to_f32(&dv_h);
+    let (_, dq_l2) = compare_rel(&dq_f32, &dq_cpu);
+    let (_, dk_l2) = compare_rel(&dk_f32, &dk_cpu);
+    let (_, dv_l2) = compare_rel(&dv_f32, &dv_cpu);
+    let (_, dq_self_l2) = compare_rel(&dq_f32, &ego_rows(&dqf_h));
+    let (_, dk_self_l2) = compare_rel(&dk_f32, &dkf_h);
+    let (_, dv_self_l2) = compare_rel(&dv_f32, &dvf_h);
+
+    Ok(EntityXattnEgoReport {
+        o_max_abs_err: max_abs_err(&o_f32, &o_cpu),
+        probs_max_abs_err: max_abs_err(&p_h, &p_cpu),
+        dq_max_abs_err: max_abs_err(&dq_f32, &dq_cpu),
+        dk_max_abs_err: max_abs_err(&dk_f32, &dk_cpu),
+        dv_max_abs_err: max_abs_err(&dv_f32, &dv_cpu),
+        dq_l2_rel_err: dq_l2,
+        dk_l2_rel_err: dk_l2,
+        dv_l2_rel_err: dv_l2,
+        o_vs_self_attn_max_abs: max_abs_err(&o_f32, &ego_rows(&of_h)),
+        dq_vs_self_attn_l2_rel: dq_self_l2,
+        dk_vs_self_attn_l2_rel: dk_self_l2,
+        dv_vs_self_attn_l2_rel: dv_self_l2,
+        deterministic_bit_exact,
+        any_nonfinite,
+    })
+}
+
 /// Summary metrics from verifying the SM 8.6 BF16 Tensor-Core Entity FlashAttention-2 kernels.
 #[derive(Debug, Clone)]
 pub struct EntityFa2Bf16Report {
@@ -1332,6 +1566,47 @@ mod tests {
         assert!(rep.dk_max_abs_err <= 1.5e-2, "BF16 dK err too high: {}", rep.dk_max_abs_err);
         assert!(rep.dv_max_abs_err <= 1.5e-2, "BF16 dV err too high: {}", rep.dv_max_abs_err);
         assert!(rep.dq_l2_rel_err <= 1e-2 && rep.dk_l2_rel_err <= 1e-2 && rep.dv_l2_rel_err <= 1e-2);
+    }
+
+    #[test]
+    fn test_entity_xattn_ego_bf16_matches_reference_and_self_attention_row() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 CUDA init");
+        let bank = KernelBank::new(&env).expect("KernelBank init");
+        let rep = verify_entity_xattn_ego_bf16(&env, &bank).expect("verify_entity_xattn_ego_bf16");
+
+        println!(
+            "[Entity X-Attn ego BF16 N=32 Dh=32 GQA 8:4] vs f64 ref: O_abs={:.3e} P_abs={:.3e} dQ_abs={:.3e}(l2={:.3e}) dK_abs={:.3e}(l2={:.3e}) dV_abs={:.3e}(l2={:.3e}) | vs self-attn row: O_abs={:.3e} dQ_l2={:.3e} dK_l2={:.3e} dV_l2={:.3e} | det={} nonfinite={}",
+            rep.o_max_abs_err,
+            rep.probs_max_abs_err,
+            rep.dq_max_abs_err,
+            rep.dq_l2_rel_err,
+            rep.dk_max_abs_err,
+            rep.dk_l2_rel_err,
+            rep.dv_max_abs_err,
+            rep.dv_l2_rel_err,
+            rep.o_vs_self_attn_max_abs,
+            rep.dq_vs_self_attn_l2_rel,
+            rep.dk_vs_self_attn_l2_rel,
+            rep.dv_vs_self_attn_l2_rel,
+            rep.deterministic_bit_exact,
+            rep.any_nonfinite,
+        );
+
+        assert!(!rep.any_nonfinite, "cross-attention produced NaN/Inf or left an element unwritten");
+        assert!(rep.deterministic_bit_exact, "cross-attention is not bit-exact deterministic");
+        // FP32 sums of BF16 inputs: only the final BF16 rounding of the outputs separates the
+        // kernels from the f64 reference (relative 2^-9), so the bounds are tighter than the
+        // Tensor-Core self-attention's (which also rounds P and dS to BF16).
+        assert!(rep.probs_max_abs_err <= 1e-5, "P err too high: {}", rep.probs_max_abs_err);
+        assert!(rep.o_max_abs_err <= 2e-3, "O err too high: {}", rep.o_max_abs_err);
+        assert!(rep.dq_l2_rel_err <= 3e-3, "dQ l2 err too high: {}", rep.dq_l2_rel_err);
+        assert!(rep.dk_l2_rel_err <= 3e-3, "dK l2 err too high: {}", rep.dk_l2_rel_err);
+        assert!(rep.dv_l2_rel_err <= 3e-3, "dV l2 err too high: {}", rep.dv_l2_rel_err);
+        // Same function as the query row of the kernels it replaces, to their BF16 tolerance.
+        assert!(rep.o_vs_self_attn_max_abs <= 1e-2);
+        assert!(rep.dq_vs_self_attn_l2_rel <= 1e-2);
+        assert!(rep.dk_vs_self_attn_l2_rel <= 1e-2);
+        assert!(rep.dv_vs_self_attn_l2_rel <= 1e-2);
     }
 
     #[test]

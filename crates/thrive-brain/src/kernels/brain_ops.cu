@@ -902,3 +902,45 @@ extern "C" __global__ void fused_add_resid_mask_f32(
     int tok = (int)(idx / D);
     out[idx] = (valid_mask[tok] != 0u) ? (a[idx] + b[idx]) : 0.0f;
 }
+
+// Validity of the ego token (token 0) of every sample: ego_mask[b] = valid_mask[b * N].
+// Lets the row-wise fused kernels above run on a compact [B, D] ego stream.
+extern "C" __global__ void gather_ego_mask_u32(
+    const unsigned int* __restrict__ valid_mask,
+    unsigned int* __restrict__ ego_mask,
+    int B,
+    int N
+) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    ego_mask[b] = valid_mask[(size_t)b * N];
+}
+
+// Residual combine for an ego-query cross-attention block's backward:
+//   out[B, N, D] = mask * (a[B, N, D] + (token == 0 ? ego[B, D] : 0))
+// `a` is the gradient reaching every token through the keys/values, `ego` the gradient reaching
+// the ego token through its own residual stream.
+extern "C" __global__ void fused_add_ego_resid_mask_f32(
+    const float* __restrict__ a,
+    const float* __restrict__ ego,
+    const unsigned int* __restrict__ valid_mask,
+    float* __restrict__ out,
+    int total_tokens,
+    int N,
+    int D
+) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)total_tokens * D;
+    if (idx >= total) return;
+    int tok = (int)(idx / D);
+    if (valid_mask[tok] == 0u) {
+        out[idx] = 0.0f;
+        return;
+    }
+    float v = a[idx];
+    if (tok % N == 0) {
+        int d = (int)(idx - (size_t)tok * D);
+        v += ego[(size_t)(tok / N) * D + d];
+    }
+    out[idx] = v;
+}

@@ -28,6 +28,26 @@ pub use forward::InferScratch;
 pub use merged::MergedLoopWeights;
 pub use train_scratch::TrainScratch;
 
+/// Index of the ego token inside every `[B, N_TOKENS, D]` tensor (`thrive_obs::IDX_EGO`).
+pub(crate) const EGO_TOKEN: usize = 0;
+
+/// Whether the coda block runs as ego-query cross-attention.
+///
+/// The trunk reads only the ego token of its last block (`h_ego = H_out[:, 0, :] || z_t`), so the
+/// coda's self-attention over all 32 tokens computes 31 rows nobody uses. Running it with the ego
+/// token as the single query against all 32 keys/values gives the same `h_ego` and the same
+/// gradients for a small fraction of the block's cost. This is on by default;
+/// `THRIVE_CODA_SELF_ATTN=1` restores the original full block as an A/B reference.
+pub fn coda_cross_attention_default() -> bool {
+    static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        !matches!(
+            std::env::var("THRIVE_CODA_SELF_ATTN").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        )
+    })
+}
+
 /// Precision mode for Transformer & linear projections.
 /// - `Bf16TensorCore`: SM 8.6 Tensor Core `cublasGemmEx` BF16 + inline-PTX Entity FA-2 (production).
 /// - `F32Strict`: IEEE FP32 strict cuBLAS + FP32 Entity FA-2 (for `KS-4` FD gradient verification).

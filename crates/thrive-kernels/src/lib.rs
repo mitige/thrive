@@ -72,6 +72,12 @@ pub struct KernelBank {
     entity_fa2_bwd_dq_dkdv_bf16: CudaFunction,
     entity_fa2_fwd_f32: CudaFunction,
     entity_fa2_bwd_dq_dkdv_f32: CudaFunction,
+    entity_xattn_ego_fwd_bf16: CudaFunction,
+    entity_xattn_ego_bwd_bf16: CudaFunction,
+
+    /// Block shape `(columns, row lanes)` of the `RMSNorm` dW column reduction, packed as
+    /// `columns << 16 | lanes`. See [`KernelBank::set_rmsnorm_dw_tile`].
+    rmsnorm_dw_tile: std::sync::atomic::AtomicU32,
 
     // 2. CfC & Looped Core
     cfc_step_fwd: CudaFunction,
@@ -146,6 +152,10 @@ impl KernelBank {
             "thrive_entity_flash_attn_bf16",
             cuda_src::ENTITY_FLASH_ATTN_BF16_CU,
         )?;
+        let m_xattn = env.compile_and_load(
+            "thrive_entity_cross_attn_ego",
+            cuda_src::ENTITY_CROSS_ATTN_EGO_CU,
+        )?;
         let m_cfc = env.compile_and_load("thrive_cfc_and_loop", cuda_src::CFC_AND_LOOP_CU)?;
         let m_es = env.compile_and_load("thrive_eggroll_es", cuda_src::EGGROLL_ES_CU)?;
         let m_rl = env.compile_and_load("thrive_rl_and_optim", cuda_src::RL_AND_OPTIM_CU)?;
@@ -156,6 +166,9 @@ impl KernelBank {
             entity_fa2_bwd_dq_dkdv_bf16: m_attn.load_function("entity_fa2_bwd_dq_dkdv_bf16")?,
             entity_fa2_fwd_f32: m_attn.load_function("entity_fa2_fwd_f32")?,
             entity_fa2_bwd_dq_dkdv_f32: m_attn.load_function("entity_fa2_bwd_dq_dkdv_f32")?,
+            entity_xattn_ego_fwd_bf16: m_xattn.load_function("entity_xattn_ego_fwd_bf16")?,
+            entity_xattn_ego_bwd_bf16: m_xattn.load_function("entity_xattn_ego_bwd_bf16")?,
+            rmsnorm_dw_tile: std::sync::atomic::AtomicU32::new((16 << 16) | 64),
 
             cfc_step_fwd: m_cfc.load_function("cfc_step_fwd")?,
             cfc_step_bwd: m_cfc.load_function("cfc_step_bwd")?,
@@ -348,6 +361,151 @@ impl KernelBank {
                 .arg(&dop)
                 .arg(&lp)
                 .arg(&mp)
+                .arg(&dqp)
+                .arg(&dkp)
+                .arg(&dvp)
+                .arg(&bi)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Ego-query entity cross-attention forward: one query token per sample attends to all
+    /// `N = 32` key/value tokens (`Dh = 32`, GQA). Equals row `q_tok` of
+    /// [`Self::entity_fa2_fwd_bf16`] at 1/32 of the attention work.
+    /// - `q`, `o`: `[B, H_q, 32]` (BF16), the query token only
+    /// - `k`, `v`: `[B, 32, H_kv, 32]` (BF16)
+    /// - `entity_mask`: `[B, 32]` (`u32`); `q_tok` is the query token's index in that mask
+    /// - `probs`: `[B, H_q, 32]` (FP32) softmax probabilities, needed by the backward
+    #[allow(clippy::too_many_arguments)]
+    pub fn entity_xattn_ego_fwd_bf16<
+        Q: DevicePtr<bf16>,
+        K: DevicePtr<bf16>,
+        V: DevicePtr<bf16>,
+        M: DevicePtr<u32>,
+        O: DevicePtrMut<bf16>,
+        P: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        q: &Q,
+        k: &K,
+        v: &V,
+        entity_mask: &M,
+        o: &mut O,
+        probs: &mut P,
+        b: usize,
+        h_q: usize,
+        h_kv: usize,
+        q_tok: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        ensure!(
+            h_kv > 0 && h_q > 0 && h_q % h_kv == 0 && h_q <= 32,
+            "entity_xattn_ego_fwd_bf16: invalid GQA heads H_q={h_q}, H_kv={h_kv}"
+        );
+        ensure!(q_tok < 32, "entity_xattn_ego_fwd_bf16: query token {q_tok} out of range");
+        let cfg = LaunchConfig {
+            grid_dim: (b as u32, 1, 1),
+            block_dim: ((32 * h_q) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (bi, hqi, hkvi, qti) = (b as i32, h_q as i32, h_kv as i32, q_tok as i32);
+        let (qp, _gq) = q.device_ptr(&env.stream);
+        let (kp, _gk) = k.device_ptr(&env.stream);
+        let (vp, _gv) = v.device_ptr(&env.stream);
+        let (mp, _gm) = entity_mask.device_ptr(&env.stream);
+        let (op, _go) = o.device_ptr_mut(&env.stream);
+        let (pp, _gp) = probs.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.entity_xattn_ego_fwd_bf16)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&mp)
+                .arg(&op)
+                .arg(&pp)
+                .arg(&bi)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&qti)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Exact backward of [`Self::entity_xattn_ego_fwd_bf16`].
+    /// - `probs`: `[B, H_q, 32]` (FP32) from the forward
+    /// - `do_`, `dq`: `[B, H_q, 32]` (BF16)
+    /// - `dk`, `dv`: `[B, 32, H_kv, 32]` (BF16); every row is written, masked keys get `0`
+    #[allow(clippy::too_many_arguments)]
+    pub fn entity_xattn_ego_bwd_bf16<
+        Q: DevicePtr<bf16>,
+        K: DevicePtr<bf16>,
+        V: DevicePtr<bf16>,
+        P: DevicePtr<f32>,
+        DO: DevicePtr<bf16>,
+        DQ: DevicePtrMut<bf16>,
+        DK: DevicePtrMut<bf16>,
+        DV: DevicePtrMut<bf16>,
+    >(
+        &self,
+        env: &CudaEnv,
+        q: &Q,
+        k: &K,
+        v: &V,
+        probs: &P,
+        do_: &DO,
+        dq: &mut DQ,
+        dk: &mut DK,
+        dv: &mut DV,
+        b: usize,
+        h_q: usize,
+        h_kv: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        ensure!(
+            h_kv > 0 && h_q > 0 && h_q % h_kv == 0,
+            "entity_xattn_ego_bwd_bf16: invalid GQA heads H_q={h_q}, H_kv={h_kv}"
+        );
+        let group = h_q / h_kv;
+        ensure!(
+            matches!(group, 1 | 2 | 4 | 8),
+            "entity_xattn_ego_bwd_bf16: GQA group {group} must be 1, 2, 4 or 8"
+        );
+        let cfg = LaunchConfig {
+            grid_dim: ((b * h_kv) as u32, 1, 1),
+            block_dim: ((32 * group) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (bi, hqi, hkvi) = (b as i32, h_q as i32, h_kv as i32);
+        let (qp, _gq) = q.device_ptr(&env.stream);
+        let (kp, _gk) = k.device_ptr(&env.stream);
+        let (vp, _gv) = v.device_ptr(&env.stream);
+        let (pp, _gp) = probs.device_ptr(&env.stream);
+        let (dop, _gdo) = do_.device_ptr(&env.stream);
+        let (dqp, _gdq) = dq.device_ptr_mut(&env.stream);
+        let (dkp, _gdk) = dk.device_ptr_mut(&env.stream);
+        let (dvp, _gdv) = dv.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.entity_xattn_ego_bwd_bf16)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&pp)
+                .arg(&dop)
                 .arg(&dqp)
                 .arg(&dkp)
                 .arg(&dvp)
@@ -1198,6 +1356,20 @@ impl KernelBank {
         Ok(())
     }
 
+    /// Set the block shape of the FP32 `RMSNorm` dW column reduction: `columns` adjacent columns
+    /// per block (a multiple of 8, so each row read is whole 32-byte sectors) times `lanes` row
+    /// lanes, at most 1024 threads. The result is a deterministic fixed-order sum for any shape;
+    /// only speed (and float rounding) depends on it. Used by benchmarks to compare shapes.
+    pub fn set_rmsnorm_dw_tile(&self, columns: u32, lanes: u32) -> Result<()> {
+        ensure!(
+            columns >= 8 && columns % 8 == 0 && lanes >= 1 && columns * lanes <= 1024,
+            "invalid RMSNorm dW tile {columns} x {lanes}"
+        );
+        self.rmsnorm_dw_tile
+            .store((columns << 16) | lanes, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     /// `RMSNorm` backward (FP32, deterministic column reduction, accumulates into `dw`).
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_bwd<
@@ -1249,11 +1421,14 @@ impl KernelBank {
                 .launch(cfg_dx)?;
         }
 
-        let ty_dw = 32u32;
+        // Default 16-column tiles x 64 row lanes (16 blocks for D = 256): fastest of the shapes
+        // measured on the RTX 3060 at 12288 rows (bench_trunk_op_breakdown), -16% vs 32 x 32.
+        let tile = self.rmsnorm_dw_tile.load(std::sync::atomic::Ordering::Relaxed);
+        let (tx_dw, ty_dw) = (tile >> 16, tile & 0xffff);
         let cfg_dw = LaunchConfig {
-            grid_dim: (d.div_ceil(32) as u32, 1, 1),
-            block_dim: (32, ty_dw, 1),
-            shared_mem_bytes: ty_dw * 33 * 4,
+            grid_dim: (d.div_ceil(tx_dw as usize) as u32, 1, 1),
+            block_dim: (tx_dw, ty_dw, 1),
+            shared_mem_bytes: ty_dw * (tx_dw + 1) * 4,
         };
         unsafe {
             env.stream

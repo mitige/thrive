@@ -235,3 +235,40 @@ glaze (blue, variant) vs pluto (argmax), 2v2 raw controls, 14×120 s per variant
 - Not affected (per-game RNG makes the games distinct): all `Smoothed{σ}` rows including the σ sweep in §5, `JointSample`, `MargMeanSampleBtn 11W-1D-2L`, and every GPU evaluation (per-arena seeds, motor noise).
 - §4's conclusion is weakened accordingly: the evidence that glaze survives projection onto a factored head now rests mainly on `MargMeanSampleBtn` (14 distinct games, 11W-1D-2L) plus 4-of-5-layout results for the deterministic projections.
 - I found this because a first run of the MLP control experiment below showed "held-out" error equal to training error: its held-out games were duplicates of training games. That run is discarded (`/tmp/thrive-xl/mlp_control_INVALID_duplicate_games.log`). The example now gives every game its own seed, executes a random action with probability 0.05 per decision (labels remain the teacher's own choice), and prints an exact-duplicate leakage check.
+
+## Session "lead" — goal round 9 (written 23:2x): ego-query cross-attention coda, verified + published
+
+User instruction this round: *"look at cross attention with websearch and implement it flawlessly"*, then *"publie sur github apres"*.
+
+### 1. What was implemented
+The trunk reads only the ego token (token 0) of its final block: `h_ego = H_out[:,0,:] || z_t`. Every step of a transformer block except the attention itself is row-wise, so the coda's 32×32 self-attention computes 31 query rows nobody uses. The coda now runs as **ego-query cross-attention**: one query row (the ego token) attending to all 32 key/value rows — the Perceiver IO / EARLPerceiver pattern (Jaegle et al. 2021, arXiv:2107.14795; Rolv-Arild/EARL-pytorch `earl_perceiver.py`, used by Necto/Nexto). Same function, same gradients, a fraction of the block cost.
+
+- `thrive-kernels`: new NVRTC module `entity_cross_attn_ego.cu` — `entity_xattn_ego_fwd_bf16` (Q/O/P `[B,H_q,32]`, K/V `[B,32,H_kv,32]`, GQA, per-sample mask, FP32 softmax sums, BF16 stores) and `entity_xattn_ego_bwd_bf16` (exact single-query softmax Jacobian; deterministic fixed-order GQA reduction of dK/dV; every dK/dV row written, masked rows exactly 0). Registered in `ALL_MODULES` (header-free / atomic-free audit passes).
+- `thrive-cuda`: `gemm_bf16_strided` / `gemm_bf16_to_f32_strided` — row-strided `cublasGemmEx` (stride = leading dimension). Addresses token 0 of each sample directly (`a_row_stride = N_TOKENS*D_MODEL`) and scatters a compact `[B,n]` product into token 0 (`c_row_stride`, `beta=1`) with **no gather/scatter kernels**. Existing `gemm_bf16*` signatures unchanged (delegate with stride 0).
+- `thrive-brain`: `coda_ego_fwd_train_scratch` / `coda_ego_bwd_train_scratch` (TrainScratch) and `coda_ego_infer_zero_alloc` (InferScratch, all 4 snapshot/merged entry points). New ops `gather_ego_mask_u32`, `fused_add_ego_resid_mask_f32`. Pre-attn norm + K/V run on all 32 tokens; Q, attention, O-proj, both residual/norm steps, SwiGLU FFN and final norm run on the ego row alone. Backward: ego row gets gradient through its residual + query; every token through its key/value.
+- `THRIVE_CODA_SELF_ATTN=1` restores the original full self-attention coda in both paths (A/B reference). Default: cross-attention. No checkpoint format change, no parameter change, lineage untouched.
+- `thrive-kernels`: RMSNorm dW column reduction retiled 32×32 → **16×64** (fastest of 4 shapes measured at 12288 rows: 0.4892 / 0.4131 / 0.4434 / 0.4194 ms for 32×32 / 16×64 / 8×128 / 8×64). `KernelBank::set_rmsnorm_dw_tile` exposes the shape for benchmarks; result is a deterministic fixed-order sum for any shape.
+
+### 2. Verification (all on RTX 3060, `RUSTFLAGS="-D warnings"`, release)
+- **Kernel vs f64 CPU reference + vs the self-attention row it replaces** (`test_entity_xattn_ego_bf16_matches_reference_and_self_attention_row`, B=5 incl. padded keys, 1v1/2v2 masks, fully-masked sample, ego-masked sample): O_abs 4.80e-4, P_abs 6.88e-9, dQ/dK/dV l2 1.65e-3 / 1.64e-3 / 1.67e-3; vs self-attn row O_abs 9.77e-4, dQ/dK/dV l2 ≈2.7e-3 (their BF16 P/dS rounding). Bit-exact deterministic across runs; masked pairs and masked-query samples produce exact zeros; outputs pre-filled with NaN to catch any unwritten element. PASS.
+- **Whole-model parity** (`coda_cross_attention_matches_full_self_attention_coda`, 24-sample heterogeneous batch mixing 1v1/2v2/mirrored worlds + one ego-masked sample, K=1 and K=2, training fwd+bwd and inference): grad cosine **0.9999985**, norm ratio 1.00000; per-tensor cosine ≥0.99996 for all 19 checked tensors (coda weights/norms, loop, GLM, CfC, prelude, encoder, actor head); head outputs max diff 3.6e-4; h_ego max diff 8.8e-3 (BF16 rounding). Against the **strict-FP32 self-attention reference** (the KS-4 ground truth): x-attn BF16 grad cos 0.999980 ≥ self-attn BF16 0.999979 — the cross-attention coda is *not* further from the FP32 truth than the code it replaces. Cross path bit-reproducible. PASS.
+- KS-4 full-BPTT finite-difference gradcheck: 20/20 subsystems, worst rel 7.03e-4. KS-5 4-way mirror: 0.000e0. Suites: thrive-cuda 2/2, thrive-kernels 7/7, thrive-brain 6/6 (+2 ignored benchmarks), thrive-evo 5/5. `cargo build --release -p thrive-cli` clean (pulls in all 18 crates).
+- One transient failure: `test_bench_entity_fa2_bf16_latency_and_tflops` asserted fwd >2.0 TFLOPS and measured 1.75 **while the user's RocketLeague.exe occupied the GPU**; rerun on a free GPU: 3.18 fwd / 4.39 bwd TFLOPS, PASS. Timing-floor test, not a correctness defect; left unchanged.
+
+### 3. Throughput (interleaved A/B, same process, best-of repetitions)
+- Isolated block (`bench_coda_cross_vs_self_attention`): train fwd+bwd mb=384 K=2 **55.78 → 49.86 ms (1.119×)** on a free GPU (140.57 → 128.04 ms, 1.098×, under contention); rollout inference b=1024 K=2 **62.15 → 57.26 ms (1.085×)** free (95.90 → 87.14, 1.100×, contended).
+- Op breakdown at 12288 rows (`bench_trunk_op_breakdown`): K=2 trunk ≈57.7 ms/minibatch — main GEMM 42%, elementwise 44%, rank-16 LoRA GEMMs 10%, attention 3%. Remaining levers are elementwise fusion and LoRA GEMM merging, not attention.
+- **End-to-end `gpu-train` A/B** (6 iters each, resume `anchor_s3_v8_i0060`, B=512/T=64/ep=2/mb=384/K=2, ES/Dusk/PBT/eval disabled, scratch dirs `/tmp/thrive-opt/{results,ckpt}`, no lineage writes):
+
+| cell | GPU | u (s, iters 2/4/6) | r (s) | iter (s) |
+|---|---|---|---|---|
+| old binary | free | 37.6 / 37.4 / 34.9 | 5.4–5.6 | ≈42.2 |
+| new, `THRIVE_CODA_SELF_ATTN=1` | free | 33.2 / 35.8 / 34.1 | 5.3–5.8 | ≈39.8 |
+| new, cross-attention (default) | free | 30.0 / 26.9 / 29.9 | 4.0–5.2 | ≈33.5 |
+| new cross / new self / old (2nd pass) | user's game running (~7.5 GiB) | 28–43 / 48–55 / 45–54 | — | not comparable |
+
+  Clean cells: **1.26× end-to-end** old→cross (dW retile alone ≈1.07×, cross coda on top ≈1.19×). The e2e cross-vs-self gain (1.19×) exceeds the isolated block gain (1.12×); not fully reconciled — reported as measured, not explained. Later cells are contaminated by the user's game and excluded.
+
+### 4. Training-run state
+- v9 (pid 909764) was stopped by me at iter 276 (102.92M ev): offline `eval-vs` 128×120s against its own start `anchor_s3_v8_i0060` showed **regression** — i0100 53.1%, i0020 44.9%, i0060 43.4%, i0160 29.7%, i0200 35.9%; in-run hist-S3 blocks fell to 25.0% / 15.6%. The head-to-head PBT/EGGROLL gates (commit 5718509) are firing correctly (EGGROLL accepted=false at 51.6%/54.7% with CI crossing 50%; PBT keeps current weights), but the policy itself is drifting down. **Lineage head remains `anchor_s3_v8_i0060.thrv` (73.73M ev, sha 29d89d1e).** v9's rolling i0200–i0260 are regression evidence, not promoted.
+- No long training run relaunched this round: the user's RocketLeague.exe is on the GPU (99% util). Next action when it frees: relaunch S3 from `anchor_s3_v8_i0060` with the faster binary (cross-attention default), long uninterrupted, judge by offline `eval-vs` ≥128 games.
