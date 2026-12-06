@@ -203,7 +203,10 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     float* __restrict__ out_wm_target,       // [n_agents * 20]
     unsigned int* __restrict__ out_beh_cls,  // [n_agents]
     float* __restrict__ z_state,             // [n_agents * 256] (zeroed on done/reset)
-    float* __restrict__ homeo_drives_all     // [n_arenas * 6 * 6] (updated antecedent drives)
+    float* __restrict__ homeo_drives_all,    // [n_arenas * 6 * 6] (updated antecedent drives)
+    int slater_exact                         // 1: exact stateful Slater classes (ro_slater_step +
+                                             //    ro_apply_slater_rewards) replace the stateless
+                                             //    Slater-inspired approximations below
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_agents) return;
@@ -322,8 +325,11 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
             float mech_mult = 1.0f;
             // SlaterspeedAerial-inspired high/fast aerial touch & flip-reset multiplier
             if (!on_gnd && cbz > 220.0f && bspd > 700.0f) {
-                float h_sc = clampf((cbz - 220.0f) / 1200.0f, 0.0f, 1.0f);
-                mech_mult += 0.70f * (0.4f + 0.6f * h_sc);
+                if (!slater_exact) {
+                    float h_sc = clampf((cbz - 220.0f) / 1200.0f, 0.0f, 1.0f);
+                    mech_mult += 0.70f * (0.4f + 0.6f * h_sc);
+                }
+                // Flip-reset touch credit is thrive-native (no Slater class covers it): kept in both sets.
                 if (flip_res > 0.5f) mech_mult += 0.85f;
             }
             // Supersonic / fast-challenge / flip-dodge power-shot multipliers
@@ -335,12 +341,12 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 mech_mult += 0.35f;
             }
             // Mixeddoubletaprewardnaga-inspired backboard double-tap multiplier
-            if (!on_gnd && (cby * sign) > 3500.0f && cbz > 360.0f && prev_touch_car[a] == slot) {
+            if (!slater_exact && !on_gnd && (cby * sign) > 3500.0f && cbz > 360.0f && prev_touch_car[a] == slot) {
                 mech_mult += 0.75f;
             }
             // SlaterPassing-inspired teammate-to-ego infield pass reception
             int ptc = prev_touch_car[a];
-            if (ptc >= 0 && ptc != slot && ((ptc >= 3) == is_orange) && gm_acc > 0.50f && bspd > 950.0f) {
+            if (!slater_exact && ptc >= 0 && ptc != slot && ((ptc >= 3) == is_orange) && gm_acc > 0.50f && bspd > 950.0f) {
                 mech_mult += 0.50f;
             }
 
@@ -375,14 +381,17 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 float face_ball = fx*tbx*inv_d + fy*tby*inv_d + fz*tbz*inv_d;
                 float dist_fit = 1.0f - clampf(tbd / 5200.0f, 0.0f, 1.0f);
                 if (!on_gnd) {
-                    float climb = clampf((cvz - 200.0f) / 1300.0f, 0.0f, 1.0f);
-                    float raw_spd = clampf((cspd - 900.0f) / 1400.0f, 0.0f, 1.0f);
-                    float approach = 0.40f*climb + 0.35f*raw_spd*fmaxf(v_to_ball, 0.0f)
-                                   + 0.25f*fmaxf(face_ball, 0.0f)*dist_fit;
-                    canon_r += slater_w * 0.05f * approach;
+                    // Replaced by the exact SlaterspeedAerial commit/climb terms when slater_exact.
+                    if (!slater_exact) {
+                        float climb = clampf((cvz - 200.0f) / 1300.0f, 0.0f, 1.0f);
+                        float raw_spd = clampf((cspd - 900.0f) / 1400.0f, 0.0f, 1.0f);
+                        float approach = 0.40f*climb + 0.35f*raw_spd*fmaxf(v_to_ball, 0.0f)
+                                       + 0.25f*fmaxf(face_ball, 0.0f)*dist_fit;
+                        canon_r += slater_w * 0.05f * approach;
+                    }
                 } else if (tbd < 2600.0f && face_ball > 0.45f && v_to_ball > 0.25f) {
                     // Gentle ground-commit nudge toward a reachable high ball (encourages takeoff).
-                    canon_r += slater_w * 0.015f * dist_fit;
+                    if (!slater_exact) canon_r += slater_w * 0.015f * dist_fit;
                     // Takeoff bridge: reward the JUMP action toward a genuine near high ball. Without this
                     // a passive ground policy (P(jump)~0.01) never discovers takeoff, so the airborne
                     // approach reward above never fires -> exploration deadlock. Bounded, gated on a real
@@ -1567,4 +1576,593 @@ extern "C" __global__ void ro_gather_ks_minibatch(
         out_ks_bin_tgt[bi * ACTOR_BIN + j] = buf_ks_bin_tgt[src * ACTOR_BIN + j];
         out_ks_bmask[bi * ACTOR_BIN + j] = (unsigned int)buf_ks_bmask_u8[src * ACTOR_BIN + j];
     }
+}
+
+// =========================================================================
+// Exact stateful GigaLearn Slater/Naga rewards (PassIncentiveNaga, SlaterPassing,
+// MixedinitiateNaga, Mixeddoubletaprewardnaga, SlaterspeedAerial) with the shared receiver
+// pass book. One thread per arena evaluates all active cars serially in GigaLearn reward order.
+// FP64 throughout; CPU parity reference: crates/thrive-evo/src/slater.rs (same formulas/order).
+//
+// State layout (doubles) per arena: [0]=tick, [1..8) pad, then 6 car blocks of SL_CAR_STRIDE:
+//   book  +0..8   {active, passer, team_orange, created, erp.x, erp.y, erp.z, quality}
+//   recv  +8 chasing, +9 start_tick, +10..18 pass entry
+//   dt    +18 phase, +19 started, +20 phase_tick, +21..29 pass entry, +29..32 setup_pos, +32 setup_q
+//   aer   +33 committed, +34 start, +35 best_approach, +36 best_height
+// Output per car [10]: (dense, event) for classes {PI, SP, MI, DT, AE}.
+// Counters per arena [15]: see slater.rs CNT_* (learner cars only).
+// =========================================================================
+#define SL_CAR_STRIDE 40
+#define SL_ARENA_STRIDE (8 + MAX_CARS * SL_CAR_STRIDE)
+#define SL_OUT 10
+#define SL_NCNT 15
+#define SL_BWY 5120.0
+#define SL_CEIL 2044.0
+#define SL_GOAL_Z (642.775 / 2.0)
+#define SL_BALL_MAX 6000.0
+#define SL_CAR_MAX 2300.0
+#define SL_RECV 8
+#define SL_DT 18
+#define SL_AE 33
+#define SL_PH_WAIT 0
+#define SL_PH_RECV 1
+#define SL_PH_SENT 2
+#define SL_PH_REBOUND 3
+#define SL_PH_SECOND 4
+
+struct D3 { double x, y, z; };
+__device__ __forceinline__ D3 d3(double x, double y, double z) { D3 r; r.x = x; r.y = y; r.z = z; return r; }
+__device__ __forceinline__ D3 dsub(D3 a, D3 b) { return d3(a.x - b.x, a.y - b.y, a.z - b.z); }
+__device__ __forceinline__ D3 dadd(D3 a, D3 b) { return d3(a.x + b.x, a.y + b.y, a.z + b.z); }
+__device__ __forceinline__ D3 dscale(D3 a, double s) { return d3(a.x * s, a.y * s, a.z * s); }
+__device__ __forceinline__ double ddot(D3 a, D3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+__device__ __forceinline__ double dlen(D3 a) { return sqrt(ddot(a, a)); }
+__device__ __forceinline__ double slc(double v, double lo, double hi) { return fmin(fmax(v, lo), hi); }
+__device__ __forceinline__ double slc01(double v) { return slc(v, 0.0, 1.0); }
+__device__ __forceinline__ double sl_sign(int orange) { return orange ? -1.0 : 1.0; }
+__device__ __forceinline__ D3 sl_opp_goal(int orange) { return d3(0.0, sl_sign(orange) * SL_BWY, SL_GOAL_Z); }
+__device__ __forceinline__ D3 sl_own_goal(int orange) { return d3(0.0, -sl_sign(orange) * SL_BWY, SL_GOAL_Z); }
+__device__ __forceinline__ double sl_align(D3 a, D3 b) {
+    double la2 = ddot(a, a), lb2 = ddot(b, b);
+    if (la2 < 1.0 || lb2 < 1.0) return 0.0;
+    double la = sqrt(la2), lb = sqrt(lb2);
+    D3 an = d3(a.x / la, a.y / la, a.z / la);
+    D3 bn = d3(b.x / lb, b.y / lb, b.z / lb);
+    return slc(ddot(an, bn), -1.0, 1.0);
+}
+__device__ __forceinline__ double sl_palign(D3 a, D3 b) { return slc01((sl_align(a, b) + 1.0) * 0.5); }
+__device__ __forceinline__ int sl_toward_enemy_goal(D3 bp, D3 bv, int orange, double min_speed) {
+    D3 dir = dsub(sl_opp_goal(orange), bp);
+    return (dlen(bv) > min_speed && sl_align(bv, dir) > 0.35) ? 1 : 0;
+}
+__device__ __forceinline__ int sl_off_half(D3 p, int orange) { return orange ? (p.y < 0.0) : (p.y > 0.0); }
+__device__ __forceinline__ int sl_backboard(D3 bp, int att_orange, double ym, double minh) {
+    double wall = att_orange ? -SL_BWY : SL_BWY;
+    return (fabs(bp.y - wall) < ym && bp.z > minh) ? 1 : 0;
+}
+__device__ __forceinline__ double sl_gma(D3 bp, D3 bv, int orange) {
+    D3 dir = dsub(sl_opp_goal(orange), bp);
+    double al = sl_palign(bv, dir);
+    double mov = slc01((bv.y * sl_sign(orange) - 250.0) / 1800.0);
+    double cen = 1.0 - slc01(fabs(bp.x) / 1850.0);
+    return al * 0.75 + mov * 0.2 + cen * 0.05;
+}
+
+struct SlCar { int active, demoed, on_ground, touched; D3 pos, vel, fwd; double boost; };
+struct SlCtx { SlCar cars[MAX_CARS]; D3 bp, bv, pbv; int n_active; int tick; int last_touch; };
+
+__device__ __forceinline__ double* sl_car(double* st, int s) { return st + 8 + s * SL_CAR_STRIDE; }
+__device__ __forceinline__ void sl_copy8(double* d, const double* s) { for (int k = 0; k < 8; ++k) d[k] = s[k]; }
+__device__ __forceinline__ void sl_zero(double* d, int n) { for (int k = 0; k < n; ++k) d[k] = 0.0; }
+
+__device__ double sl_pass_incentive(const SlCtx& c, int p) {
+    const SlCar& me = c.cars[p];
+    if (me.demoed || c.n_active < 4) return 0.0;
+    int orange = (p >= 3) ? 1 : 0;
+    D3 bp = c.bp, bv = c.bv;
+    int tm[MAX_CARS]; int n_tm = 0; int passer = -1; double best = 1.7976931348623157e308;
+    for (int s = 0; s < MAX_CARS; ++s) {
+        if (!c.cars[s].active || ((s >= 3) ? 1 : 0) != orange || s == p) continue;
+        tm[n_tm++] = s;
+        double d = dlen(dsub(c.cars[s].pos, bp));
+        if (d < best) { best = d; passer = s; }
+    }
+    if (passer < 0) return 0.0;
+    int team_size = n_tm + 1;
+    double team_scale = team_size >= 3 ? 1.08 : 1.0;
+    double pbd = dlen(dsub(me.pos, bp));
+    if (pbd + 250.0 < best) return 0.0;
+    double sign = sl_sign(orange);
+    D3 eg = sl_opp_goal(orange), og = sl_own_goal(orange);
+    D3 ball_to_goal = dsub(eg, bp), ball_to_player = dsub(me.pos, bp), passer_to_ball = dsub(bp, c.cars[passer].pos);
+    double side_sep = slc01(fabs(me.pos.x - bp.x) / 2300.0);
+    double fwd_depth = slc01(((me.pos.y - bp.y) * sign + 900.0) / 3100.0);
+    double not_too_deep = 1.0 - slc01(fabs(me.pos.y - eg.y) / 5800.0);
+    double behind_pen = slc01((fabs(me.pos.y) - SL_BWY + 450.0) / 900.0);
+    double lane_range = 1.0 - slc01(pbd / 3600.0);
+    double incoming = sl_palign(ball_to_player, passer_to_ball) * 0.15 + sl_palign(ball_to_player, ball_to_goal) * 0.85;
+    D3 proj = dadd(dadd(bp, dscale(bv, 0.75)), d3(0.0, 550.0 * sign, 180.0));
+    double proj_fit = 1.0 - slc01(dlen(dsub(me.pos, proj)) / 3200.0);
+    double spacing = 0.0; int samples = 0;
+    for (int k = 0; k < n_tm; ++k) {
+        int m = tm[k];
+        if (m == passer) continue;
+        double dist = dlen(dsub(me.pos, c.cars[m].pos));
+        if (dist < 850.0) {
+            spacing -= 1.0 - dist / 850.0;
+        } else {
+            double ideal = team_size >= 3 ? 2200.0 : 2600.0;
+            spacing += 1.0 - slc01(fabs(dist - ideal) / ideal);
+        }
+        samples++;
+    }
+    if (samples > 0) spacing /= (double)samples;
+    spacing = slc(spacing, -1.0, 1.0);
+    double between = sl_palign(dsub(me.pos, og), dsub(bp, og));
+    double not_last_man = sl_off_half(bp, orange) ? between : 1.0 - slc01(fabs(me.pos.x) / 2800.0);
+    double face_ball = sl_palign(me.fwd, dsub(bp, me.pos));
+    double face_goal = sl_palign(me.fwd, dsub(eg, me.pos));
+    double height_fit = bp.z > 170.0 ? 1.0 : slc01((me.pos.z + 120.0) / 500.0);
+    double boost_ready = slc01(me.boost / 65.0);
+    double threat = sl_toward_enemy_goal(bp, bv, orange, 450.0) ? 1.1 : 0.85;
+    double positional = side_sep * 0.34 + fwd_depth * 0.34 + not_too_deep * 0.18 + not_last_man * 0.14;
+    double receive_lane = incoming * 0.45 + lane_range * 0.25 + proj_fit * 0.30;
+    double facing = face_ball * 0.7 + face_goal * 0.3;
+    double depth = fwd_depth * 0.65 + not_too_deep * 0.35;
+    double r = positional * 0.42 + receive_lane * 0.36 + spacing * 0.26 + depth * 0.24 + facing * 0.18 + boost_ready * 0.10;
+    r *= height_fit * threat * team_scale;
+    r -= behind_pen * 0.35;
+    if (pbd < 650.0 && best < 750.0) r -= 0.35;
+    if (!isfinite(r)) return 0.0;
+    return slc(r, -0.65, 1.75);
+}
+
+__device__ void sl_eval_receiver(const SlCtx& c, int passer, int ri, int team_size,
+                                 D3& target, double& score, int& backboard, int& very_high) {
+    int orange = (passer >= 3) ? 1 : 0;
+    const SlCar& rc = c.cars[ri];
+    D3 bp = c.bp;
+    D3 eg = sl_opp_goal(orange);
+    double forward = sl_sign(orange);
+    double side_bias = rc.pos.x * 0.35;
+    double lead_y = 750.0 * forward;
+    double recv_h = rc.on_ground ? 180.0 : fmax(260.0, rc.pos.z + 120.0);
+    target = d3(rc.pos.x + side_bias * 0.15, rc.pos.y + lead_y, recv_h);
+    double r_fwd = slc01(((rc.pos.y - bp.y) * forward + 800.0) / 3300.0);
+    double r_width = slc01(fabs(rc.pos.x - bp.x) / 2600.0);
+    double r_facing = sl_palign(rc.fwd, dsub(bp, rc.pos)) * 0.55 + sl_palign(rc.fwd, dsub(eg, rc.pos)) * 0.45;
+    double r_boost = slc01(rc.boost / 55.0);
+    double r_dist = 1.0 - slc01(dlen(dsub(rc.pos, bp)) / 4700.0);
+    double pressure = 0.0;
+    for (int s = 0; s < MAX_CARS; ++s) {
+        if (!c.cars[s].active || ((s >= 3) ? 1 : 0) == orange) continue;
+        double op_ball = dlen(dsub(c.cars[s].pos, bp));
+        double op_recv = dlen(dsub(c.cars[s].pos, rc.pos));
+        if (op_recv < 1200.0) pressure += 0.25 * (1.0 - op_recv / 1200.0);
+        if (op_ball < 1000.0) pressure += 0.15 * (1.0 - op_ball / 1000.0);
+    }
+    double third = team_size >= 3 ? 0.08 * r_fwd : 0.0;
+    score = r_fwd * 0.31 + r_width * 0.18 + r_facing * 0.18 + r_boost * 0.12 + r_dist * 0.13 + third
+          - slc(pressure, 0.0, 0.35);
+    double wall = orange ? -SL_BWY : SL_BWY;
+    double y_to_bb = fabs(wall - bp.y);
+    backboard = (sl_off_half(bp, orange) && y_to_bb < 4200.0 && fabs(rc.pos.x) < 2600.0) ? 1 : 0;
+    very_high = (rc.pos.z > 420.0 || rc.boost > 65.0) ? 1 : 0;
+    if (backboard) {
+        double ty = orange ? (-SL_BWY + 240.0) : (SL_BWY - 240.0);
+        target = d3(rc.pos.x * 0.65, ty, 950.0 + 250.0 * slc01(rc.boost / 100.0));
+        score += 0.18;
+    } else if (very_high) {
+        target.z = 1050.0;
+        score += 0.10;
+    } else if (rc.pos.z > 220.0) {
+        target.z = 620.0;
+    } else {
+        target.z = 180.0;
+    }
+}
+
+__device__ double sl_passing(const SlCtx& c, double* st, int p, double* cnt, double& dense) {
+    dense = 0.0;
+    const SlCar& me = c.cars[p];
+    if (me.demoed) return 0.0;
+    int orange = (p >= 3) ? 1 : 0;
+    int n_recv = 0;
+    for (int s = 0; s < MAX_CARS; ++s) {
+        if (c.cars[s].active && ((s >= 3) ? 1 : 0) == orange && s != p && !c.cars[s].demoed) n_recv++;
+    }
+    if (n_recv == 0) return 0.0;
+    int team_size = n_recv + 1;
+    int have = 0, b_recv = -1, b_bb = 0, b_vh = 0;
+    D3 b_target = d3(0.0, 0.0, 0.0);
+    double b_score = 0.0;
+    for (int s = 0; s < MAX_CARS; ++s) {
+        if (!(c.cars[s].active && ((s >= 3) ? 1 : 0) == orange && s != p && !c.cars[s].demoed)) continue;
+        D3 t; double sc; int bb, vh;
+        sl_eval_receiver(c, p, s, team_size, t, sc, bb, vh);
+        if (!have || sc > b_score) { have = 1; b_recv = s; b_target = t; b_score = sc; b_bb = bb; b_vh = vh; }
+    }
+    D3 bp = c.bp, bv = c.bv;
+    D3 target_dir = dsub(b_target, bp);
+    double aim = sl_palign(me.fwd, dsub(b_target, me.pos));
+    double bta = sl_palign(bv, target_dir);
+    double speed = dlen(bv);
+    double power = slc01((speed - 700.0) / 2100.0);
+    double ball_h = bp.z;
+    double touch_r = 0.0;
+    if (me.touched) {
+        double iw = b_bb ? 1.72 : ((b_vh || ball_h > 850.0) ? 1.42 : (ball_h > 360.0 ? 1.15 : 0.85));
+        double pq = bta * 0.42 + power * 0.65 + slc01(b_score) * 0.55 + aim * 0.18;
+        double toward_recv = sl_palign(bv, dsub(c.cars[b_recv].pos, bp));
+        pq = pq * 0.76 + toward_recv * 0.24;
+        if (pq > 0.72 && speed > 900.0) {
+            double* bk = sl_car(st, b_recv);
+            bk[0] = 1.0; bk[1] = (double)p; bk[2] = (double)orange; bk[3] = (double)c.tick;
+            bk[4] = b_target.x; bk[5] = b_target.y; bk[6] = b_target.z; bk[7] = slc(pq, 0.0, 2.0);
+            cnt[0] += 1.0;
+        }
+        double hb = b_bb ? 0.42 : (b_vh ? 0.31 : (ball_h > 360.0 ? 0.18 : 0.08));
+        touch_r = pq * iw + hb;
+    }
+    double pre = 0.0;
+    double pbd = dlen(dsub(me.pos, bp));
+    if (pbd < 1400.0 && !me.touched) {
+        double cw = 1.0 - slc01(pbd / 1400.0);
+        pre = cw * (aim * 0.18 + slc01(b_score) * 0.16 + sl_palign(me.vel, dsub(bp, me.pos)) * 0.11);
+    }
+    double r = touch_r + pre;
+    if (me.touched && speed < 700.0) r -= 0.18;
+    if (me.touched && sl_align(bv, dsub(sl_own_goal(orange), bp)) > 0.45) r -= 0.45;
+    dense = pre;
+    return r;
+}
+
+__device__ double sl_initiate(const SlCtx& c, double* st, int p, double* cnt, double& dense) {
+    dense = 0.0;
+    const SlCar& me = c.cars[p];
+    if (me.demoed) return 0.0;
+    int orange = (p >= 3) ? 1 : 0;
+    double* cs = sl_car(st, p);
+    double* rv = cs + SL_RECV;
+    if (cs[0] > 0.5 && (int)cs[2] == orange && (int)cs[1] != p) {
+        rv[0] = 1.0;
+        sl_copy8(rv + 2, cs);
+        if ((int)rv[1] == 0) rv[1] = (double)c.tick;
+    }
+    if (rv[0] < 0.5) return 0.0;
+    if (c.tick - (int)rv[2 + 3] > 260) { sl_zero(rv, 10); return 0.0; }
+    D3 bp = c.bp, bv = c.bv;
+    D3 eg = sl_opp_goal(orange), og = sl_own_goal(orange);
+    double quality = rv[2 + 7];
+    D3 erp = d3(rv[2 + 4], rv[2 + 5], rv[2 + 6]);
+    double ball_coming = sl_palign(bv, dsub(me.pos, bp)) * slc01((dlen(bv) - 450.0) / 1900.0);
+    double approach = sl_palign(me.vel, dsub(bp, me.pos));
+    double recv_dist = 1.0 - slc01(dlen(dsub(me.pos, bp)) / 2800.0);
+    double meet = 1.0 - slc01(dlen(dsub(me.pos, erp)) / 3000.0);
+    double face = sl_palign(me.fwd, dsub(bp, me.pos));
+    double d = (ball_coming * 0.34 + approach * 0.28 + recv_dist * 0.18 + meet * 0.12 + face * 0.08) * 0.34 * quality;
+    double r = d;
+    if (me.touched) {
+        double ball_speed = dlen(bv);
+        double acc = sl_gma(bp, bv, orange);
+        double pw = slc01((ball_speed - 1200.0) / 2200.0);
+        double hard = acc * pw;
+        double redirect = slc01((1.0 - sl_palign(c.pbv, bv)) * 1.35) * slc01(ball_speed / SL_BALL_MAX)
+                        * sl_palign(bv, dsub(eg, bp));
+        double bb_play = (sl_off_half(bp, orange) && sl_backboard(bp, orange, 1100.0, 420.0))
+                       ? slc01(ball_speed / 2300.0) : 0.0;
+        double awkward = 0.0;
+        for (int s = 0; s < MAX_CARS; ++s) {
+            if (!c.cars[s].active || ((s >= 3) ? 1 : 0) == orange) continue;
+            double op_dist = dlen(dsub(c.cars[s].pos, bp));
+            double behind = sl_palign(bv, dsub(eg, c.cars[s].pos));
+            double wrong = 1.0 - sl_palign(c.cars[s].fwd, dsub(bp, c.cars[s].pos));
+            if (op_dist < 1900.0) awkward = fmax(awkward, (1.0 - op_dist / 1900.0) * behind * (0.45 + wrong * 0.55));
+        }
+        double safety = 1.0 - slc01(sl_align(bv, dsub(og, bp)));
+        double tv = 1.05 * quality + hard * 1.35 + redirect * 1.15 + awkward * 0.75 + bb_play * 1.25;
+        r += tv * safety;
+        sl_zero(rv, 10);
+        sl_zero(cs, 8);
+        cnt[1] += 1.0;
+    }
+    dense = d;
+    return r;
+}
+
+__device__ double sl_double_tap(const SlCtx& c, double* st, int p, double* cnt, double& dense) {
+    dense = 0.0;
+    const SlCar& me = c.cars[p];
+    if (me.demoed) return 0.0;
+    int orange = (p >= 3) ? 1 : 0;
+    double* cs = sl_car(st, p);
+    double* at = cs + SL_DT;
+    if ((int)at[0] == SL_PH_WAIT && cs[0] > 0.5 && (int)cs[2] == orange && (int)cs[1] != p) {
+        at[0] = (double)SL_PH_RECV; at[1] = (double)c.tick; at[2] = (double)c.tick;
+        sl_copy8(at + 3, cs);
+        cnt[2] += 1.0;
+    }
+    if ((int)at[0] == SL_PH_WAIT) return 0.0;
+    if (c.tick - (int)at[1] > 430) { sl_zero(at, 15); return 0.0; }
+    D3 bp = c.bp, bv = c.bv;
+    double sign = sl_sign(orange);
+    double quality = at[3 + 7];
+    double d = 0.0, e = 0.0;
+    int phase = (int)at[0];
+    if (phase == SL_PH_RECV) {
+        double pa = sl_palign(me.vel, dsub(bp, me.pos));
+        double pc = sl_palign(bv, dsub(me.pos, bp));
+        double hf = slc01((bp.z - 240.0) / 1150.0);
+        double df = 1.0 - slc01(dlen(dsub(me.pos, bp)) / 2600.0);
+        d += (pa * 0.38 + pc * 0.24 + hf * 0.18 + df * 0.20) * 0.85 * quality;
+        if (me.touched) {
+            int toward_bb = sl_backboard(bp, orange, 1600.0, 520.0) || (bv.y * sign > 900.0 && bp.z > 520.0);
+            double wall = orange ? -SL_BWY : SL_BWY;
+            double bba = sl_palign(bv, dsub(d3(0.0, wall, 950.0), bp));
+            double sp = slc01((dlen(bv) - 1050.0) / 1900.0);
+            double sh = slc01((bp.z - 420.0) / 1050.0);
+            at[14] = bba * 0.42 + sp * 0.32 + sh * 0.18 + quality * 0.08;
+            if (toward_bb && at[14] > 0.45) {
+                e += 1.55 * at[14];
+                at[0] = (double)SL_PH_SENT; at[2] = (double)c.tick;
+                at[11] = bp.x; at[12] = bp.y; at[13] = bp.z;
+                cnt[3] += 1.0;
+            }
+        }
+    } else if (phase == SL_PH_SENT) {
+        int hit = (fabs(bp.y) > SL_BWY - 260.0 && bp.z > 520.0 && ((signbit(c.pbv.y) != 0) != (signbit(bv.y) != 0))) ? 1 : 0;
+        double read = sl_palign(me.vel, dsub(bp, me.pos)) * (1.0 - slc01(dlen(dsub(me.pos, bp)) / 3100.0));
+        d += read * 0.42 * (0.65 + at[14]);
+        if (hit) { at[0] = (double)SL_PH_REBOUND; at[2] = (double)c.tick; cnt[4] += 1.0; }
+    } else if (phase == SL_PH_REBOUND) {
+        double close = 1.0 - slc01(dlen(dsub(me.pos, bp)) / 2400.0);
+        double face = sl_palign(me.fwd, dsub(bp, me.pos));
+        double aread = !me.on_ground ? slc01(dlen(me.vel) / SL_CAR_MAX) : 0.0;
+        d += (close * 0.4 + face * 0.28 + aread * 0.32) * 0.42 * (1.0 + at[14]);
+        if (me.touched) {
+            double ga = sl_gma(bp, bv, orange);
+            double spd = slc01((dlen(bv) - 1100.0) / 2300.0);
+            double th = slc01((bp.z - 260.0) / 1100.0);
+            double q2 = ga * 0.52 + spd * 0.28 + th * 0.2;
+            e += 2.25 * q2 * (0.75 + at[14]);
+            at[0] = (double)SL_PH_SECOND; at[2] = (double)c.tick;
+            cnt[5] += 1.0;
+        }
+    } else if (phase == SL_PH_SECOND) {
+        double cont = sl_gma(bp, bv, orange) * slc01(dlen(bv) / SL_BALL_MAX);
+        d += cont * 0.22;
+    }
+    if (c.last_touch != -1 && c.last_touch != p && c.last_touch != (int)at[3 + 1] && (int)at[0] != SL_PH_WAIT) {
+        sl_zero(at, 15);
+    }
+    dense = d;
+    return d + e;
+}
+
+__device__ double sl_aerial(const SlCtx& c, double* st, int p, double* cnt, double& dense) {
+    dense = 0.0;
+    const SlCar& me = c.cars[p];
+    if (me.demoed) return 0.0;
+    int orange = (p >= 3) ? 1 : 0;
+    double* ae = sl_car(st, p) + SL_AE;
+    D3 bp = c.bp, bv = c.bv;
+    int high = bp.z > 1050.0;
+    int ceiling = (bp.z > 1850.0 || bp.z > SL_CEIL * 0.72) ? 1 : 0;
+    int threatening = sl_toward_enemy_goal(bp, bv, orange, 500.0) || sl_off_half(bp, orange);
+    if (ae[0] < 0.5 && high && threatening) {
+        D3 tb = dsub(bp, me.pos);
+        double dist = dlen(tb);
+        double facing = sl_palign(me.fwd, tb);
+        double spd_to = sl_palign(me.vel, tb);
+        if (dist < 5200.0 && facing > 0.42 && spd_to > 0.32) {
+            ae[0] = 1.0; ae[1] = (double)c.tick; ae[2] = 0.0; ae[3] = me.pos.z;
+            cnt[7] += 1.0;
+        }
+    }
+    if (ae[0] < 0.5) return 0.0;
+    if (c.tick - (int)ae[1] > 210 || !high) { sl_zero(ae, 4); return 0.0; }
+    D3 tb = dsub(bp, me.pos);
+    double dist_fit = 1.0 - slc01(dlen(tb) / 5200.0);
+    double vel_to = sl_palign(me.vel, tb);
+    double raw_spd = slc01((dlen(me.vel) - 900.0) / 1400.0);
+    double vert = slc01((me.vel.z - 250.0) / 1250.0);
+    double face = sl_palign(me.fwd, tb);
+    double boost_use = me.boost > 0.0 ? slc01(me.boost / 45.0) : 0.0;
+    ae[2] = fmax(ae[2], vel_to * raw_spd);
+    ae[3] = fmax(ae[3], me.pos.z);
+    double d = 0.0;
+    if (!me.on_ground) {
+        d += 0.28 * dist_fit;
+        d += 0.36 * vert * (ceiling ? 1.25 : 1.0);
+        d += 0.46 * raw_spd * vel_to;
+        d += 0.38 * face * dist_fit;
+        d += 0.08 * boost_use;
+    } else if (bp.z > 1400.0) {
+        d -= 0.05;
+    }
+    double e = 0.0;
+    if (me.touched && !me.on_ground) {
+        double bs = dlen(bv);
+        double bss = slc01((bs - 1500.0) / (SL_BALL_MAX - 1500.0));
+        double acc = sl_gma(bp, bv, orange);
+        double ha = slc01(fabs(bp.x) / 2900.0) * slc01(fabs(bp.y) / SL_BWY);
+        double th = slc01((bp.z - 700.0) / (SL_CEIL - 700.0));
+        double tq = bss * 0.36 + acc * 0.34 + th * 0.16 + ha * 0.08 + ae[2] * 0.06;
+        e += 2.1 * tq;
+        cnt[8] += 1.0;
+        if (acc > 0.64 && bs > 1750.0) {
+            e += 3.8 * acc * bss * (ceiling ? 1.22 : 1.0);
+            cnt[9] += 1.0;
+        }
+        sl_zero(ae, 4);
+    }
+    dense = d;
+    return d + e;
+}
+
+// dense = clamp(dense_only); event = clamp(total) - dense (non-finite -> 0, as GigaLearn).
+__device__ __forceinline__ void sl_emit(float* o, float* cn, double* cnt, int learner, int p, int cls,
+                                        double d, double t, double lo, double hi) {
+    double dc = isfinite(d) ? slc(d, lo, hi) : 0.0;
+    double tc = isfinite(t) ? slc(t, lo, hi) : 0.0;
+    double ev = tc - dc;
+    o[p * SL_OUT + cls * 2 + 0] = (float)dc;
+    o[p * SL_OUT + cls * 2 + 1] = (float)ev;
+    if (learner) {
+        cn[10 + cls] += (float)(dc + ev);
+        for (int k = 0; k < 10; ++k) cn[k] += (float)cnt[k];
+    }
+    for (int k = 0; k < 10; ++k) cnt[k] = 0.0;
+}
+
+extern "C" __global__ void ro_slater_step(
+    int n_arenas,
+    int tick_skip,
+    const unsigned int* __restrict__ prev_kick,
+    const unsigned int* __restrict__ kickoff_idx,
+    const unsigned int* __restrict__ match_done,
+    const int* __restrict__ step_goal_event,
+    const int* __restrict__ prev_touch_car,
+    const int* __restrict__ ball_last_touch_car,
+    const float* __restrict__ prev_ball_pv,
+    const float* __restrict__ ball_pos,
+    const float* __restrict__ ball_vel,
+    const float* __restrict__ car_pos,
+    const float* __restrict__ car_vel,
+    const float* __restrict__ car_rot,
+    const float* __restrict__ car_scalars,
+    const unsigned int* __restrict__ car_flags,
+    const float* __restrict__ car_events,
+    const unsigned int* __restrict__ learner_mask, // [n_arenas * 6]
+    double* __restrict__ state,                    // [n_arenas * SL_ARENA_STRIDE]
+    float* __restrict__ out,                       // [n_arenas * 6 * SL_OUT]
+    float* __restrict__ counters                   // [n_arenas * SL_NCNT] (accumulated)
+) {
+    int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= n_arenas) return;
+    double* st = state + (size_t)a * SL_ARENA_STRIDE;
+    float* o = out + (size_t)a * MAX_CARS * SL_OUT;
+    float* cn = counters + (size_t)a * SL_NCNT;
+    for (int k = 0; k < MAX_CARS * SL_OUT; ++k) o[k] = 0.0f;
+
+    SlCtx c;
+    c.n_active = 0;
+    int learner[MAX_CARS];
+    for (int s = 0; s < MAX_CARS; ++s) {
+        int cidx = a * MAX_CARS + s;
+        unsigned int fl = car_flags[cidx];
+        SlCar& k = c.cars[s];
+        k.active = (fl & CF_ACTIVE) != 0u;
+        k.demoed = (fl & CF_IS_DEMOLISHED) != 0u;
+        k.on_ground = (fl & CF_ON_GROUND) != 0u;
+        k.touched = car_events[cidx * CE_STRIDE + CE_TOUCH_CNT] > 0.5f;
+        k.pos = d3(car_pos[cidx*3+0], car_pos[cidx*3+1], car_pos[cidx*3+2]);
+        k.vel = d3(car_vel[cidx*3+0], car_vel[cidx*3+1], car_vel[cidx*3+2]);
+        k.fwd = d3(car_rot[cidx*9+0], car_rot[cidx*9+1], car_rot[cidx*9+2]);
+        k.boost = (double)car_scalars[cidx * CS_STRIDE + CS_BOOST];
+        if (k.active) c.n_active++;
+        learner[s] = learner_mask[cidx] != 0u;
+    }
+    c.bp = d3(ball_pos[a*3+0], ball_pos[a*3+1], ball_pos[a*3+2]);
+    c.bv = d3(ball_vel[a*3+0], ball_vel[a*3+1], ball_vel[a*3+2]);
+    c.pbv = d3(prev_ball_pv[a*6+3], prev_ball_pv[a*6+4], prev_ball_pv[a*6+5]);
+    c.last_touch = ball_last_touch_car[a];
+    int goal_ev = step_goal_event[a];
+    int reset = (kickoff_idx[a] != prev_kick[a] || goal_ev != 0 || match_done[a] != 0u) ? 1 : 0;
+    c.tick = (int)st[0] + tick_skip;
+    st[0] = (double)c.tick;
+
+    if (reset) {
+        if (goal_ev != 0) {
+            // Last toucher at the goal (the simulator already teleported to the next kickoff).
+            int lt = c.last_touch;
+            if (lt < 0) {
+                int scorer_orange = goal_ev < 0 ? 1 : 0;
+                int n = 0, first = -1, first_sc = -1;
+                for (int s = 0; s < MAX_CARS; ++s) {
+                    if (c.cars[s].active && c.cars[s].touched) {
+                        n++;
+                        if (first < 0) first = s;
+                        if (first_sc < 0 && ((s >= 3) ? 1 : 0) == scorer_orange) first_sc = s;
+                    }
+                }
+                lt = (n == 1) ? first : ((n > 1) ? (first_sc >= 0 ? first_sc : first) : prev_touch_car[a]);
+            }
+            for (int p = 0; p < MAX_CARS; ++p) {
+                if (!c.cars[p].active || c.cars[p].demoed) continue;
+                double* at = sl_car(st, p) + SL_DT;
+                if ((int)at[0] == SL_PH_WAIT || c.tick - (int)at[1] > 430) continue;
+                int correct = ((goal_ev > 0) ? 1 : 0) != ((p >= 3) ? 1 : 0);
+                if ((int)at[0] == SL_PH_SECOND && correct && lt == p) {
+                    double r = slc(4.0 * (1.0 + at[14]), -0.2, 8.0);
+                    o[p * SL_OUT + 3 * 2 + 1] = (float)r;
+                    if (learner[p]) { cn[6] += 1.0f; cn[10 + 3] += (float)r; }
+                }
+            }
+        }
+        sl_zero(st, SL_ARENA_STRIDE);
+        return;
+    }
+
+    double cnt[10];
+    for (int k = 0; k < 10; ++k) cnt[k] = 0.0;
+    for (int p = 0; p < MAX_CARS; ++p) {
+        if (!c.cars[p].active) continue;
+        double r = sl_pass_incentive(c, p);
+        sl_emit(o, cn, cnt, learner[p], p, 0, r, r, -0.65, 1.75);
+    }
+    for (int s = 0; s < MAX_CARS; ++s) {
+        double* bk = sl_car(st, s);
+        if (bk[0] > 0.5 && c.tick - (int)bk[3] > 220) sl_zero(bk, 8);
+    }
+    for (int p = 0; p < MAX_CARS; ++p) {
+        if (!c.cars[p].active) continue;
+        double d; double t = sl_passing(c, st, p, cnt, d);
+        sl_emit(o, cn, cnt, learner[p], p, 1, d, t, -0.75, 4.25);
+    }
+    for (int p = 0; p < MAX_CARS; ++p) {
+        if (!c.cars[p].active) continue;
+        double d; double t = sl_initiate(c, st, p, cnt, d);
+        sl_emit(o, cn, cnt, learner[p], p, 2, d, t, -0.25, 5.0);
+    }
+    for (int p = 0; p < MAX_CARS; ++p) {
+        if (!c.cars[p].active) continue;
+        double d; double t = sl_double_tap(c, st, p, cnt, d);
+        sl_emit(o, cn, cnt, learner[p], p, 3, d, t, -0.2, 8.0);
+    }
+    for (int p = 0; p < MAX_CARS; ++p) {
+        if (!c.cars[p].active) continue;
+        double d; double t = sl_aerial(c, st, p, cnt, d);
+        sl_emit(o, cn, cnt, learner[p], p, 4, d, t, -0.15, 7.5);
+    }
+}
+
+// Add the weighted exact-Slater terms to the per-agent rewards (after ro_compute_step_rewards_wm).
+// Stage fade (Axiom A5): S2/S3 (stage 4) dense+event x1.0; S4 (stage 5) event-only x0.25;
+// every other stage and every T4 trap audit: 0.
+extern "C" __global__ void ro_apply_slater_rewards(
+    int n_agents,
+    const int* __restrict__ agent_car_indices,
+    int stage_id,
+    int trap_mode,
+    float w_pi, float w_sp, float w_mi, float w_dt, float w_ae,
+    const float* __restrict__ slater_out,
+    float* __restrict__ out_rew_h,
+    float* __restrict__ out_rew_g
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_agents || trap_mode != 0) return;
+    float ds, es;
+    if (stage_id == 4) { ds = 1.0f; es = 1.0f; }
+    else if (stage_id == 5) { ds = 0.0f; es = 0.25f; }
+    else return;
+    const float* so = slater_out + (size_t)agent_car_indices[i] * SL_OUT;
+    float r = w_pi * (ds * so[0] + es * so[1])
+            + w_sp * (ds * so[2] + es * so[3])
+            + w_mi * (ds * so[4] + es * so[5])
+            + w_dt * (ds * so[6] + es * so[7])
+            + w_ae * (ds * so[8] + es * so[9]);
+    if (!isfinite(r)) return;
+    out_rew_h[i] += r;
+    out_rew_g[i] += r;
 }

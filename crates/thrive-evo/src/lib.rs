@@ -11,6 +11,7 @@ pub mod gpu_rollout;
 pub mod league;
 pub mod rewards;
 pub mod s0_boot;
+pub mod slater;
 pub mod trainer;
 
 pub use genome::{
@@ -42,6 +43,7 @@ pub use s0_boot::{
     S0BootConfig, S0BootReport, S0Sample, build_world_model_target, encode_target_actor_17,
     eval_brain_vs_supersonic, harvest_s0_corpus_dataset, run_s0_offline_boot,
 };
+pub use slater::{RewardSet, SlaterWeights};
 pub use trainer::{
     CtPpoUpdateReport, EpisodeRollout, EvoPopulation, MindMember, RHO_HABIT_DISCOUNT,
     RHO_SOVEREIGN_DISCOUNT, RolloutStep, ct_ppo_reppo_update, rollout_episode_with_brain,

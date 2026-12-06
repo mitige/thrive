@@ -72,6 +72,14 @@ pub struct GpuRlWorkspace {
     /// league exploiters, overflow self-play). Each slice owns its recurrent state across ticks;
     /// a shared `brain_in_o.z_prev` would let >=2 non-fused slices corrupt each other's state.
     pub(super) slice_z_prev: Vec<CudaSlice<f32>>,
+    /// Exact-Slater per-arena state machines + shared receiver pass book (`slater.rs` layout).
+    pub(super) slater_state: CudaSlice<f64>,
+    /// Per-car `[dense, event] x 5 classes` of the current step.
+    pub(super) slater_out: CudaSlice<f32>,
+    /// Per-arena event counters / reward sums, accumulated over one rollout (learner cars only).
+    pub(super) slater_cnt: CudaSlice<f32>,
+    /// `1` for every learner-controlled car slot (`blue_cars_h`), `0` otherwise.
+    pub(super) learner_mask: CudaSlice<u32>,
 }
 
 impl GpuRlWorkspace {
@@ -197,6 +205,20 @@ impl GpuRlWorkspace {
         let step_wm_tgt = env.alloc_f32(b_agents * WORLD_PRED_DIM)?;
         let step_beh_cls = env.alloc_u32(b_agents)?;
         let perm = (0..buf.total_transitions() as i32).collect();
+        let slater_state = env
+            .stream
+            .alloc_zeros::<f64>(n_arenas * crate::slater::SLATER_ARENA_STRIDE)?;
+        let slater_out = env
+            .stream
+            .alloc_zeros::<f32>(n_arenas * MAX_CARS_PER_ARENA * crate::slater::SLATER_OUT_PER_CAR)?;
+        let slater_cnt = env
+            .stream
+            .alloc_zeros::<f32>(n_arenas * crate::slater::SLATER_N_COUNTERS)?;
+        let mut learner_mask_h = vec![0u32; n_arenas * MAX_CARS_PER_ARENA];
+        for &c in &blue_cars_h {
+            learner_mask_h[c as usize] = 1;
+        }
+        let learner_mask = env.stream.clone_htod(&learner_mask_h)?;
 
         Ok(Self {
             env,
@@ -247,6 +269,10 @@ impl GpuRlWorkspace {
             step_beh_cls,
             perm,
             slice_z_prev: Vec::new(),
+            slater_state,
+            slater_out,
+            slater_cnt,
+            learner_mask,
         })
     }
 
@@ -286,6 +312,9 @@ impl GpuRlWorkspace {
         for z in &mut self.slice_z_prev {
             self.env.stream.memset_zeros(z)?;
         }
+        // Fresh episodes: every Slater book/attempt/aerial state machine starts empty (GigaLearn `Reset`).
+        self.env.stream.memset_zeros(&mut self.slater_state)?;
+        self.env.stream.memset_zeros(&mut self.slater_cnt)?;
         self.env
             .stream
             .memcpy_htod(&vec![0.5_f32; self.b_agents() * ACTOR_CONT], &mut self.prev_mu_b)?;

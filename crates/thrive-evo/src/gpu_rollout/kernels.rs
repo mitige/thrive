@@ -6,6 +6,26 @@ use thrive_cuda::CudaEnv;
 
 pub const GPU_ROLLOUT_CU: &str = include_str!("../kernels/gpu_rollout.cu");
 
+/// Read-only device inputs of `ro_slater_step` (post-step arena state + pre-step snapshot).
+pub struct SlaterKernelInputs<'a> {
+    pub prev_kick: &'a CudaSlice<u32>,
+    pub kickoff_idx: &'a CudaSlice<u32>,
+    pub match_done: &'a CudaSlice<u32>,
+    pub step_goal_event: &'a CudaSlice<i32>,
+    pub prev_touch_car: &'a CudaSlice<i32>,
+    pub ball_last_touch_car: &'a CudaSlice<i32>,
+    pub prev_ball_pv: &'a CudaSlice<f32>,
+    pub ball_pos: &'a CudaSlice<f32>,
+    pub ball_vel: &'a CudaSlice<f32>,
+    pub car_pos: &'a CudaSlice<f32>,
+    pub car_vel: &'a CudaSlice<f32>,
+    pub car_rot: &'a CudaSlice<f32>,
+    pub car_scalars: &'a CudaSlice<f32>,
+    pub car_flags: &'a CudaSlice<u32>,
+    pub car_events: &'a CudaSlice<f32>,
+    pub learner_mask: &'a CudaSlice<u32>,
+}
+
 /// Compiled GPU kernels for rollout storage, rewards, world-model targets, and S0/PPO math.
 pub struct GpuRolloutOps {
     pub(super) fn_snapshot_prev: CudaFunction,
@@ -31,6 +51,8 @@ pub struct GpuRolloutOps {
     pub(super) fn_actor_reg_tether: CudaFunction,
     pub(super) fn_pack_ks_teacher: CudaFunction,
     pub(super) fn_gather_ks_mb: CudaFunction,
+    pub(super) fn_slater_step: CudaFunction,
+    pub(super) fn_apply_slater: CudaFunction,
 }
 
 impl GpuRolloutOps {
@@ -60,6 +82,8 @@ impl GpuRolloutOps {
             fn_actor_reg_tether: m.load_function("ro_actor_reg_and_tether")?,
             fn_pack_ks_teacher: m.load_function("ro_pack_ks_teacher_step")?,
             fn_gather_ks_mb: m.load_function("ro_gather_ks_minibatch")?,
+            fn_slater_step: m.load_function("ro_slater_step")?,
+            fn_apply_slater: m.load_function("ro_apply_slater_rewards")?,
         })
     }
 
@@ -99,6 +123,93 @@ impl GpuRolloutOps {
                 .arg(&grad_scale_h)
                 .arg(d_actor_g)
                 .arg(d_actor_h)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// One exact-Slater step for every arena (`ro_slater_step`, one thread per arena).
+    #[allow(clippy::too_many_arguments)]
+    pub fn slater_step(
+        &self,
+        env: &CudaEnv,
+        n_arenas: usize,
+        tick_skip: i32,
+        inp: &SlaterKernelInputs<'_>,
+        state: &mut CudaSlice<f64>,
+        out: &mut CudaSlice<f32>,
+        counters: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let na = n_arenas as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (n_arenas.div_ceil(64) as u32, 1, 1),
+            block_dim: (64, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_slater_step)
+                .arg(&na)
+                .arg(&tick_skip)
+                .arg(inp.prev_kick)
+                .arg(inp.kickoff_idx)
+                .arg(inp.match_done)
+                .arg(inp.step_goal_event)
+                .arg(inp.prev_touch_car)
+                .arg(inp.ball_last_touch_car)
+                .arg(inp.prev_ball_pv)
+                .arg(inp.ball_pos)
+                .arg(inp.ball_vel)
+                .arg(inp.car_pos)
+                .arg(inp.car_vel)
+                .arg(inp.car_rot)
+                .arg(inp.car_scalars)
+                .arg(inp.car_flags)
+                .arg(inp.car_events)
+                .arg(inp.learner_mask)
+                .arg(state)
+                .arg(out)
+                .arg(counters)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Adds the stage-faded, weighted exact-Slater terms to `rew_h` / `rew_g` (`ro_apply_slater_rewards`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_slater_rewards(
+        &self,
+        env: &CudaEnv,
+        agent_car_indices: &CudaSlice<i32>,
+        b: usize,
+        stage_id: i32,
+        trap_mode: i32,
+        w: [f32; crate::slater::SLATER_N_CLASSES],
+        slater_out: &CudaSlice<f32>,
+        rew_h: &mut CudaSlice<f32>,
+        rew_g: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_apply_slater)
+                .arg(&bi)
+                .arg(agent_car_indices)
+                .arg(&stage_id)
+                .arg(&trap_mode)
+                .arg(&w[0])
+                .arg(&w[1])
+                .arg(&w[2])
+                .arg(&w[3])
+                .arg(&w[4])
+                .arg(slater_out)
+                .arg(rew_h)
+                .arg(rew_g)
                 .launch(cfg)?;
         }
         Ok(())

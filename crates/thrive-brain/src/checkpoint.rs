@@ -186,7 +186,7 @@ impl CheckpointRing {
         })
     }
 
-    /// Enforce disk cap by deleting oldest `.thrv` rolling checkpoints (never deleting `pinned_` stage gates!).
+    /// Enforce disk cap by deleting oldest `.thrv` rolling checkpoints (never `stage_*` gates or `anchor_*` lineage heads).
     pub fn prune_if_needed(&self) -> Result<u64> {
         let mut entries: Vec<(PathBuf, u64, std::time::SystemTime, bool)> = Vec::new();
         let mut total = 0u64;
@@ -202,7 +202,8 @@ impl CheckpointRing {
             let pinned = path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .map(|s| s.starts_with("stage_"))
+                // `stage_*` gates and `anchor_*` lineage heads (named by the operator) are never pruned.
+                .map(|s| s.starts_with("stage_") || s.starts_with("anchor_"))
                 .unwrap_or(false);
             total += len;
             entries.push((path, len, mtime, pinned));

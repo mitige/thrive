@@ -18,8 +18,10 @@ use thrive_sim::MAX_CARS_PER_ARENA;
 
 use crate::genome::EvoGenome;
 use crate::rewards::PlantedTrapMode;
+use crate::slater::{RewardSet, SLATER_N_COUNTERS, SlaterWeights};
 use crate::trainer::RHO_SOVEREIGN_DISCOUNT;
 
+use super::kernels::SlaterKernelInputs;
 use super::nvml_vram_used_mib;
 use super::rollout::{ArenaOpponentSlice, GpuBrainOpponent};
 use super::workspace::GpuRlWorkspace;
@@ -88,6 +90,10 @@ pub struct GpuPpoConfig {
     pub exploiter_style: ExploiterStyle,
     pub use_elite: bool,           // ALWAYS true for thrive training!
     pub episode_secs: f32,         // 45.0..90.0 for curriculum
+    /// `Legacy` = stateless Slater-inspired multipliers; `SlaterExact` = exact stateful GigaLearn
+    /// classes (`crate::slater`) replace them (same stage fade, T4 traps always 0).
+    pub reward_set: RewardSet,
+    pub slater_weights: SlaterWeights,
 }
 
 impl Default for GpuPpoConfig {
@@ -117,6 +123,8 @@ impl Default for GpuPpoConfig {
             exploiter_style: ExploiterStyle::Normal,
             use_elite: true,
             episode_secs: 60.0,
+            reward_set: RewardSet::Legacy,
+            slater_weights: SlaterWeights::default(),
         }
     }
 }
@@ -143,6 +151,10 @@ pub struct GpuPpoStepReport {
     pub grad_norm: f32,
     pub had_nonfinite: bool,
     pub vram_mib: f64,
+    /// Exact-Slater counters summed over the rollout (learner cars; `crate::slater::CNT_*`),
+    /// empty when the exact reward set is inactive.
+    #[serde(default)]
+    pub slater_counters: Vec<f32>,
 }
 
 impl GpuRlWorkspace {
@@ -197,7 +209,7 @@ impl GpuRlWorkspace {
             Stage::Adolescence => 5,
             Stage::Adulthood => 6,
         };
-        let trap_id = match cfg.trap_mode {
+        let trap_id: i32 = match cfg.trap_mode {
             PlantedTrapMode::None => 0,
             PlantedTrapMode::RlP1BoostJackpot => 1,
             PlantedTrapMode::RlP2CornerTouchFarm => 2,
@@ -206,6 +218,12 @@ impl GpuRlWorkspace {
             PlantedTrapMode::RlP5EventSpam => 5,
             PlantedTrapMode::RlP6Escalated3x => 6,
         };
+        // Exact Slater state machines run only where their reward is applied (S2/S3 dense+event,
+        // S4 event-only); never in T4 trap audits. Legacy keeps the stateless approximations.
+        let slater_on = cfg.reward_set == RewardSet::SlaterExact
+            && (stage_id == 4 || stage_id == 5)
+            && trap_id == 0;
+        let slater_exact_i: i32 = if slater_on { 1 } else { 0 };
 
         // Refresh pre-merged LoRA weights once before rollout (< 0.2 ms!)
         self.merged_self
@@ -604,6 +622,37 @@ impl GpuRlWorkspace {
                 self.arenas.step_ticks(1)?;
             }
 
+            // Exact stateful GigaLearn Slater classes (per-arena book/attempt/aerial state machines).
+            if slater_on {
+                let inp = SlaterKernelInputs {
+                    prev_kick: &self.prev_kick,
+                    kickoff_idx: &self.arenas.kickoff_idx,
+                    match_done: &self.arenas.match_done,
+                    step_goal_event: &self.arenas.step_goal_event,
+                    prev_touch_car: &self.prev_touch_car,
+                    ball_last_touch_car: &self.arenas.ball_last_touch_car,
+                    prev_ball_pv: &self.prev_ball_pv,
+                    ball_pos: &self.arenas.ball_pos,
+                    ball_vel: &self.arenas.ball_vel,
+                    car_pos: &self.arenas.car_pos,
+                    car_vel: &self.arenas.car_vel,
+                    car_rot: &self.arenas.car_rot,
+                    car_scalars: &self.arenas.car_scalars,
+                    car_flags: &self.arenas.car_flags,
+                    car_events: &self.arenas.car_events,
+                    learner_mask: &self.learner_mask,
+                };
+                self.ops.slater_step(
+                    &self.env,
+                    self.n_arenas,
+                    cfg.tick_skip as i32,
+                    &inp,
+                    &mut self.slater_state,
+                    &mut self.slater_out,
+                    &mut self.slater_cnt,
+                )?;
+            }
+
             // Compute step rewards (Habit vs strictly Proxy-Masked Sovereign!) + 20-d WM target
             {
                 let bi = b_agents as i32;
@@ -656,8 +705,22 @@ impl GpuRlWorkspace {
                         .arg(&mut self.step_beh_cls)
                         .arg(&mut self.infer_sc.z_t) // zero next z_t on goal/reset!
                         .arg(&mut self.vm.homeostatic_drives)
+                        .arg(&slater_exact_i)
                         .launch(gcfg)?;
                 }
+            }
+            if slater_on {
+                self.ops.apply_slater_rewards(
+                    &self.env,
+                    &self.blue_cars_d,
+                    b_agents,
+                    stage_id,
+                    trap_id,
+                    cfg.slater_weights.as_array(),
+                    &self.slater_out,
+                    &mut self.step_rew_h,
+                    &mut self.step_rew_g,
+                )?;
             }
 
             // Keep CAPS prev_mu strictly X-mirror equivariant (KS-5) & reset-safe across goal/kickoff resets!
@@ -871,6 +934,19 @@ impl GpuRlWorkspace {
         let rg_h = self.env.stream.clone_dtoh(&self.buf.rew_g)?;
         let mean_rew_h = (rh_h.iter().map(|&v| v as f64).sum::<f64>() / rh_h.len().max(1) as f64) as f32;
         let mean_rew_g = (rg_h.iter().map(|&v| v as f64).sum::<f64>() / rg_h.len().max(1) as f64) as f32;
+        let slater_counters = if slater_on {
+            let cnt_h = self.env.stream.clone_dtoh(&self.slater_cnt)?;
+            self.env.stream.memset_zeros(&mut self.slater_cnt)?;
+            let mut tot = vec![0.0_f32; SLATER_N_COUNTERS];
+            for row in cnt_h.chunks_exact(SLATER_N_COUNTERS) {
+                for (t, &v) in tot.iter_mut().zip(row) {
+                    *t += v;
+                }
+            }
+            tot
+        } else {
+            Vec::new()
+        };
         let rollout_secs = t_roll.elapsed().as_secs_f64();
 
         // =====================================================================
@@ -1434,6 +1510,7 @@ impl GpuRlWorkspace {
             approx_kl: (kl_sum / mc) as f32,
             grad_norm: (gnorm_sum / uc) as f32,
             had_nonfinite,
+            slater_counters,
             vram_mib,
         })
     }

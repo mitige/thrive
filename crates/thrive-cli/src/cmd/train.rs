@@ -21,7 +21,7 @@ use thrive_cuda::{CudaEnv, ProvenanceLedger, ProvenanceSpan};
 use thrive_dusk::{DuskConfig, DuskReplaySample, DuskSession};
 use thrive_evo::{
     ArenaOpponentSlice, EvoGenome, ExploiterStyle, GpuBrainOpponent, GpuPpoConfig, GpuRlWorkspace,
-    PlantedTrapMode, gpu_eggroll_es_burst, gpu_eval_brain_vs_opponent,
+    PlantedTrapMode, RewardSet, SlaterWeights, gpu_eggroll_es_burst, gpu_eval_brain_vs_opponent,
 };
 use thrive_kernels::KernelBank;
 use thrive_math::{BioPriors, SplitMix64};
@@ -62,6 +62,8 @@ pub struct GpuTrainArgs {
     pub pbt_pop: usize,
     pub out_ckpt: PathBuf,
     pub seed: u64,
+    /// `legacy` (stateless Slater-inspired multipliers) or `slater-exact` (stateful GigaLearn classes).
+    pub reward_set: RewardSet,
 }
 
 /// Typed `gpu-train` hyperparameter file, loaded with `--config <file.json>`.
@@ -98,6 +100,7 @@ pub struct GpuTrainConfig {
     pub train_exploiters: Option<bool>,
     pub pbt_pop: Option<usize>,
     pub seed: Option<u64>,
+    pub reward_set: Option<RewardSet>,
 }
 
 impl GpuTrainConfig {
@@ -133,7 +136,7 @@ impl GpuTrainConfig {
             ordinal, iterations, n_arenas, rollout_steps, ppo_epochs, minibatch_size, lr,
             ent_coef, caps_t_coef, bc_prior_start, ks_teacher_start, critic_warmup_iters, k_rollout, k_train,
             es_every, es_perturb, dusk_every, eval_every, eval_games, eval_secs,
-            train_exploiters, pbt_pop, seed,
+            train_exploiters, pbt_pop, seed, reward_set,
         );
         applied
     }
@@ -209,6 +212,15 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         args.resume.display(),
         &parent_sha[..16],
         parent_meta.total_events
+    );
+    println!(
+        "  [Reward set] {} (S2/S3 dense+event x1.0, S4 event-only x0.25, S5/T4 0){}",
+        args.reward_set.label(),
+        if args.reward_set == RewardSet::SlaterExact {
+            format!(" weights={:?}", SlaterWeights::default())
+        } else {
+            String::new()
+        }
     );
 
     let stage = parse_stage_enum(&args.stage_tag);
@@ -611,6 +623,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 stage,
                 exploiter_style: style,
                 use_elite: true,
+                reward_set: args.reward_set,
                 ..Default::default()
             };
             let erep = ws.collect_and_update(
@@ -726,6 +739,8 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             exploiter_style: ExploiterStyle::Normal,
             use_elite: true,
             episode_secs: stage_episode_secs,
+            reward_set: args.reward_set,
+            slater_weights: SlaterWeights::default(),
         };
 
         let anchor_ref = bc_anchor_pair.as_ref().map(|(s, m)| (s, m));
@@ -795,6 +810,17 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             );
             println!("{line}");
             log.log_line(&line);
+            if rep.slater_counters.len() >= 15 {
+                let c = &rep.slater_counters;
+                let per_k = 1000.0 / (rep.transitions.max(1) as f32);
+                let sl = format!(
+                    "    [Slater] pass reg/recv={:.0}/{:.0} | dtap start/setup/bb/2nd/goal={:.0}/{:.0}/{:.0}/{:.0}/{:.0} | aerial commit/touch/shot={:.0}/{:.0}/{:.0} | raw r/1k-trans PI={:.1} SP={:.1} MI={:.1} DT={:.1} AE={:.1}",
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9],
+                    c[10] * per_k, c[11] * per_k, c[12] * per_k, c[13] * per_k, c[14] * per_k
+                );
+                println!("{sl}");
+                log.log_line(&sl);
+            }
         }
 
         // Periodic GPU EGGROLL / LOO-ROLL low-rank ES burst with strict competitive trust-region acceptance gate!
@@ -1457,6 +1483,7 @@ mod tests {
             pbt_pop: 0,
             out_ckpt: PathBuf::from("out.thrv"),
             seed: 0x517A_2026,
+            reward_set: thrive_evo::RewardSet::Legacy,
         }
     }
 

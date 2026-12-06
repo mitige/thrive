@@ -22,12 +22,14 @@ mod kernels;
 mod ppo;
 mod rollout;
 mod s0;
+#[cfg(test)]
+mod slater_parity;
 mod workspace;
 
 pub use eval::{
     GpuBrainEvalReport, GpuKinematicSummary, gpu_eggroll_es_burst, gpu_eval_brain_vs_opponent,
 };
-pub use kernels::{GPU_ROLLOUT_CU, GpuRolloutOps};
+pub use kernels::{GPU_ROLLOUT_CU, GpuRolloutOps, SlaterKernelInputs};
 pub use ppo::{ExploiterStyle, GpuPpoConfig, GpuPpoStepReport};
 pub use rollout::{
     ArenaOpponentSlice, GpuBrainOpponent, GpuRolloutBuffer, collect_team_car_indices,

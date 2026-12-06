@@ -178,6 +178,11 @@ enum Command {
         out_ckpt: PathBuf,
         #[arg(long, default_value_t = 0x517A_2026)]
         seed: u64,
+        /// Reward set for S2-S4 shaping: `slater` = exact stateful GigaLearn Slater/Naga classes
+        /// (PassIncentiveNaga, SlaterPassing, MixedinitiateNaga, Mixeddoubletaprewardnaga,
+        /// SlaterspeedAerial); `legacy` = the previous stateless Slater-inspired multipliers.
+        #[arg(long, default_value = "slater")]
+        reward_set: String,
         /// JSON hyperparameter file; CLI flags override it
         #[arg(long)]
         config: Option<PathBuf>,
@@ -385,8 +390,12 @@ fn main() -> Result<()> {
             pbt_pop,
             out_ckpt,
             seed,
+            reward_set,
             config,
         } => {
+            let reward_set = thrive_evo::RewardSet::parse(&reward_set).ok_or_else(|| {
+                anyhow::anyhow!("--reward-set must be `slater` or `legacy`, got `{reward_set}`")
+            })?;
             let mut args = cmd::train::GpuTrainArgs {
                 ordinal,
                 resume,
@@ -415,6 +424,7 @@ fn main() -> Result<()> {
                 pbt_pop,
                 out_ckpt,
                 seed,
+                reward_set,
             };
             if let Some(path) = config {
                 let sub = matches

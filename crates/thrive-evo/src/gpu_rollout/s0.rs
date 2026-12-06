@@ -33,6 +33,9 @@ use super::rollout::{
     curriculum_mix_team_sizes,
 };
 
+/// S0 distillation keeps the legacy reward kernel path (no exact-Slater state is maintained here).
+const SLATER_EXACT_OFF: i32 = 0;
+
 // =========================================================================
 // Stage S0: GPU-Resident High-SSL Distillation & World-Model Lock (Gate G1)
 // =========================================================================
@@ -617,6 +620,7 @@ pub fn gpu_run_s0_distillation(
                         .arg(&mut step_beh_cls)
                         .arg(&mut infer_sc.z_t)
                         .arg(&mut vm.homeostatic_drives)
+                        .arg(&SLATER_EXACT_OFF)
                         .launch(gcfg)?;
                 }
             }
@@ -1291,6 +1295,7 @@ pub fn gpu_run_s0_distillation(
                     .arg(&mut step_beh_cls)
                     .arg(&mut infer_sc.z_t)
                     .arg(&mut vm.homeostatic_drives)
+                    .arg(&SLATER_EXACT_OFF)
                     .launch(gcfg)?;
             }
         }
@@ -1642,7 +1647,7 @@ pub fn gpu_audit_g1_checkpoint(
                     .arg(&arenas.car_rot).arg(&arenas.car_scalars).arg(&arenas.car_flags).arg(&arenas.car_events)
                     .arg(&dummy_cont_u01).arg(&dummy_bin_taken).arg(&mut step_rew_h).arg(&mut step_rew_g)
                     .arg(&mut step_done).arg(&mut step_wm_mask).arg(&mut step_act_dt).arg(&mut step_wm_tgt)
-                    .arg(&mut step_beh_cls).arg(&mut infer_sc.z_t).arg(&mut vm.homeostatic_drives).launch(gcfg)?;
+                    .arg(&mut step_beh_cls).arg(&mut infer_sc.z_t).arg(&mut vm.homeostatic_drives).arg(&SLATER_EXACT_OFF).launch(gcfg)?;
             }
         }
         env.stream.memcpy_dtod(&infer_sc.z_t.slice(0..b_agents * D_MODEL), &mut brain_in.z_prev)?;
