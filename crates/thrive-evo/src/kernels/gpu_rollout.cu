@@ -367,6 +367,10 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     float hit_sc = clampf(ce[CE_MAX_HIT_SPD] / 1500.0f, 0.25f, 1.5f);
                     ev_r += 0.20f * hit_sc * gm_acc;
                 }
+                // Aerial elevation touch credit (encourages real low/mid/high aerial strikes without rewarding own-goals)
+                if (!on_gnd && cbz > 200.0f && dv_goal >= -0.05f) {
+                    ev_r += 0.30f * clampf((cbz - 200.0f) / 1000.0f, 0.25f, 1.0f);
+                }
                 // Genuine goal-line save / defensive clear against incoming shot on own net
                 if ((cby * sign) < -2800.0f && (pbvy * sign) < -650.0f && (cbvy * sign) > 250.0f) {
                     ev_r += 1.00f;
@@ -375,7 +379,7 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
             }
 
             // SlaterspeedAerial-inspired DENSE approach/climb guidance (stateless, X-mirror invariant).
-            if (cbz > 900.0f && ((cbvy * sign) > 400.0f || (cby * sign) > 0.0f)) {
+            if (cbz > 420.0f && ((cbvy * sign) > 250.0f || (cby * sign) > -1200.0f)) {
                 float tbx = cbx - cpx, tby = cby - cpy, tbz = cbz - cpz;
                 float tbd = sqrtf(tbx*tbx + tby*tby + tbz*tbz);
                 if (tbd > 1.0f && tbd < 5200.0f) {
@@ -384,7 +388,7 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     float fx = car_rot[cidx*9+0], fy = car_rot[cidx*9+1], fz = car_rot[cidx*9+2];
                     float face_ball = fx*tbx*inv_d + fy*tby*inv_d + fz*tbz*inv_d;
                     float dist_fit = 1.0f - clampf(tbd / 5200.0f, 0.0f, 1.0f);
-                    if (!on_gnd) {
+                    if (!on_gnd && cbz > 900.0f) {
                         // Replaced by the exact SlaterspeedAerial commit/climb terms when slater_exact.
                         if (!slater_exact) {
                             float climb = clampf((cvz - 200.0f) / 1300.0f, 0.0f, 1.0f);
@@ -393,15 +397,15 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                                            + 0.25f*fmaxf(face_ball, 0.0f)*dist_fit;
                             canon_r += slater_w * 0.05f * approach;
                         }
-                    } else if (tbd < 2600.0f && face_ball > 0.45f && v_to_ball > 0.25f) {
+                    } else if (on_gnd && cbz > 900.0f && tbd < 2600.0f && face_ball > 0.45f && v_to_ball > 0.25f) {
                         // Gentle ground-commit nudge toward a reachable high ball (encourages takeoff).
                         if (!slater_exact) canon_r += slater_w * 0.015f * dist_fit;
                     }
-                    // Takeoff bridge: gate on PRE-STEP prev_on_gnd (not post-step on_gnd, since jumping
-                    // lifts the car airborne during the 8-tick decision interval!).
-                    if (prev_on_gnd && !prev_demo && tbd < 2600.0f && face_ball > 0.45f && v_to_ball > 0.25f
+                    // Takeoff bridge (lowered to 420 uu reachable low/mid aerials): gated on PRE-STEP
+                    // prev_on_gnd since jumping clears CF_ON_GROUND during the 8-tick interval.
+                    if (prev_on_gnd && !prev_demo && tbd < 2800.0f && face_ball > 0.45f && v_to_ball > 0.25f
                         && bin_taken[i * ACTOR_BIN + 0] > 0.5f) {
-                        canon_r += slater_w * 0.06f * dist_fit;
+                        canon_r += slater_w * 0.08f * dist_fit;
                     }
                 }
             }
@@ -417,18 +421,61 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 float v_ball_goal = sign * 0.5f * (dot_og - dot_bg) / 2500.0f;
                 canon_r += 0.030f * clampf(v_ball_goal, -1.5f, 1.5f);
 
-                // 2. Pure 2nd-man anti-double-commit guard (zero positive farming terms!)
+                // 2. First-man closing speed & productive boost tempo (strictly is_first_man so 2nd man
+                //    never double-commits; fades to 0 in S4/S5 & T4!).
+                float v_to_b_now = 0.0f;
+                if (ball_d > 1.0f) {
+                    v_to_b_now = ((cbx - cpx)*cvx + (cby - cpy)*cvy + (cbz - cpz)*cvz) / (ball_d * 2300.0f);
+                }
+                if (is_first_man && ball_d > 220.0f) {
+                    canon_r += 0.012f * clampf(v_to_b_now, -0.4f, 1.0f);
+                    if ((cfl & (1u << 10)) != 0u && v_to_b_now > 0.55f && cspd < 2250.0f) {
+                        canon_r += 0.006f;
+                    }
+                }
+
+                // 3. Rising-edge movement flip / speedflip & clean wavedash recovery credit (breaks 1.7%
+                //    jump exploration deadlock without spam: only fires on the start tick of a flip!).
+                int prev_flipping = ((pcfl & (1u << 6)) != 0u) ? 1 : 0;
+                int curr_flipping = ((cfl & (1u << 6)) != 0u) ? 1 : 0;
+                if (curr_flipping && !prev_flipping && !prev_demo && cspd > 850.0f) {
+                    float ogx = -cpx, ogy = -sign * FIELD_HALF_L - cpy;
+                    float ogd = fmaxf(sqrtf(ogx*ogx + ogy*ogy), 1.0f);
+                    float v_def = (cvx * ogx + cvy * ogy) / (ogd * 2300.0f);
+                    if ((v_to_b_now > 0.35f && ball_d > 320.0f) || (v_def > 0.50f && (cby * sign) < (cpy * sign))) {
+                        canon_r += 0.08f;
+                    }
+                }
+                if (!prev_on_gnd && on_gnd && prev_flipping && !prev_demo && cspd > 1300.0f) {
+                    canon_r += 0.15f;
+                }
+
+                // 4. Anti-straight-line-handbrake drag guard (zero penalty on real powerslide turns,
+                //    recoveries, or wavedashes — only penalizes holding handbrake while driving straight!).
+                if (on_gnd && bin_taken[i * ACTOR_BIN + 2] > 0.5f && cspd > 400.0f) {
+                    float rx = car_rot[cidx*9+3], ry = car_rot[cidx*9+4], rz = car_rot[cidx*9+5];
+                    float lat_v = fabsf(cvx*rx + cvy*ry + cvz*rz);
+                    float pvx = prev_car_pvb[cidx*7+3], pvy = prev_car_pvb[cidx*7+4];
+                    float pxy = sqrtf(pvx*pvx + pvy*pvy);
+                    float cxy = sqrtf(cvx*cvx + cvy*cvy);
+                    float dir_cos = (pxy > 200.0f && cxy > 200.0f) ? ((pvx*cvx + pvy*cvy) / (pxy*cxy)) : 0.0f;
+                    if (lat_v < 150.0f && dir_cos > 0.985f) {
+                        canon_r -= 0.004f;
+                    }
+                }
+
+                // 5. Pure 2nd-man anti-double-commit guard (zero positive farming terms!)
                 if (!is_first_man && has_teammate && ball_d < 700.0f) {
                     canon_r -= 0.005f;
                 }
 
-                // 3. Gentle pickup-ONLY bounded boost-pad credit (0.08 -> nudges pad pickup along rotations
-                //    without EVER abandoning defense or farming pads, zero burn penalty!)
+                // 6. Gentle pickup-ONLY bounded boost-pad credit (0.06 -> nudges pad pickup along rotations
+                //    without abandoning defense or farming pads, zero burn penalty!)
                 float pre_boost = prev_car_pvb[cidx * 7 + 6];
                 float d_bpot = sqrtf(clampf(cboost / 100.0f, 0.0f, 1.0f))
                              - sqrtf(clampf(pre_boost / 100.0f, 0.0f, 1.0f));
                 if (d_bpot > 0.0f) {
-                    canon_r += 0.08f * d_bpot;
+                    canon_r += 0.06f * d_bpot;
                 }
             }
         }
@@ -1507,16 +1554,25 @@ extern "C" __global__ void ro_actor_reg_and_tether(
     }
 
     // Pure masked symmetric Shannon Bernoulli entropy floor on legal core motor buttons
-    // [jump, boost, handbrake], scaled strictly by ent_scale = clamp(ent_coef / 0.005, 0, 1):
+    // [jump, boost] (handbrake omitted so weak-advantage hb never drifts to 0.5!), plus a one-sided
+    // anti-dead-logit floor on active-camera buttons [ball_cam_toggle, look_back] only when z < -4.2
+    // (p < 1.5%, waking logits killed by prior -0.06 saccade penalty without forcing toggles above ~1.5%):
     if (conc_k > 0.0f && ent_scale > 0.0f) {
-        const double bk_tbl[3] = { 0.0025, 0.0010, 0.0001 };
+        const double bk_tbl[3] = { 0.0030, 0.0012, 0.0 };
         double es = (double)ent_scale;
         for (int j = 0; j < 3; ++j) {
-            if (bin_mask[b * ACTOR_BIN + j] == 0u) continue;
+            if (bk_tbl[j] <= 0.0 || bin_mask[b * ACTOR_BIN + j] == 0u) continue;
             double bk = bk_tbl[j] * es;
             double zg = (double)ag[12 + j];
             double pg = sigmoid_d(zg);
             dg[12 + j] += (float)((double)grad_scale_g * bk * zg * pg * (1.0 - pg));
+        }
+        for (int j = 3; j < 5; ++j) {
+            if (bin_mask[b * ACTOR_BIN + j] == 0u) continue;
+            double zg = (double)ag[12 + j];
+            if (zg < -4.2) {
+                dg[12 + j] += (float)((double)grad_scale_g * 0.008 * es * (zg + 4.2));
+            }
         }
     }
 }

@@ -948,7 +948,10 @@ pub struct SlaterWeights {
 
 impl Default for SlaterWeights {
     fn default() -> Self {
-        Self { pass_incentive: 0.015, passing: 0.12, initiate: 0.12, double_tap: 0.08, aerial: 0.05 }
+        // Balanced fading stage shaping relative to sparse +-10 goal reward:
+        // trims passive off-ball dense sum (~+0.012/step -> ~+0.0028/step, keeping +-10 goals ~10x dominant)
+        // while keeping all 5 exact GigaLearn Slater classes active and boosting SlaterspeedAerial 2.4x.
+        Self { pass_incentive: 0.003, passing: 0.05, initiate: 0.08, double_tap: 0.04, aerial: 0.12 }
     }
 }
 

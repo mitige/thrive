@@ -1,0 +1,3 @@
+arm	overrides	win_rate	W-D-L	ci95	goals	ckpt_sha256	finished
+dusk_off	dusk-every=0	29.7	38W-0D-90L	[22.5%,38.1%]	187:297	76e814f716fc34eb	2026-12-06T08:08:31+01:00
+small_lr	lr=0.00004 kl-lr-max=1.0	55.5	71W-0D-57L	[46.8%,63.8%]	250:211	333428308dff4179	2026-12-06T08:29:24+01:00
