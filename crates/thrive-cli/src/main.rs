@@ -183,6 +183,9 @@ enum Command {
         /// SlaterspeedAerial); `legacy` = the previous stateless Slater-inspired multipliers.
         #[arg(long, default_value = "slater")]
         reward_set: String,
+        /// Ceiling of the adaptive KL trust-region LR multiplier (previously hard-coded 2.5).
+        #[arg(long, default_value_t = 2.5)]
+        kl_lr_max: f32,
         /// JSON hyperparameter file; CLI flags override it
         #[arg(long)]
         config: Option<PathBuf>,
@@ -391,6 +394,7 @@ fn main() -> Result<()> {
             out_ckpt,
             seed,
             reward_set,
+            kl_lr_max,
             config,
         } => {
             let reward_set = thrive_evo::RewardSet::parse(&reward_set).ok_or_else(|| {
@@ -425,6 +429,7 @@ fn main() -> Result<()> {
                 out_ckpt,
                 seed,
                 reward_set,
+                kl_lr_max,
             };
             if let Some(path) = config {
                 let sub = matches

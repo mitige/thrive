@@ -64,6 +64,8 @@ pub struct GpuTrainArgs {
     pub seed: u64,
     /// `legacy` (stateless Slater-inspired multipliers) or `slater-exact` (stateful GigaLearn classes).
     pub reward_set: RewardSet,
+    /// Ceiling of the adaptive KL trust-region LR multiplier (floor 0.45, or this value if lower).
+    pub kl_lr_max: f32,
 }
 
 /// Typed `gpu-train` hyperparameter file, loaded with `--config <file.json>`.
@@ -101,6 +103,7 @@ pub struct GpuTrainConfig {
     pub pbt_pop: Option<usize>,
     pub seed: Option<u64>,
     pub reward_set: Option<RewardSet>,
+    pub kl_lr_max: Option<f32>,
 }
 
 impl GpuTrainConfig {
@@ -136,7 +139,7 @@ impl GpuTrainConfig {
             ordinal, iterations, n_arenas, rollout_steps, ppo_epochs, minibatch_size, lr,
             ent_coef, caps_t_coef, bc_prior_start, ks_teacher_start, critic_warmup_iters, k_rollout, k_train,
             es_every, es_perturb, dusk_every, eval_every, eval_games, eval_secs,
-            train_exploiters, pbt_pop, seed, reward_set,
+            train_exploiters, pbt_pop, seed, reward_set, kl_lr_max,
         );
         applied
     }
@@ -441,7 +444,9 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         ExploiterStyle::BackboardCeilingChaos,
     ];
 
-    let mut kl_lr_mult = 1.0_f32;
+    let kl_lr_hi = args.kl_lr_max.max(0.05);
+    let kl_lr_lo = 0.45_f32.min(kl_lr_hi);
+    let mut kl_lr_mult = 1.0_f32.min(kl_lr_hi);
     let mut iters_since_reset: usize = 0;
 
     for iter in 0..args.iterations {
@@ -769,9 +774,9 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         if !freeze_actors {
             iters_since_reset += 1;
             if rep.approx_kl > 0.018 || rep.clip_fraction > 0.22 {
-                kl_lr_mult = (kl_lr_mult * 0.90).clamp(0.45, 2.5);
+                kl_lr_mult = (kl_lr_mult * 0.90).clamp(kl_lr_lo, kl_lr_hi);
             } else if rep.approx_kl < 0.006 && rep.clip_fraction < 0.08 {
-                kl_lr_mult = (kl_lr_mult * 1.06).clamp(0.45, 2.5);
+                kl_lr_mult = (kl_lr_mult * 1.06).clamp(kl_lr_lo, kl_lr_hi);
             }
         }
 
@@ -1484,6 +1489,7 @@ mod tests {
             out_ckpt: PathBuf::from("out.thrv"),
             seed: 0x517A_2026,
             reward_set: thrive_evo::RewardSet::Legacy,
+            kl_lr_max: 2.5,
         }
     }
 
