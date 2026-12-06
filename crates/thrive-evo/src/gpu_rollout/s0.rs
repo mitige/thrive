@@ -319,7 +319,12 @@ fn train_and_audit_mirror_g1(
 
     let mut rng = SplitMix64::new(seed ^ 0x5E1F_4040);
     let mut order: Vec<usize> = (0..mirror_train.len()).collect();
-    for _pass in 0..40 {
+    let base_lr = mirror.lr;
+    const MIRROR_PASSES: usize = 60;
+    for pass in 0..MIRROR_PASSES {
+        let t = pass as f32 / (MIRROR_PASSES.saturating_sub(1).max(1)) as f32;
+        let cos_m = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+        mirror.lr = base_lr * (0.15 + 0.85 * cos_m);
         for i in (1..order.len()).rev() {
             let j = (rng.next_u64() as usize) % (i + 1);
             order.swap(i, j);
@@ -329,13 +334,15 @@ fn train_and_audit_mirror_g1(
             let _ = mirror.observe_and_update(inp, *cls, &inp.drives, *vp, *vc);
         }
     }
+    mirror.lr = base_lr;
     let m_ok = mirror_val
         .iter()
         .filter(|(inp, cls, _, _)| mirror.predict(inp).pred_class == *cls)
         .count();
     let mirror_heldout_acc = m_ok as f32 / mirror_val.len() as f32;
 
-    // KS-5 shuffled-label control directly on the actual collected arena-grouped dataset.
+    // KS-5 shuffled-label control directly on the actual collected arena-grouped dataset
+    // using the exact same cosine-annealed SGD schedule as the true-label mirror probe.
     const N_SHUF_TRIALS: usize = 5;
     let mut shuf_hits = 0usize;
     let mut shuf_total = 0usize;
@@ -354,8 +361,11 @@ fn train_and_audit_mirror_g1(
             let j = (s_rng.next_u64() as usize) % (i + 1);
             va_labels.swap(i, j);
         }
-        let mut shuf_mirror = NeuralSelfMirror::new(t_seed.wrapping_add(1), mirror.lr);
-        for _pass in 0..8 {
+        let mut shuf_mirror = NeuralSelfMirror::new(t_seed.wrapping_add(1), base_lr);
+        for pass in 0..16 {
+            let t = pass as f32 / 15.0;
+            let cos_m = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+            shuf_mirror.lr = base_lr * (0.15 + 0.85 * cos_m);
             for i in (1..order.len()).rev() {
                 let j = (s_rng.next_u64() as usize) % (i + 1);
                 order.swap(i, j);

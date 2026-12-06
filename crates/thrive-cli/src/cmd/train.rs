@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use thrive_brain::{
-    ACTOR_OUT, BrainOptimizer, CheckpointRing, EggrollConfig, GpuBrain, InferScratch,
-    LineageMetadata, MergedLoopWeights, PrecisionMode, WeightSnapshot, load_bf16_checkpoint,
-    save_bf16_checkpoint,
+    ACTOR_OUT, BrainInputBatch, BrainOptimizer, CheckpointRing, EggrollConfig, GpuBrain,
+    InferScratch, LineageMetadata, MergedLoopWeights, PrecisionMode, WeightSnapshot,
+    load_bf16_checkpoint, save_bf16_checkpoint,
 };
 use thrive_choice::{
     CcsEstimator, ChoiceConfig, ChoiceEngine, DrivesState, IdentityPrior, NeuralSelfMirror, Stage,
@@ -1062,31 +1062,67 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 )?;
                 ccs_acc += roll.mean_ccs as f64;
                 let stride = (roll.steps.len() / 6).max(1);
-                for st in roll.steps.iter().step_by(stride).take(6) {
-                    let mut tgt17 = [0.0_f32; ACTOR_OUT];
-                    for j in 0..6 {
-                        let u = st.cont_u01[j].clamp(0.05, 0.95);
-                        tgt17[2 * j] = (u * 3.0).ln();
-                        tgt17[2 * j + 1] = ((1.0 - u) * 3.0).ln();
+                let picked: Vec<_> = roll.steps.iter().step_by(stride).take(6).collect();
+                if !picked.is_empty() {
+                    let obs_v: Vec<_> = picked.iter().map(|st| st.obs.clone()).collect();
+                    let mut z_flat = Vec::with_capacity(picked.len() * thrive_brain::D_MODEL);
+                    let mut dt_v = Vec::with_capacity(picked.len());
+                    for st in &picked {
+                        z_flat.extend_from_slice(&st.z_prev);
+                        dt_v.push(st.dt_e.clamp(1e-4, 5.0));
                     }
-                    for j in 0..5 {
-                        tgt17[12 + j] = if st.bin_taken[j] > 0.5 { 1.5 } else { -1.5 };
+                    let mut dm_tgt = MergedLoopWeights::new(&env)?;
+                    dm_tgt.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
+                    let mut sc_tgt = InferScratch::new(&env, picked.len())?;
+                    let b_tgt = BrainInputBatch::from_observations(&env, &obs_v, &z_flat, &dt_v)?;
+                    brain.forward_infer_merged(
+                        &env,
+                        &kernels,
+                        &dm_tgt,
+                        &b_tgt,
+                        args.k_rollout,
+                        true,
+                        &mut sc_tgt,
+                    )?;
+                    let ag_live = env.stream.clone_dtoh(&sc_tgt.actor_g_out)?;
+                    let vc_live = env.stream.clone_dtoh(&sc_tgt.v_canon)?;
+                    for (si, st) in picked.into_iter().enumerate() {
+                        // Distill the policy's true continuous & Bernoulli logits instead of hardcoded +-1.5
+                        // (which pulled unused binary buttons toward p=0.18 and spiked handbrake 16.8->28%!).
+                        let mut tgt17 = [0.0_f32; ACTOR_OUT];
+                        tgt17.copy_from_slice(&ag_live[si * ACTOR_OUT..(si + 1) * ACTOR_OUT]);
+                        dusk_samples.push(DuskReplaySample {
+                            episode_id: (iter * 10 + ep_i + 1) as u64,
+                            obs: st.obs.clone(),
+                            z_prev: st.z_prev,
+                            dt_e: st.dt_e,
+                            sovereign_target_17: tgt17,
+                            habit_act_dt: st.act_dt,
+                            sovereign_act_dt: st.act_dt,
+                            canonical_return: vc_live[si].clamp(-10.0, 10.0),
+                            world_target: st.world_target,
+                            priority: 1.5 + st.craving + if st.veto_fired { 2.0 } else { 0.0 },
+                        });
                     }
-                    dusk_samples.push(DuskReplaySample {
-                        episode_id: (iter * 10 + ep_i + 1) as u64,
-                        obs: st.obs.clone(),
-                        z_prev: st.z_prev,
-                        dt_e: st.dt_e,
-                        sovereign_target_17: tgt17,
-                        habit_act_dt: st.act_dt,
-                        sovereign_act_dt: st.act_dt,
-                        canonical_return: st.reward_sovereign.clamp(-10.0, 10.0),
-                        world_target: st.world_target,
-                        priority: 1.5 + st.craving + if st.veto_fired { 2.0 } else { 0.0 },
-                    });
                 }
             }
             last_measured_ccs = (ccs_acc / n_dusk_eps as f64).clamp(0.0, 1.0);
+            let pre_dusk_snap = brain.params.snapshot_trainable(&env)?;
+            let mut pre_dusk_ml = MergedLoopWeights::new(&env)?;
+            pre_dusk_ml.refresh_from_snapshot(
+                &env,
+                &kernels,
+                &brain.params.layout,
+                &pre_dusk_snap,
+                args.k_rollout,
+            )?;
+            let pre_dusk_opp = GpuBrainOpponent::BrainSnapshot {
+                id: "pre-dusk".into(),
+                snap: &pre_dusk_snap,
+                merged: &pre_dusk_ml,
+                k_passes: args.k_rollout,
+                use_elite: true,
+            };
             let dusk_probe_id = match stage {
                 Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => "supersonic-tactical",
                 Stage::SchoolAge => {
@@ -1139,7 +1175,28 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                         false,
                         args.seed ^ 0xD05C,
                     )?;
-                    Ok(vec![(dusk_probe_id.to_string(), (ev.win_rate * 100.0) as f32)])
+                    // Unsaturated H2H probe vs exact pre-Dusk weights so a saturated 100% boss probe
+                    // (e.g. supersonic-tactical) can never miss a genuine policy regression!
+                    let ev_self = gpu_eval_brain_vs_opponent(
+                        env.clone(),
+                        &kernels,
+                        b,
+                        &dm,
+                        &pre_dusk_opp,
+                        2,
+                        48,
+                        90.0,
+                        8,
+                        args.k_rollout,
+                        true,
+                        false,
+                        false,
+                        args.seed ^ 0xD05D,
+                    )?;
+                    Ok(vec![
+                        (dusk_probe_id.to_string(), (ev.win_rate * 100.0) as f32),
+                        ("pre-dusk-h2h".to_string(), (ev_self.win_rate * 100.0) as f32),
+                    ])
                 },
             )?;
             env.stream.memcpy_dtod(&ppo_m_saved, &mut optim.m)?;

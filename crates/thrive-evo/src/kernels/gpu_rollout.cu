@@ -429,8 +429,8 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 }
                 if (is_first_man && ball_d > 220.0f) {
                     canon_r += 0.012f * clampf(v_to_b_now, -0.4f, 1.0f);
-                    if ((cfl & (1u << 10)) != 0u && v_to_b_now > 0.55f && cspd < 2250.0f) {
-                        canon_r += 0.006f;
+                    if ((cfl & (1u << 10)) != 0u && v_to_b_now > 0.50f && cspd < 2250.0f) {
+                        canon_r += 0.012f;
                     }
                 }
 
@@ -469,13 +469,13 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     canon_r -= 0.005f;
                 }
 
-                // 6. Gentle pickup-ONLY bounded boost-pad credit (0.06 -> nudges pad pickup along rotations
-                //    without abandoning defense or farming pads, zero burn penalty!)
+                // 6. Gentle pickup-ONLY bounded boost-pad credit (0.08 -> encourages pad routing
+                //    paired with active first-man boost spend above, zero burn penalty!)
                 float pre_boost = prev_car_pvb[cidx * 7 + 6];
                 float d_bpot = sqrtf(clampf(cboost / 100.0f, 0.0f, 1.0f))
                              - sqrtf(clampf(pre_boost / 100.0f, 0.0f, 1.0f));
                 if (d_bpot > 0.0f) {
-                    canon_r += 0.06f * d_bpot;
+                    canon_r += 0.08f * d_bpot;
                 }
             }
         }
