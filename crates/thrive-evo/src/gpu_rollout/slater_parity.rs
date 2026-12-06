@@ -461,3 +461,81 @@ fn a0_checks(t: usize, st: &SlaterArenaState) {
         _ => {}
     }
 }
+
+/// Isolated `ro_slater_step` latency at training scale (run with `--ignored`).
+#[test]
+#[ignore = "benchmark"]
+fn bench_slater_step_latency() {
+    let env = CudaEnv::new_required(0).expect("RTX 3060 CUDA");
+    let ops = GpuRolloutOps::new(&env).expect("compile gpu_rollout.cu");
+    for &n in &[384usize, 1024, 2048] {
+        let mut rng = SplitMix64::new(7);
+        let mut host = HostArenas::new(n);
+        let mut arenas: Vec<RandArena> = (0..n).map(|a| RandArena::new(&mut rng, [2, 2, 2, 1, 3][a % 5])).collect();
+        host.learner.iter_mut().for_each(|l| *l = 1);
+        let mut d_state = env.stream.alloc_zeros::<f64>(n * SLATER_ARENA_STRIDE).unwrap();
+        let mut d_out = env.stream.alloc_zeros::<f32>(n * 6 * SLATER_OUT_PER_CAR).unwrap();
+        let mut d_cnt = env.stream.alloc_zeros::<f32>(n * SLATER_N_COUNTERS).unwrap();
+        let mut best = f64::MAX;
+        let mut total = 0.0;
+        let reps = 200;
+        for r in 0..reps {
+            for (a, ar) in arenas.iter_mut().enumerate() {
+                ar.step(&mut rng, &mut host, a);
+            }
+            let s = &env.stream;
+            let bufs = (
+                s.clone_htod(&host.prev_kick).unwrap(),
+                s.clone_htod(&host.kick).unwrap(),
+                s.clone_htod(&host.match_done).unwrap(),
+                s.clone_htod(&host.goal).unwrap(),
+                s.clone_htod(&host.prev_touch).unwrap(),
+                s.clone_htod(&host.last_touch).unwrap(),
+                s.clone_htod(&host.prev_ball_pv).unwrap(),
+                s.clone_htod(&host.ball_pos).unwrap(),
+            );
+            let bufs2 = (
+                s.clone_htod(&host.ball_vel).unwrap(),
+                s.clone_htod(&host.car_pos).unwrap(),
+                s.clone_htod(&host.car_vel).unwrap(),
+                s.clone_htod(&host.car_rot).unwrap(),
+                s.clone_htod(&host.car_scalars).unwrap(),
+                s.clone_htod(&host.car_flags).unwrap(),
+                s.clone_htod(&host.car_events).unwrap(),
+                s.clone_htod(&host.learner).unwrap(),
+            );
+            let inp = SlaterKernelInputs {
+                prev_kick: &bufs.0,
+                kickoff_idx: &bufs.1,
+                match_done: &bufs.2,
+                step_goal_event: &bufs.3,
+                prev_touch_car: &bufs.4,
+                ball_last_touch_car: &bufs.5,
+                prev_ball_pv: &bufs.6,
+                ball_pos: &bufs.7,
+                ball_vel: &bufs2.0,
+                car_pos: &bufs2.1,
+                car_vel: &bufs2.2,
+                car_rot: &bufs2.3,
+                car_scalars: &bufs2.4,
+                car_flags: &bufs2.5,
+                car_events: &bufs2.6,
+                learner_mask: &bufs2.7,
+            };
+            s.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            ops.slater_step(&env, n, 8, &inp, &mut d_state, &mut d_out, &mut d_cnt).unwrap();
+            s.synchronize().unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1e3;
+            if r >= 10 {
+                best = best.min(dt);
+                total += dt;
+            }
+        }
+        println!(
+            "[slater bench] arenas={n} best={best:.3} ms mean={:.3} ms (launch+sync, {} reps)",
+            total / (reps - 10) as f64,
+            reps - 10
+        );
+    }
+}
