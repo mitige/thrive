@@ -16,10 +16,8 @@ use crate::params::{
 // =========================================================================
 
 /// Pre-allocated activation cache for one Transformer block during BF16 full-BPTT training.
-/// Residual and branch activations are BF16; normalization statistics and all backward
-/// gradient/parameter-accumulation buffers remain FP32.
 pub struct TrainBlockSlot {
-    pub x_in: CudaSlice<half::bf16>,
+    pub x_in: CudaSlice<f32>,
     pub xn1_bf: CudaSlice<half::bf16>,
     pub inv_rms_attn_in: CudaSlice<f32>,
     pub q_bf: CudaSlice<half::bf16>,
@@ -27,15 +25,15 @@ pub struct TrainBlockSlot {
     pub v_bf: CudaSlice<half::bf16>,
     pub o_bf: CudaSlice<half::bf16>,
     pub lse: CudaSlice<f32>,
-    pub o_proj: CudaSlice<half::bf16>,
+    pub o_proj: CudaSlice<f32>,
     pub inv_rms_attn_out: CudaSlice<f32>,
-    pub h_mid: CudaSlice<half::bf16>,
+    pub h_mid: CudaSlice<f32>,
     pub hn2_bf: CudaSlice<half::bf16>,
     pub inv_rms_ffn_in: CudaSlice<f32>,
     pub ffn_u_bf: CudaSlice<half::bf16>,
     pub ffn_v_bf: CudaSlice<half::bf16>,
     pub swi_bf: CudaSlice<half::bf16>,
-    pub ffn_down: CudaSlice<half::bf16>,
+    pub ffn_down: CudaSlice<f32>,
     pub inv_rms_ffn_out: CudaSlice<f32>,
     pub lora_mids: Option<[CudaSlice<half::bf16>; 4]>,
 }
@@ -54,7 +52,7 @@ impl TrainBlockSlot {
             None
         };
         Ok(Self {
-            x_in: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            x_in: env.alloc_uninit_f32(rows * D_MODEL)?,
             xn1_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
             inv_rms_attn_in: env.alloc_uninit_f32(rows)?,
             q_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
@@ -62,15 +60,15 @@ impl TrainBlockSlot {
             v_bf: env.alloc_bf16_uninit(rows * D_KV)?,
             o_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
             lse: env.alloc_uninit_f32(max_batch * H_Q * N_TOKENS)?,
-            o_proj: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            o_proj: env.alloc_uninit_f32(rows * D_MODEL)?,
             inv_rms_attn_out: env.alloc_uninit_f32(rows)?,
-            h_mid: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            h_mid: env.alloc_uninit_f32(rows * D_MODEL)?,
             hn2_bf: env.alloc_bf16_uninit(rows * D_MODEL)?,
             inv_rms_ffn_in: env.alloc_uninit_f32(rows)?,
             ffn_u_bf: env.alloc_bf16_uninit(rows * D_FF)?,
             ffn_v_bf: env.alloc_bf16_uninit(rows * D_FF)?,
             swi_bf: env.alloc_bf16_uninit(rows * D_FF)?,
-            ffn_down: env.alloc_bf16_uninit(rows * D_MODEL)?,
+            ffn_down: env.alloc_uninit_f32(rows * D_MODEL)?,
             inv_rms_ffn_out: env.alloc_uninit_f32(rows)?,
             lora_mids,
         })
@@ -242,7 +240,7 @@ pub struct TrainScratch {
     /// Which coda path the last forward took; the backward must mirror it.
     pub coda_cross_executed: bool,
     /// Ego-token residual input of the coda, `[B, D]`.
-    pub coda_x_ego: CudaSlice<half::bf16>,
+    pub coda_x_ego: CudaSlice<f32>,
     /// Validity of each sample's ego token, `[B]`.
     pub ego_mask: CudaSlice<u32>,
     pub h_ego: CudaSlice<f32>,
@@ -296,7 +294,7 @@ impl TrainScratch {
             coda_inv_rms: env.alloc_uninit_f32(rows)?,
             coda_cross: coda_cross_attention_default(),
             coda_cross_executed: false,
-            coda_x_ego: env.alloc_bf16_uninit(max_batch * D_MODEL)?,
+            coda_x_ego: env.alloc_uninit_f32(max_batch * D_MODEL)?,
             ego_mask: env.alloc_u32(max_batch)?,
             h_ego: env.alloc_uninit_f32(max_batch * H_EGO_DIM)?,
             actor_h: MlpTrainSlot::new(env, max_batch, layout.actor_h.w1.rows, ACTOR_OUT)?,
@@ -324,21 +322,16 @@ impl GpuBrain {
         blk: &TransformerBlockLayout,
         lora: Option<&PassLayerLoraLayout>,
         slot: &mut TrainBlockSlot,
-        y_out_bf16: Option<&mut CudaSlice<half::bf16>>,
-        y_out_f32: Option<&mut CudaSlice<f32>>,
+        y_out: &mut CudaSlice<f32>,
         b: usize,
         resid_scale: f32,
     ) -> Result<()> {
-        ensure!(
-            y_out_bf16.is_some() ^ y_out_f32.is_some(),
-            "block_fwd_train_scratch requires exactly one output stream"
-        );
         let rows = b * N_TOKENS;
 
-        // 1. Fused Pre-Attn RMSNorm + mask over the BF16 residual stream + FP32 inv_rms
+        // 1. Fused Pre-Attn RMSNorm + mask + f32->bf16 + inv_rms
         {
             let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
-            self.ops.fused_rmsnorm_mask_bf16_train(
+            self.ops.fused_rmsnorm_mask_to_bf16_train(
                 env,
                 &slot.x_in,
                 &wn1,
@@ -394,20 +387,20 @@ impl GpuBrain {
         )?;
         {
             let wo = self.params.w_bf16.slice(blk.w_o.range());
-            env.gemm_bf16(false, true, rows, D_MODEL, D_MODEL, 1.0, &slot.o_bf, &wo, 0.0, &mut slot.o_proj)?;
+            env.gemm_bf16_to_f32(false, true, rows, D_MODEL, D_MODEL, 1.0, &slot.o_bf, &wo, 0.0, &mut slot.o_proj)?;
             if let (Some(l), Some(mids)) = (lora, slot.lora_mids.as_mut()) {
                 let oa = self.params.w_bf16.slice(l.o_a.range());
                 let ob = self.params.w_bf16.slice(l.o_b.range());
                 env.gemm_bf16(false, true, rows, LORA_RANK, D_MODEL, 1.0, &slot.o_bf, &oa, 0.0, &mut mids[3])?;
-                env.gemm_bf16(false, true, rows, D_MODEL, LORA_RANK, 1.0, &mids[3], &ob, 1.0, &mut slot.o_proj)?;
+                env.gemm_bf16_to_f32(false, true, rows, D_MODEL, LORA_RANK, 1.0, &mids[3], &ob, 1.0, &mut slot.o_proj)?;
             }
         }
 
-        // 4. Fused Post-Attn RMSNorm + BF16 residual + mask + pre-FFN RMSNorm + both FP32 inv_rms
+        // 4. Fused Post-Attn RMSNorm + Residual + Mask + Pre-FFN RMSNorm + f32->bf16 + both inv_rms!
         {
             let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
             let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
-            self.ops.fused_attn_post_to_ffn_in_bf16_train(
+            self.ops.fused_attn_post_to_ffn_in_train(
                 env,
                 &slot.x_in,
                 &slot.o_proj,
@@ -432,37 +425,22 @@ impl GpuBrain {
             env.gemm_bf16(false, true, rows, D_FF, D_MODEL, 1.0, &slot.hn2_bf, &wg, 0.0, &mut slot.ffn_u_bf)?;
             env.gemm_bf16(false, true, rows, D_FF, D_MODEL, 1.0, &slot.hn2_bf, &wu, 0.0, &mut slot.ffn_v_bf)?;
             kernels.swiglu_fwd_bf16(env, &slot.ffn_u_bf, &slot.ffn_v_bf, &mut slot.swi_bf, rows * D_FF)?;
-            env.gemm_bf16(false, true, rows, D_MODEL, D_FF, 1.0, &slot.swi_bf, &wd, 0.0, &mut slot.ffn_down)?;
+            env.gemm_bf16_to_f32(false, true, rows, D_MODEL, D_FF, 1.0, &slot.swi_bf, &wd, 0.0, &mut slot.ffn_down)?;
         }
         {
             let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
-            if let Some(y_out) = y_out_bf16 {
-                self.ops.fused_rmsnorm_resid_mask_bf16_train(
-                    env,
-                    &slot.h_mid,
-                    &slot.ffn_down,
-                    &wn4,
-                    valid_mask,
-                    y_out,
-                    &mut slot.inv_rms_ffn_out,
-                    rows,
-                    resid_scale,
-                    RMS_EPS,
-                )?;
-            } else if let Some(y_out) = y_out_f32 {
-                self.ops.fused_rmsnorm_resid_mask_bf16_to_f32_train(
-                    env,
-                    &slot.h_mid,
-                    &slot.ffn_down,
-                    &wn4,
-                    valid_mask,
-                    y_out,
-                    &mut slot.inv_rms_ffn_out,
-                    rows,
-                    resid_scale,
-                    RMS_EPS,
-                )?;
-            }
+            self.ops.fused_rmsnorm_resid_mask_train(
+                env,
+                &slot.h_mid,
+                &slot.ffn_down,
+                &wn4,
+                valid_mask,
+                y_out,
+                &mut slot.inv_rms_ffn_out,
+                rows,
+                resid_scale,
+                RMS_EPS,
+            )?;
         }
         Ok(())
     }
@@ -493,7 +471,7 @@ impl GpuBrain {
             let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
             let mut dwn4 = self.params.grad_f32.slice_mut(blk.norm_ffn_out.range());
             if (resid_scale - 1.0).abs() < 1e-6 {
-                kernels.rmsnorm_bwd_fused_xbf16(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &wk.dy,
                     &slot.ffn_down,
@@ -508,7 +486,7 @@ impl GpuBrain {
                 env.stream
                     .memcpy_dtod(&wk.dy.slice(0..td), &mut wk.tmp2_f32.slice_mut(0..td))?;
                 self.ops.scale_inplace_f32(env, &mut wk.tmp2_f32, resid_scale, td)?;
-                kernels.rmsnorm_bwd_fused_xbf16(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &wk.tmp2_f32,
                     &slot.ffn_down,
@@ -559,7 +537,7 @@ impl GpuBrain {
         {
             let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
             let mut dwn3 = self.params.grad_f32.slice_mut(blk.norm_ffn_in.range());
-            kernels.rmsnorm_bwd_fused_xbf16(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.tmp1_f32,
                 &slot.h_mid,
@@ -578,7 +556,7 @@ impl GpuBrain {
             let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
             let mut dwn2 = self.params.grad_f32.slice_mut(blk.norm_attn_out.range());
             if (resid_scale - 1.0).abs() < 1e-6 {
-                kernels.rmsnorm_bwd_fused_xbf16(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &wk.dh_mid,
                     &slot.o_proj,
@@ -593,7 +571,7 @@ impl GpuBrain {
                 env.stream
                     .memcpy_dtod(&wk.dh_mid.slice(0..td), &mut wk.tmp2_f32.slice_mut(0..td))?;
                 self.ops.scale_inplace_f32(env, &mut wk.tmp2_f32, resid_scale, td)?;
-                kernels.rmsnorm_bwd_fused_xbf16(
+                kernels.rmsnorm_bwd_fused(
                     env,
                     &wk.tmp2_f32,
                     &slot.o_proj,
@@ -695,7 +673,7 @@ impl GpuBrain {
         {
             let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
             let mut dwn1 = self.params.grad_f32.slice_mut(blk.norm_attn_in.range());
-            kernels.rmsnorm_bwd_fused_xbf16(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.tmp1_f32,
                 &slot.x_in,
@@ -735,7 +713,7 @@ impl GpuBrain {
         // 1. Pre-attention RMSNorm of every token (the keys/values need all of them).
         {
             let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
-            self.ops.fused_rmsnorm_mask_bf16_train(
+            self.ops.fused_rmsnorm_mask_to_bf16_train(
                 env,
                 &slot.x_in,
                 &wn1,
@@ -777,16 +755,16 @@ impl GpuBrain {
         )?;
         {
             let wo = self.params.w_bf16.slice(blk.w_o.range());
-            env.gemm_bf16(false, true, b, D_MODEL, D_MODEL, 1.0, &slot.o_bf, &wo, 0.0, &mut slot.o_proj)?;
+            env.gemm_bf16_to_f32(false, true, b, D_MODEL, D_MODEL, 1.0, &slot.o_bf, &wo, 0.0, &mut slot.o_proj)?;
         }
 
         // 4. Ego residual stream: post-attention norm + residual + pre-FFN norm.
-        self.ops.extract_ego_only_bf16(env, &slot.x_in, &mut sc.coda_x_ego, b, N_TOKENS, D_MODEL)?;
+        self.ops.extract_ego_only_f32(env, &slot.x_in, &mut sc.coda_x_ego, b, N_TOKENS, D_MODEL)?;
         self.ops.gather_ego_mask_u32(env, valid_mask, &mut sc.ego_mask, b, N_TOKENS)?;
         {
             let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
             let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
-            self.ops.fused_attn_post_to_ffn_in_bf16_train(
+            self.ops.fused_attn_post_to_ffn_in_train(
                 env,
                 &sc.coda_x_ego,
                 &slot.o_proj,
@@ -811,11 +789,11 @@ impl GpuBrain {
             env.gemm_bf16(false, true, b, D_FF, D_MODEL, 1.0, &slot.hn2_bf, &wg, 0.0, &mut slot.ffn_u_bf)?;
             env.gemm_bf16(false, true, b, D_FF, D_MODEL, 1.0, &slot.hn2_bf, &wu, 0.0, &mut slot.ffn_v_bf)?;
             kernels.swiglu_fwd_bf16(env, &slot.ffn_u_bf, &slot.ffn_v_bf, &mut slot.swi_bf, b * D_FF)?;
-            env.gemm_bf16(false, true, b, D_MODEL, D_FF, 1.0, &slot.swi_bf, &wd, 0.0, &mut slot.ffn_down)?;
+            env.gemm_bf16_to_f32(false, true, b, D_MODEL, D_FF, 1.0, &slot.swi_bf, &wd, 0.0, &mut slot.ffn_down)?;
         }
         {
             let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
-            self.ops.fused_rmsnorm_resid_mask_bf16_to_f32_train(
+            self.ops.fused_rmsnorm_resid_mask_train(
                 env,
                 &slot.h_mid,
                 &slot.ffn_down,
@@ -885,7 +863,7 @@ impl GpuBrain {
         {
             let wn4 = self.params.w_f32.slice(blk.norm_ffn_out.range());
             let mut dwn4 = self.params.grad_f32.slice_mut(blk.norm_ffn_out.range());
-            kernels.rmsnorm_bwd_fused_xbf16(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.dy,
                 &slot.ffn_down,
@@ -935,7 +913,7 @@ impl GpuBrain {
         {
             let wn3 = self.params.w_f32.slice(blk.norm_ffn_in.range());
             let mut dwn3 = self.params.grad_f32.slice_mut(blk.norm_ffn_in.range());
-            kernels.rmsnorm_bwd_fused_xbf16(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.tmp1_f32,
                 &slot.h_mid,
@@ -953,7 +931,7 @@ impl GpuBrain {
         {
             let wn2 = self.params.w_f32.slice(blk.norm_attn_out.range());
             let mut dwn2 = self.params.grad_f32.slice_mut(blk.norm_attn_out.range());
-            kernels.rmsnorm_bwd_fused_xbf16(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.dh_mid,
                 &slot.o_proj,
@@ -1022,7 +1000,7 @@ impl GpuBrain {
         {
             let wn1 = self.params.w_f32.slice(blk.norm_attn_in.range());
             let mut dwn1 = self.params.grad_f32.slice_mut(blk.norm_attn_in.range());
-            kernels.rmsnorm_bwd_fused_xbf16(
+            kernels.rmsnorm_bwd_fused(
                 env,
                 &wk.tmp1_f32,
                 &slot.x_in,
@@ -1095,7 +1073,7 @@ impl GpuBrain {
         sc.k_executed = k_run;
         sc.k_bar = k_run as f32;
 
-        // 1. Entity encoder + per-type RMSNorm -> one boundary cast into the BF16 residual stream
+        // 1. Entity encoder + per-type RMSNorm -> prelude[0].x_in (zero copy!)
         {
             let w = self.params.w_f32.slice(layout.enc_w.range());
             let bias = self.params.w_f32.slice(layout.enc_b.range());
@@ -1120,23 +1098,22 @@ impl GpuBrain {
                 &input.entity_types,
                 &input.valid_mask,
                 &wn,
-                &mut sc.h_pre,
+                &mut sc.prelude[0].x_in,
                 &mut sc.enc_inv_rms,
                 rows,
                 D_MODEL,
                 RMS_EPS,
             )?;
-            kernels.f32_to_bf16(env, &sc.h_pre, &mut sc.prelude[0].x_in, td)?;
         }
 
         // 2. Prelude (2 blocks: prelude[0] -> prelude[1].x_in -> h_pre)
         {
             let (p0, p1) = sc.prelude.split_at_mut(1);
             self.block_fwd_train_scratch(
-                env, kernels, &input.valid_mask, &layout.prelude[0], None, &mut p0[0], Some(&mut p1[0].x_in), None, b, 1.0,
+                env, kernels, &input.valid_mask, &layout.prelude[0], None, &mut p0[0], &mut p1[0].x_in, b, 1.0,
             )?;
             self.block_fwd_train_scratch(
-                env, kernels, &input.valid_mask, &layout.prelude[1], None, &mut p1[0], None, Some(&mut sc.h_pre), b, 1.0,
+                env, kernels, &input.valid_mask, &layout.prelude[1], None, &mut p1[0], &mut sc.h_pre, b, 1.0,
             )?;
         }
 
@@ -1181,13 +1158,12 @@ impl GpuBrain {
                     &slot.m_prev,
                     &rg1,
                     &rg2,
-                    &mut slot.h_raw,
+                    &mut slot.block0.x_in,
                     rows,
                     D_MODEL,
                 )?;
             }
-            self.ops.apply_token_mask_f32(env, &mut slot.h_raw, &input.valid_mask, rows, D_MODEL)?;
-            kernels.f32_to_bf16(env, &slot.h_raw, &mut slot.block0.x_in, td)?;
+            self.ops.apply_token_mask_f32(env, &mut slot.block0.x_in, &input.valid_mask, rows, D_MODEL)?;
             self.block_fwd_train_scratch(
                 env,
                 kernels,
@@ -1195,8 +1171,7 @@ impl GpuBrain {
                 &layout.loop_blocks[0],
                 Some(&layout.lora[k][0]),
                 &mut slot.block0,
-                Some(&mut slot.block1.x_in),
-                None,
+                &mut slot.block1.x_in,
                 b,
                 loop_scale,
             )?;
@@ -1207,8 +1182,7 @@ impl GpuBrain {
                 &layout.loop_blocks[1],
                 Some(&layout.lora[k][1]),
                 &mut slot.block1,
-                None,
-                Some(&mut slot.h_raw),
+                &mut slot.h_raw,
                 b,
                 loop_scale,
             )?;
@@ -1253,14 +1227,13 @@ impl GpuBrain {
                     &slot.h_before,
                     &slot.h_raw,
                     &slot.gate_logit,
-                    &mut sc.h_coda_pre_norm,
+                    &mut sc.coda.x_in,
                     rows,
                     D_MODEL,
                     D_MODEL,
                     GLM_WRITE_GATE_BIAS,
                 )?;
-                self.ops.apply_token_mask_f32(env, &mut sc.h_coda_pre_norm, &input.valid_mask, rows, D_MODEL)?;
-                kernels.f32_to_bf16(env, &sc.h_coda_pre_norm, &mut sc.coda.x_in, td)?;
+                self.ops.apply_token_mask_f32(env, &mut sc.coda.x_in, &input.valid_mask, rows, D_MODEL)?;
             }
         }
 
@@ -1276,8 +1249,7 @@ impl GpuBrain {
                 &layout.coda,
                 None,
                 &mut sc.coda,
-                None,
-                Some(&mut sc.h_coda_pre_norm),
+                &mut sc.h_coda_pre_norm,
                 b,
                 1.0,
             )?;

@@ -465,39 +465,6 @@ impl BrainOps {
         Ok(())
     }
 
-    pub fn extract_ego_only_bf16<H: DevicePtr<half::bf16>, E: DevicePtrMut<half::bf16>>(
-        &self,
-        env: &CudaEnv,
-        h: &H,
-        ego_out: &mut E,
-        b: usize,
-        n: usize,
-        d: usize,
-    ) -> Result<()> {
-        if b == 0 {
-            return Ok(());
-        }
-        let cfg = LaunchConfig {
-            grid_dim: (b as u32, 1, 1),
-            block_dim: (d as u32, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let (bi, ni, di) = (b as i32, n as i32, d as i32);
-        let (hp, _gh) = h.device_ptr(&env.stream);
-        let (ep, _ge) = ego_out.device_ptr_mut(&env.stream);
-        unsafe {
-            env.stream
-                .launch_builder(&self.extract_ego_only_bf16)
-                .arg(&hp)
-                .arg(&ep)
-                .arg(&bi)
-                .arg(&ni)
-                .arg(&di)
-                .launch(cfg)?;
-        }
-        Ok(())
-    }
-
     /// `ego_mask[b] = valid_mask[b * n]`: validity of the ego token (token 0) of every sample.
     pub fn gather_ego_mask_u32<M: DevicePtr<u32>, E: DevicePtrMut<u32>>(
         &self,
