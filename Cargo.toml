@@ -30,6 +30,7 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1.0.105"
+boxcars = "0.13.1"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.5.54", features = ["derive"] }
 cudarc = { version = "0.19.10", features = ["cuda-13040", "f16", "cudnn", "nvtx"] }

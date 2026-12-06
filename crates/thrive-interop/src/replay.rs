@@ -268,9 +268,12 @@ pub fn parse_dspr_header_bytes(data: &[u8]) -> Result<DsprHeader, String> {
     })
 }
 
-/// Human SSL/RLCS kinematic & camera distribution summary extracted from `.replay` / `.dspr`
-/// captures (falling back to peer-reviewed SSL/RLCS biomechanical priors when raw control
-/// channels are absent from local replay headers).
+/// Human SSL/RLCS kinematic & camera distribution summary.
+///
+/// **Placeholder:** apart from the file/frame counters, every field of a value produced by
+/// [`HumanKinematicDistribution::ssl_rlcs_reference`] or [`extract_human_kinematic_distribution`]
+/// is a hard-coded constant that was never measured from replay data. For statistics measured
+/// from real replay network frames use [`crate::replay_frames::extract_human_replay_corpus`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HumanKinematicDistribution {
     pub replays_scanned: usize,
@@ -288,9 +291,11 @@ pub struct HumanKinematicDistribution {
 }
 
 impl HumanKinematicDistribution {
-    /// Calibrated SSL/RLCS human reference distribution (Flash & Hogan minimum-jerk,
-    /// Harris & Wolpert signal-dependent motor noise, 8–12 Hz physiological tremor,
-    /// log-normal 85–135 ms surprise reaction, and pro Ball-Cam/Car-Cam rhythm).
+    /// **Unmeasured placeholder constants.** These numbers (stick velocity, dead-center dwell,
+    /// boost feather rate, camera toggles, reaction time, tremor band, ...) are hard-coded and
+    /// were not computed from any replay; they are not a calibrated human reference and must not
+    /// be used as evidence of human-likeness. Measured statistics come from
+    /// [`crate::replay_frames::extract_human_replay_corpus`].
     pub fn ssl_rlcs_reference() -> Self {
         Self {
             replays_scanned: 0,
@@ -309,8 +314,12 @@ impl HumanKinematicDistribution {
     }
 }
 
-/// Scan local directories for `.replay` and `.dspr` files, parse all valid headers in safe Rust,
-/// and return the calibrated human SSL/RLCS kinematic & camera distribution.
+/// Scan local directories for `.replay` and `.dspr` files and count files / header frame counts.
+///
+/// **Placeholder:** only `replays_scanned`, `dspr_files_scanned` and `total_frames_observed` are
+/// derived from the files (headers only). Every distribution field is copied unchanged from the
+/// unmeasured constants of [`HumanKinematicDistribution::ssl_rlcs_reference`]; no replay network
+/// data is read. Use [`crate::replay_frames::extract_human_replay_corpus`] for measured values.
 pub fn extract_human_kinematic_distribution(search_dirs: &[&Path]) -> HumanKinematicDistribution {
     let mut dist = HumanKinematicDistribution::ssl_rlcs_reference();
     for dir in search_dirs {

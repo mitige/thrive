@@ -8,12 +8,16 @@
 //! - Pure-Rust `RLBot` v5 `FlatBuffers` TCP framing & `CorePacket`/`InterfacePacket` codec.
 //! - Local/LAN `RLBot` v5 & `despair` JSON-lines TCP/UDP bridges.
 //! - Native UE3 `.replay` and `despair` `.dspr` header parsers.
+//! - [`parse_replay_frames`]: full `.replay` network-frame decoding (via `boxcars`) into
+//!   per-player kinematics / replicated inputs / camera series, with measured
+//!   [`HumanReplayStats`] and corpus extraction ([`extract_human_replay_corpus`]).
 //!
 //! Zero EAC, EOS, or `PsyNet` code or interaction.
 
 pub mod bridge;
 pub mod parity_adapter;
 pub mod replay;
+pub mod replay_frames;
 pub mod rlbot_flat;
 
 pub use bridge::{
@@ -29,6 +33,14 @@ pub use replay::{
     DSPR_MAGIC, DsprHeader, HumanKinematicDistribution, RlReplayHeader, encode_dspr_header,
     extract_human_kinematic_distribution, parse_dspr_header, parse_dspr_header_bytes,
     parse_rl_replay_header, parse_rl_replay_header_bytes,
+};
+pub use replay_frames::{
+    HeaderPlayer, HumanReplayCorpusReport, HumanReplayStats, Measured, PlayerFrame,
+    PlayerStatsReport, PlayerTrack, REPLAY_STATS_LIMITATIONS, ReplayFileError, ReplayFileReport,
+    ReplayFrameDiagnostics, ReplayFrames, ReplayMeta, ReplayStatsReport, RigidBodySample,
+    StatsAccumulator, VelocityScaleCheck, activations_between, analyze_replay_file,
+    component_active_from_raw,
+    extract_human_replay_corpus, input_byte_to_unit, parse_replay_frames,
 };
 pub use rlbot_flat::{
     RlBotCoreEvent, RlMatchLaunchConfig, RlMatchPlayerKind, RlMatchPlayerSpec, core_msg,
