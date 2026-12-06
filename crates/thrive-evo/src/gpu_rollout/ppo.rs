@@ -1642,7 +1642,7 @@ impl GpuRlWorkspace {
                     brain.params.zero_grad(&self.env, &brain.ops)?;
                     for ci in g_start..g_end {
                         let chunk = &self.perm[ci * mb..(ci + 1) * mb];
-                        self.mb_sc.gather_from(&self.env, &self.ops, &self.buf, chunk)?;
+                        self.mb_sc.gather_hego_ret_from(&self.env, &self.ops, &self.buf, chunk)?;
                         let ht = brain.forward_heads_from_hego(&self.env, kernels, &self.mb_sc.hego, mb)?;
                         brain.ops.hl_gauss_critic_fwd_bwd(
                             &self.env,

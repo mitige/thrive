@@ -43,6 +43,12 @@ pub struct GpuKinematicSummary {
     /// Exact all-active-blue-cars mean `|pitch|`.
     #[serde(default)]
     pub mean_abs_pitch: f32,
+    /// Exact all-active-blue-cars mean remaining boost (`[0, 100]`).
+    #[serde(default)]
+    pub mean_boost: f32,
+    /// Exact executed boost button rate conditioned on holding `boost > 1.0` (`[0, 1]`).
+    #[serde(default)]
+    pub boost_when_avail_rate: f32,
     /// Subsampled per-step raw controls `[throttle, steer, pitch, yaw, roll, jump, boost, hb]`
     /// sampled uniformly across all active Blue cars & arenas over the match.
     pub control_trace: Vec<[f32; 8]>,
@@ -93,6 +99,7 @@ struct KinAccum {
     blue_cars: Vec<i32>,
     n_games: usize,
     ctrl_len: usize,
+    scal_len: usize,
     dt_pair: f32,
     trace_stride: u64,
     prev_ctrl: Vec<Option<[f32; 8]>>,
@@ -103,6 +110,9 @@ struct KinAccum {
     abs_steer_sum: f64,
     abs_thr_sum: f64,
     abs_pitch_sum: f64,
+    boost_sum: f64,
+    boost_avail_cnt: u64,
+    boost_pressed_avail_cnt: u64,
     jmp_cnt: u64,
     bst_cnt: u64,
     hb_cnt: u64,
@@ -125,6 +135,7 @@ impl KinAccum {
             blue_cars,
             n_games,
             ctrl_len: n_games * MAX_CARS_PER_ARENA * 8,
+            scal_len: n_games * MAX_CARS_PER_ARENA * 16,
             dt_pair,
             trace_stride: stride as u64,
             trace: Vec::new(),
@@ -134,6 +145,9 @@ impl KinAccum {
             abs_steer_sum: 0.0,
             abs_thr_sum: 0.0,
             abs_pitch_sum: 0.0,
+            boost_sum: 0.0,
+            boost_avail_cnt: 0,
+            boost_pressed_avail_cnt: 0,
             jmp_cnt: 0,
             bst_cnt: 0,
             hb_cnt: 0,
@@ -142,9 +156,10 @@ impl KinAccum {
         }
     }
 
-    fn ingest_batch(&mut self, ctrl_h: &[f32], done_h: &[u32], slots: usize) {
+    fn ingest_batch(&mut self, ctrl_h: &[f32], scal_h: &[f32], done_h: &[u32], slots: usize) {
         for s in 0..slots {
             let c_base = s * self.ctrl_len;
+            let s_base = s * self.scal_len;
             let d_base = s * self.n_games;
             for (bi, &cidx_i) in self.blue_cars.iter().enumerate() {
                 let cidx = cidx_i as usize;
@@ -156,6 +171,14 @@ impl KinAccum {
                 let off = c_base + cidx * 8;
                 let mut arr = [0.0_f32; 8];
                 arr.copy_from_slice(&ctrl_h[off..off + 8]);
+                let cboost = scal_h[s_base + cidx * 16].clamp(0.0, 100.0);
+                self.boost_sum += cboost as f64;
+                if cboost > 1.0 {
+                    self.boost_avail_cnt += 1;
+                    if arr[6] > 0.5 {
+                        self.boost_pressed_avail_cnt += 1;
+                    }
+                }
                 if arr[1].abs() < 0.06 && arr[2].abs() < 0.06 {
                     self.dwell_cnt += 1;
                 }
@@ -325,10 +348,12 @@ pub fn gpu_eval_brain_vs_opponent(
     let reg_steps = (((match_secs * 120.0) as usize) / tick_skip).max(1);
     let mut total_agent_events = 0u64;
     let ctrl_len = n_games * MAX_CARS_PER_ARENA * 8;
-    let stage_cap = (4 * 1024 * 1024 / (ctrl_len.max(1) * 4)).clamp(1, 30);
+    let scal_len = n_games * MAX_CARS_PER_ARENA * 16;
+    let stage_cap = (4 * 1024 * 1024 / ((ctrl_len + scal_len).max(1) * 4)).clamp(1, 30);
     let mut kin_stage = if record_kinematics {
         Some((
             env.alloc_f32(stage_cap * ctrl_len)?,
+            env.alloc_f32(stage_cap * scal_len)?,
             env.alloc_u32(stage_cap * n_games)?,
             0usize,
             KinAccum::new(blue_cars_h.clone(), n_games, reg_steps, 2.0 * dt_ev),
@@ -471,14 +496,19 @@ pub fn gpu_eval_brain_vs_opponent(
         }
 
         // Batched GPU-staged all-active-Blue-cars kinematic telemetry (zero per-step host sync!)
-        if let Some((ctrl_stage, done_stage, slot, acc)) = kin_stage.as_mut()
+        if let Some((ctrl_stage, scal_stage, done_stage, slot, acc)) = kin_stage.as_mut()
             && step % 2 == 0
         {
             let c_off = (*slot) * ctrl_len;
+            let s_off = (*slot) * scal_len;
             let d_off = (*slot) * n_games;
             env.stream.memcpy_dtod(
                 &arenas.car_controls,
                 &mut ctrl_stage.slice_mut(c_off..c_off + ctrl_len),
+            )?;
+            env.stream.memcpy_dtod(
+                &arenas.car_scalars,
+                &mut scal_stage.slice_mut(s_off..s_off + scal_len),
             )?;
             env.stream.memcpy_dtod(
                 &arenas.match_done,
@@ -487,8 +517,9 @@ pub fn gpu_eval_brain_vs_opponent(
             *slot += 1;
             if *slot == stage_cap {
                 let ctrl_h = env.stream.clone_dtoh(&ctrl_stage.slice(0..(*slot) * ctrl_len))?;
+                let scal_h = env.stream.clone_dtoh(&scal_stage.slice(0..(*slot) * scal_len))?;
                 let done_h = env.stream.clone_dtoh(&done_stage.slice(0..(*slot) * n_games))?;
-                acc.ingest_batch(&ctrl_h, &done_h, *slot);
+                acc.ingest_batch(&ctrl_h, &scal_h, &done_h, *slot);
                 *slot = 0;
             }
         }
@@ -498,12 +529,13 @@ pub fn gpu_eval_brain_vs_opponent(
         }
     }
 
-    if let Some((ctrl_stage, done_stage, slot, acc)) = kin_stage.as_mut()
+    if let Some((ctrl_stage, scal_stage, done_stage, slot, acc)) = kin_stage.as_mut()
         && *slot > 0
     {
         let ctrl_h = env.stream.clone_dtoh(&ctrl_stage.slice(0..(*slot) * ctrl_len))?;
+        let scal_h = env.stream.clone_dtoh(&scal_stage.slice(0..(*slot) * scal_len))?;
         let done_h = env.stream.clone_dtoh(&done_stage.slice(0..(*slot) * n_games))?;
-        acc.ingest_batch(&ctrl_h, &done_h, *slot);
+        acc.ingest_batch(&ctrl_h, &scal_h, &done_h, *slot);
         *slot = 0;
     }
 
@@ -528,7 +560,7 @@ pub fn gpu_eval_brain_vs_opponent(
     let elo_diff = 400.0 * (p_clamped / (1.0 - p_clamped)).log10();
 
     let (cc_frac, cam_checks_pm, cam_toggles_pm) = vm_blue.aggregate_vision_telemetry(&blue_cars_h)?;
-    let kinematics = if let Some((_, _, _, acc)) = kin_stage {
+    let kinematics = if let Some((_, _, _, _, acc)) = kin_stage {
         let kn = acc.seen.max(1) as f64;
         let pn = acc.pair_n.max(1) as f64;
         GpuKinematicSummary {
@@ -545,6 +577,8 @@ pub fn gpu_eval_brain_vs_opponent(
             boost_rate: (acc.bst_cnt as f64 / kn) as f32,
             handbrake_rate: (acc.hb_cnt as f64 / kn) as f32,
             mean_abs_pitch: (acc.abs_pitch_sum / kn) as f32,
+            mean_boost: (acc.boost_sum / kn) as f32,
+            boost_when_avail_rate: (acc.boost_pressed_avail_cnt as f64 / acc.boost_avail_cnt.max(1) as f64) as f32,
             control_trace: acc.trace,
         }
     } else {

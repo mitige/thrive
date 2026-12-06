@@ -547,6 +547,39 @@ impl GpuMinibatchScratch {
         }
         Ok(())
     }
+
+    /// Head-only minibatch gather (`hego`, `ret_h`, `ret_g`) for cached-`h_ego` critic refinement;
+    /// skips copying the `32×68` BF16 observation tokens and action/WM buffers (~4.8× less VRAM traffic).
+    pub(crate) fn gather_hego_ret_from(
+        &mut self,
+        env: &CudaEnv,
+        ops: &GpuRolloutOps,
+        buf: &GpuRolloutBuffer,
+        host_idx: &[i32],
+    ) -> Result<()> {
+        ensure!(host_idx.len() == self.mb);
+        env.stream.memcpy_htod(host_idx, &mut self.indices)?;
+        let mbi = self.mb as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (self.mb as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&ops.fn_gather_hego_ret_mb)
+                .arg(&mbi)
+                .arg(&self.indices)
+                .arg(&buf.hego_bf16)
+                .arg(&buf.ret_h)
+                .arg(&buf.ret_g)
+                .arg(&mut self.hego)
+                .arg(&mut self.ret_h)
+                .arg(&mut self.ret_g)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
 }
 
 /// Active car index lists for a `GpuArenaBatch` (`Blue` = slots `0..ts`, `Orange` = slots `3..3+ts`).

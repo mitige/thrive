@@ -429,8 +429,8 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 }
                 if (is_first_man && ball_d > 220.0f) {
                     canon_r += 0.012f * clampf(v_to_b_now, -0.4f, 1.0f);
-                    if ((cfl & (1u << 10)) != 0u && v_to_b_now > 0.50f && cspd < 2250.0f) {
-                        canon_r += 0.012f;
+                    if ((cfl & (1u << 10)) != 0u && v_to_b_now > 0.45f && cspd < 2250.0f) {
+                        canon_r += 0.015f;
                     }
                 }
 
@@ -460,7 +460,7 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     float cxy = sqrtf(cvx*cvx + cvy*cvy);
                     float dir_cos = (pxy > 200.0f && cxy > 200.0f) ? ((pvx*cvx + pvy*cvy) / (pxy*cxy)) : 0.0f;
                     if (lat_v < 150.0f && dir_cos > 0.985f) {
-                        canon_r -= 0.004f;
+                        canon_r -= 0.008f;
                     }
                 }
 
@@ -469,13 +469,13 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     canon_r -= 0.005f;
                 }
 
-                // 6. Gentle pickup-ONLY bounded boost-pad credit (0.08 -> encourages pad routing
-                //    paired with active first-man boost spend above, zero burn penalty!)
+                // 6. Gentle pickup-ONLY bounded boost-pad credit (0.14 -> counters 2v2 boost starvation
+                //    against SSL bosses, paired with active first-man boost spend above, zero burn penalty!)
                 float pre_boost = prev_car_pvb[cidx * 7 + 6];
                 float d_bpot = sqrtf(clampf(cboost / 100.0f, 0.0f, 1.0f))
                              - sqrtf(clampf(pre_boost / 100.0f, 0.0f, 1.0f));
                 if (d_bpot > 0.0f) {
-                    canon_r += 0.08f * d_bpot;
+                    canon_r += 0.14f * d_bpot;
                 }
             }
         }
@@ -901,6 +901,32 @@ extern "C" __global__ void ro_gather_minibatch(
         for (int j = 0; j < WM_PRED_DIM; ++j) {
             out_wm_tgt[bi * WM_PRED_DIM + j] = buf_wm_tgt[src * WM_PRED_DIM + j];
         }
+    }
+}
+
+// Fast head-only gather for cached-h_ego critic refinement (skips 32x68 BF16 observation tokens).
+extern "C" __global__ void ro_gather_hego_ret_mb(
+    int mb,
+    const int* __restrict__ indices,
+    const unsigned short* __restrict__ buf_hego_bf16,
+    const float* __restrict__ buf_ret_h,
+    const float* __restrict__ buf_ret_g,
+    float* __restrict__ out_hego,
+    float* __restrict__ out_ret_h,
+    float* __restrict__ out_ret_g
+) {
+    int bi = blockIdx.x;
+    if (bi >= mb) return;
+    int tid = threadIdx.x;
+    size_t src = (size_t)indices[bi];
+    size_t h_src = src * H_EGO_DIM;
+    size_t h_dst = (size_t)bi * H_EGO_DIM;
+    for (int k = tid; k < H_EGO_DIM; k += blockDim.x) {
+        out_hego[h_dst + k] = bf16_to_f32_val(buf_hego_bf16[h_src + k]);
+    }
+    if (tid == 0) {
+        out_ret_h[bi] = buf_ret_h[src];
+        out_ret_g[bi] = buf_ret_g[src];
     }
 }
 
@@ -1570,8 +1596,8 @@ extern "C" __global__ void ro_actor_reg_and_tether(
         }
         if (bin_mask[b * ACTOR_BIN + 0] != 0u) {
             double zj = (double)ag[12 + 0];
-            if (zj < -3.2) {
-                dg[12 + 0] += (float)((double)grad_scale_g * 0.005 * es * (zj + 3.2));
+            if (zj < -2.9) {
+                dg[12 + 0] += (float)((double)grad_scale_g * 0.005 * es * (zj + 2.9));
             }
         }
         for (int j = 3; j < 5; ++j) {

@@ -111,7 +111,7 @@ Limitations: replicated inputs are quantized and update at only ~5–14 Hz, so i
   - `SlaterspeedAerial` raw reward climbed **`6.5×` (`2.8 → 16.3–19.6 / 1k-trans`)**; Dusk compiled up to `23` Gollwitzer intentions (`ccs = 0.403`).
 - Next: promote `anchor_s3_scale_v1_i0080.thrv`, verify honest Gate `G1` PASS (`results/G1.md`), commit & push to GitHub, then launch **`s3_scale_v2`** (`320` iters, `B=512 T=64 mb=384 ep=2`, `+33.9M` decision ev / **`+271M` 120 Hz agent-ticks**, crossing **`1.00B` cumulative 120 Hz agent-ticks**).
 
-### Scaled S3 Block 2 (`s3_scale_v2`, `d55373c`, LIVE at iter `238/320`, `116.88M` decision ev / `935.0M` 120 Hz ticks)
+### Scaled S3 Block 2 (`s3_scale_v2`, `d55373c`, COMPLETE `320/320` iters, `125.56M` decision ev / `1.004B` 120 Hz ticks)
 - Running uninterrupted (`attempt 1/40`, `7,449 MiB` VRAM, `100%` GPU, `63.6°C`, `lrm=1.04`, `kl=0.0083–0.0127`, `clp=0.09–0.13`, `EV=+0.76`, `wm=0.0093–0.0097`, `checkpoints/` `1.4G`).
 - **Iter 40 in-run `24×120 s` eval:** `hist-S3` (`anchor_s3_scale_v1_i0080`) `54.2%` (`46:40`, `+29 dElo`), `pluto-v1-1s` `4.2%` (`15:81`), **`wolvot-31` `8.3%` (`2W-22L`, `14:91` — new best)**, `kairo-pp` `7:115`, `nyx-399` `11:91`, `glaze-2s-147b` `11:91`. All-car kinematics: `jmp=1.8%`, `bst=10.5%`, `hb=18.8%`, `|str|=0.29`, `|pit|=0.07`, `car_cam=17.1%`, `tog=5.8/m`.
 - **Iter 68 cumulative slice goals:** vs `hist-S3` (`i0080`) **`314:173`** (`64.5%` goal share; iter 68 alone `10:1`), vs `S3-i40` **`106:64`** (`62.4%`), vs `pluto-v1-1s` **`70:249`** (`21.9%` goal share, up from `14.9%` in `s3_scale_v1`). `SlaterspeedAerial` raw reward hit **`20.9–28.3 / 1k-trans`** (`10×` baseline, `3–7` aerial touches & `1–2` aerial shots/iter).
@@ -126,3 +126,25 @@ Limitations: replicated inputs are quantized and update at only ~5–14 Hz, so i
 - **Root-cause note queued for post-`s3_scale_v2` build:**
   - `NeuralSelfMirror::observe_and_update` (`crates/thrive-choice/src/mirror.rs:497,514`) applies `decay = 1.0 - self.weight_decay` (`0.9995`) per sample without multiplying by `lr` (`0.9995^3200 ≈ 0.20` per pass). Cosine-annealing `mirror.lr` to `0.15x` in `s0.rs:322-337` inflated effective `wd / lr` by `6.67x` and shrank the 144 linear weights toward zero (`0.8483 → 0.8117`); `s0.rs:365` also ran 16 shuffled passes instead of matching `MIRROR_PASSES`. Fix after `s3_scale_v2` by scaling `mirror.weight_decay` with `lr_mult`, expanding the arena-disjoint reservoir, and matching `KS-5` shuffled passes (`>= 0.85` and `[0.22, 0.28]` unchanged).
   - Add `gather_hego_ret_only` for the 2 head-only critic-refinement epochs (`ppo.rs:1645`) and log `mean_boost` + `boost_when_avail_rate` in `eval.rs` `KinAccum` to diagnose why `bst` remains `~10–11%`.
+- **Completion (`320/320` iters, `10,955.6 s`, uninterrupted `attempt 1/40`, `rc=0`, peak NVML VRAM `9,082 MiB` < `10,752 MiB` `KS-2` cap, file SHA-256 `474cb65ec5eedee4…`, weights SHA `74a8746e7933e3a5…`):**
+  - **Dusk & PBT behavior:** clean Dusk acceptances with `worst_drop=0.00` at i160 (`12` intentions, `ccs=0.404`) and i240 (`3` intentions, `ccs=0.380`); clean `KS-1` rollbacks at i80 (`drop=4.17`) and i320 (`drop=3.12`). Second in-run win vs `glaze-2s-147b` at i240 (`4.2%`, `9:106`). PBT mind `#3` (`lr_m=1.18, ent_m=0.85, caps_m=1.18`) triggered a `+137 dElo` surge in the final 40 iters, waking first `dtap setup=1` at i318 and i320 and hitting `20.8%` (`5W-19L`, `22:59`) vs `pluto-v1-1s` at i320.
+  - **Final cumulative live slice goals (every 40-iter snapshot beaten):** `hist-S3` `684:330` (`2.07×`), `S3-i40` `443:235`, `S3-i80` `324:173`, `S3-i120` `247:113`, `S3-i160` `166:76`, `S3-i200` `102:51`, `S3-i240` `55:32`, `S3-i280` `20:4` (`5.0×`).
+  - **Promoted head: `checkpoints/anchor_s3_scale_v2_i0320.thrv` == `checkpoints/stage_S3.thrv`** (`125,558,720` ev = **`1.004B` ticks**; pruned stale Dec 2–3 unpinned `rolling_s1_*`/`rolling_s2_*` files, bringing `checkpoints/` to `1,141,732,003 B` / `1.06 GiB`).
+  - **Offline deterministic `Profile::elite()` H2H (`128×120 s` 2v2):**
+    - vs `anchor_s3_fp32_ab_i0040` (`76M` ev, session start): **`95.3%` (`122W-0D-6L`, `414:106`, CI `[90.2%, 97.8%]`, `+523 dElo`)**
+    - vs `anchor_s3_scale_v1_i0080` (`91M` ev, run start): **`82.0%` (`105W-0D-23L`, `374:163`, CI `[74.5%, 87.7%]`, `+264 dElo`)**
+    - vs `rolling_s3_i0160`: **`69.5%` (`89W-0D-39L`, `310:197`, CI `[61.1%, 76.8%]`)**
+    - vs `rolling_s3_i0200`: **`64.5%` (`82W-1D-45L`, `269:187`, CI `[55.9%, 72.2%]`)**
+    - vs `rolling_s3_i0240`: **`64.8%` (`82W-2D-44L`, `286:184`, CI `[56.2%, 72.6%]`)**
+    - vs `rolling_s3_i0280`: **`68.8%` (`88W-0D-40L`, `300:207`, CI `[60.3%, 76.1%]`, `+137 dElo`)**
+  - **Offline deterministic `Profile::elite()` Boss Ladder (`64×120 s` 2v2, seed `77701`):**
+    - `nyxcontinuos-test`: **`100.0%` (`64W-0D-0L`, `498:27`, CI `[94.3%, 100.0%]`)**
+    - `supersonic-tactical`: **`98.4%` (`63W-0D-1L`, `321:23`, CI `[91.7%, 99.7%]`)** — full `300 s` in `G1`: **`100.0%` (`40W-0D-0L`, `478:26`, `18.4:1`!)**
+    - `pluto-v1-1s` (`1251` Elo): **`14.1%` (`9W-0D-55L`, `68:199`, CI `[7.6%, 24.6%]`, up 4.5× from `3.1%` `45:244`)** | 1v1: `1.6%` (`1W-63L`, `65:334`)
+    - `wolvot-31` (`~1290` Elo): `2.3%` (`1W-1D-62L`, `40:224`) | 1v1: **`4.7%` (`3W-61L`, `51:293`)**
+    - `kairo-pp` (`1542` Elo): **`1.6%` (`1W-0D-63L`, `24:297`)**
+    - `glaze-2s-147b` (`1819` Elo): **`1.6%` (`1W-0D-63L`, `30:274` — first offline 64-game win!)**
+    - `nyx-399` (`1623` Elo): `0.0%` (`28:278`) | `mechanoid-latest` (`1765` Elo): `0.0%` (`19:334`)
+  - **Post-patch Gate `G1` (`results/G1.md`) & Boost Starvation Diagnosis (`32×120 s` `eval-vs`):**
+    - Mirror `weight_decay` cosine scaling + matched `KS-5` control lifted `mirror_heldout_acc` `0.8117 → 0.8319` (`ks5_data_shuf=0.2488`, `ks5_synth=0.2365` PASS; `tr=1400/cls, va=400/cls`, `val_arenas=49`). `wm_cos=0.9373` (on `requv7-apex` teacher trajectories, `pred_std_min=0.0749` PASS), `vs_sup 300s=100.0%` (`478:26`, `cc=6.0%`, `tog=3.4/m`). Gate `G1` remains honestly `FAIL` pending a detached 2-layer `36→64→4` mirror head + slightly higher `wm_coef`.
+    - **Root cause of `bst ~10%` confirmed by `bavg/avl%`:** `nyxcontinuos-test` `bavg=13, avl=29%`, `pluto-v1-1s` `bavg=16, avl=19%`, `glaze-2s-147b` `bavg=16, avl=16%` (vs elite human average `~42–55` boost!). Agent spends most of every match near-empty due to weak boost-pad routing. Addressed in `s3_scale_v3` via pickup-only concave boost pad shaping (`0.08 → 0.14 * d_bpot`, zero burn penalty), straight-line handbrake guard (`-0.004 → -0.008`), jump floor (`-3.2 → -2.9`), frontier PFSP pruning solved `nyxcontinuos-test`, and head-only `ro_gather_hego_ret_mb` critic gather.

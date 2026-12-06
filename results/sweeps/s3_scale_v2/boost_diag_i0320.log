@@ -1,0 +1,4 @@
+=== eval-vs checkpoints/stage_S3.thrv (stage=S3, sha=74a8746e7933e3a5.., ev=125558720) | profile=elite | execution=deterministic | 2v2 32x120s K=2 ===
+  vs nyxcontinuos-test   : 100.0% (32W-0D-0L, goals 253:24, 95%CI [89.3%,100.0%]) | jmp=2.4% bst=14.7%(bavg=13,avl=29%) hb=18.0% |str|=0.28 |pit|=0.11 car_cam=6.9% tog=2.8/m | 27.4s
+  vs pluto-v1-1s         :  12.5% (4W-0D-28L, goals 34:91, 95%CI [5.0%,28.1%]) | jmp=2.5% bst=10.3%(bavg=16,avl=19%) hb=24.0% |str|=0.30 |pit|=0.12 car_cam=10.9% tog=4.9/m | 30.2s
+  vs glaze-2s-147b       :   0.0% (0W-0D-32L, goals 14:128, 95%CI [0.0%,10.7%]) | jmp=2.3% bst=9.6%(bavg=16,avl=16%) hb=24.8% |str|=0.33 |pit|=0.11 car_cam=10.1% tog=6.0/m | 30.3s

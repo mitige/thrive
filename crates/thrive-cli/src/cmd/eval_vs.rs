@@ -133,7 +133,7 @@ pub fn run_eval_vs_cmd(
             seed,
         )?;
         println!(
-            "  vs {:<20}: {:>5.1}% ({}W-{}D-{}L, goals {}:{}, 95%CI [{:.1}%,{:.1}%]) | jmp={:.1}% bst={:.1}% hb={:.1}% |str|={:.2} |pit|={:.2} car_cam={:.1}% tog={:.1}/m | {:.1}s",
+            "  vs {:<20}: {:>5.1}% ({}W-{}D-{}L, goals {}:{}, 95%CI [{:.1}%,{:.1}%]) | jmp={:.1}% bst={:.1}%(bavg={:.0},avl={:.0}%) hb={:.1}% |str|={:.2} |pit|={:.2} car_cam={:.1}% tog={:.1}/m | {:.1}s",
             opp_id,
             rep.win_rate * 100.0,
             rep.wins,
@@ -145,6 +145,8 @@ pub fn run_eval_vs_cmd(
             rep.wilson_ci_high * 100.0,
             rep.kinematics.jump_rate * 100.0,
             rep.kinematics.boost_rate * 100.0,
+            rep.kinematics.mean_boost,
+            rep.kinematics.boost_when_avail_rate * 100.0,
             rep.kinematics.handbrake_rate * 100.0,
             rep.kinematics.mean_abs_steer,
             rep.kinematics.mean_abs_pitch,

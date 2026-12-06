@@ -607,21 +607,24 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                             };
                         } else if pluto_wr < 0.15 {
                             // Once supersonic/nyxc are solved (>=85%), challenge with pluto/wolvot/kairo
-                            // while 71% of transitions come from balanced 50/50 self-play + rolling hist!
+                            // while 70% of arenas run balanced 50/50 self-play + rolling hist!
                             return match id.as_str() {
-                                "pluto-v1-1s" => 4.0,
-                                "wolvot-31" => 3.0,
-                                "nyxcontinuos-test" => 1.0,
-                                "kairo-pp" => 0.8,
-                                "supersonic-tactical" => 0.5,
+                                "pluto-v1-1s" => 4.5,
+                                "wolvot-31" => 3.5,
+                                "kairo-pp" => 1.2,
+                                "nyx-399" => 0.3,
+                                "nyxcontinuos-test" => 0.2,
+                                "supersonic-tactical" => 0.2,
                                 _ => 0.0,
                             };
                         } else if pluto_wr < 0.72 {
                             return match id.as_str() {
                                 "pluto-v1-1s" => 4.5,
                                 "wolvot-31" => 3.5,
-                                "nyxcontinuos-test" => 1.0,
-                                "kairo-pp" => 1.0,
+                                "kairo-pp" => 1.6,
+                                "nyx-399" => 0.4,
+                                "glaze-2s-147b" => 0.2,
+                                "nyxcontinuos-test" => 0.2,
                                 _ => 0.0,
                             };
                         } else if kairo_wr < 0.72 {
@@ -1304,11 +1307,13 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 )?;
                 let kin_note = if tidx == 0 && ev.kinematics.samples > 0 {
                     format!(
-                        " | |str|={:.2} |pit|={:.2} jmp={:.1}% bst={:.1}% hb={:.1}% cc={:.1}% tog={:.1}/m",
+                        " | |str|={:.2} |pit|={:.2} jmp={:.1}% bst={:.1}%(bavg={:.0},avl={:.0}%) hb={:.1}% cc={:.1}% tog={:.1}/m",
                         ev.kinematics.mean_abs_steer,
                         ev.kinematics.mean_abs_pitch,
                         ev.kinematics.jump_rate * 100.0,
                         ev.kinematics.boost_rate * 100.0,
+                        ev.kinematics.mean_boost,
+                        ev.kinematics.boost_when_avail_rate * 100.0,
                         ev.kinematics.handbrake_rate * 100.0,
                         ev.kinematics.car_cam_fraction * 100.0,
                         ev.kinematics.cam_toggles_per_min,
