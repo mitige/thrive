@@ -37,7 +37,7 @@ build_args() { # $1 = "k=v k=v"
   ARGS=()
   for k in "${BASE_KEYS[@]}"; do ARGS+=("--$k" "${cfg[$k]}"); done
 }
-ORDER=(dusk_off dusk_es_off small_lr ent0 es_off ep1)
+ORDER=(small_lr ent0 ep1 dusk_es_off es_off)
 [ -f "$OUT/summary.tsv" ] || printf 'arm\toverrides\twin_rate\tW-D-L\tci95\tgoals\tckpt_sha256\tfinished\n' > "$OUT/summary.tsv"
 
 wait_headroom() {

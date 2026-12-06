@@ -155,6 +155,10 @@ pub struct GpuPpoStepReport {
     /// empty when the exact reward set is inactive.
     #[serde(default)]
     pub slater_counters: Vec<f32>,
+    /// Learner goals for/against per opponent slice in this rollout (`(label, for, against)`),
+    /// excluding symmetric both-teams self-play arenas (where the two counts are the same agent).
+    #[serde(default)]
+    pub slice_goals: Vec<(String, i64, i64)>,
 }
 
 impl GpuRlWorkspace {
@@ -930,6 +934,26 @@ impl GpuRlWorkspace {
                 goals_against += (o1 - o0) as i64;
             }
         }
+        let mut slice_goals: Vec<(String, i64, i64)> = Vec::with_capacity(opponents.len());
+        for sl in opponents {
+            let a0 = sl.arena_start.max(self.sp_both_teams_arenas).min(self.n_arenas);
+            let a1 = sl.arena_end.min(self.n_arenas);
+            if a1 <= a0 {
+                continue;
+            }
+            let (mut gf, mut ga) = (0i64, 0i64);
+            for a in a0..a1 {
+                let (b0, o0) = scores_before[a];
+                let (b1, o1) = scores_after[a];
+                if b1 >= b0 {
+                    gf += (b1 - b0) as i64;
+                }
+                if o1 >= o0 {
+                    ga += (o1 - o0) as i64;
+                }
+            }
+            slice_goals.push((sl.opponent.label(), gf, ga));
+        }
         let rh_h = self.env.stream.clone_dtoh(&self.buf.rew_h)?;
         let rg_h = self.env.stream.clone_dtoh(&self.buf.rew_g)?;
         let mean_rew_h = (rh_h.iter().map(|&v| v as f64).sum::<f64>() / rh_h.len().max(1) as f64) as f32;
@@ -1511,6 +1535,7 @@ impl GpuRlWorkspace {
             grad_norm: (gnorm_sum / uc) as f32,
             had_nonfinite,
             slater_counters,
+            slice_goals,
             vram_mib,
         })
     }

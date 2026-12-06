@@ -605,6 +605,18 @@ pub enum GpuBrainOpponent<'a> {
     LiveSelfPlay { k_passes: usize },
 }
 
+impl GpuBrainOpponent<'_> {
+    /// Short label for logs (`self-play`, `supersonic-tactical`, boss id, or snapshot id).
+    pub fn label(&self) -> String {
+        match self {
+            Self::CorpusBoss { id, .. } => id.clone(),
+            Self::SupersonicTactical => "supersonic-tactical".into(),
+            Self::BrainSnapshot { id, .. } => id.clone(),
+            Self::LiveSelfPlay { .. } => "self-play".into(),
+        }
+    }
+}
+
 /// Per-slice opponent assignment across arenas `[arena_start..arena_end)` for mixed league rollouts.
 pub struct ArenaOpponentSlice<'a> {
     pub arena_start: usize,

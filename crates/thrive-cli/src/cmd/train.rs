@@ -447,6 +447,8 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
     let kl_lr_hi = args.kl_lr_max.max(0.05);
     let kl_lr_lo = 0.45_f32.min(kl_lr_hi);
     let mut kl_lr_mult = 1.0_f32.min(kl_lr_hi);
+    // Cumulative learner goals for/against per opponent label over this run (diagnostic only).
+    let mut slice_goal_totals: std::collections::BTreeMap<String, (i64, i64)> = Default::default();
     let mut iters_since_reset: usize = 0;
 
     for iter in 0..args.iterations {
@@ -768,6 +770,13 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             &mut rng,
         )?;
         total_events += rep.transitions as u64;
+        for (l, f, a) in &rep.slice_goals {
+            // Historical snapshots are keyed by family so the pinned start (`hist_snaps[0]`) is
+            // tracked on its own; per-iteration ids of bosses are kept as-is.
+            let e = slice_goal_totals.entry(l.clone()).or_insert((0, 0));
+            e.0 += f;
+            e.1 += a;
+        }
         span.sample_vram();
 
         // Adaptive Schulman KL trust-region LR controller tuned for 16,384-sample low-variance updates
@@ -815,6 +824,24 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             );
             println!("{line}");
             log.log_line(&line);
+            if !rep.slice_goals.is_empty() {
+                let parts: Vec<String> = rep
+                    .slice_goals
+                    .iter()
+                    .map(|(l, f, a)| format!("{l} {f}:{a}"))
+                    .collect();
+                let cum: Vec<String> = slice_goal_totals
+                    .iter()
+                    .map(|(l, (f, a))| format!("{l} {f}:{a}"))
+                    .collect();
+                let sg = format!(
+                    "    [Slices] learner goals for:against | this iter: {} || run total: {}",
+                    parts.join(" | "),
+                    cum.join(" | ")
+                );
+                println!("{sg}");
+                log.log_line(&sg);
+            }
             if rep.slater_counters.len() >= 15 {
                 let c = &rep.slater_counters;
                 let per_k = 1000.0 / (rep.transitions.max(1) as f32);
