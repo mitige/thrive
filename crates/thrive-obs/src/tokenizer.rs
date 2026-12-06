@@ -272,6 +272,7 @@ struct CanonCarRecord {
     steadiness: f32,
     in_fov: bool,
     obs_age_secs: f32,
+    has_been_seen: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -561,6 +562,7 @@ pub fn build_canonical_observation(
                 steadiness: pc.steadiness,
                 in_fov: pc.seen.in_fov,
                 obs_age_secs: pc.seen.obs_age_secs,
+                has_been_seen: pc.seen.has_been_seen,
             };
             if rec.is_ally {
                 allies.push(rec);
@@ -593,6 +595,7 @@ pub fn build_canonical_observation(
                 steadiness: 1.0,
                 in_fov: true,
                 obs_age_secs: 0.0,
+                has_been_seen: true,
             };
             if rec.is_ally {
                 allies.push(rec);
@@ -627,6 +630,7 @@ pub fn build_canonical_observation(
         ta.total_cmp(&tb)
             .then_with(|| a.pos.distance_sq(ego_pos).total_cmp(&b.pos.distance_sq(ego_pos)))
             .then_with(|| a.pos.x.total_cmp(&b.pos.x))
+            .then_with(|| a.pos.y.total_cmp(&b.pos.y))
     });
 
     let write_car_token = |obs: &mut CanonicalObservation, tok_idx: usize, rec: &CanonCarRecord| {
@@ -836,12 +840,22 @@ pub fn build_canonical_observation(
             || (ball_pos.x.abs() < 5.0
                 && ball_pos.y.abs() < 5.0
                 && ball_vel.length_sq() < 1.0);
-        // Canonical kickoff priority: closest to ball among ego + teammates (tie-break by canonical x)
+        // Canonical kickoff priority: closest to ball among ego + seen teammates.
+        // On distance-tied symmetric kickoffs (`|d_ego - d_ally| <= 10 uu`), tie-break in the
+        // team-inverted (pre-`mirror_x`) frame where `-X` is team-left (facing `+Y` opponent goal),
+        // so the true team-left car gets `1.0` and team-right gets `0.0` (180° Blue<->Orange
+        // invariant; X-mirror invariant for all non-kickoff and asymmetric kickoff states, and
+        // intentionally breaks X-mirror symmetry only on tied kickoffs per Rocket League convention).
+        let ego_inv_x = if sym.mirror_x { -ego_pos.x } else { ego_pos.x };
         let ego_ball_d = ego_pos.distance(ball_pos);
         let is_left_goes = is_kickoff
             && allies.iter().all(|a| {
+                if !a.has_been_seen {
+                    return true;
+                }
                 let ad = a.pos.distance(ball_pos);
-                ego_ball_d + 10.0 < ad || ((ego_ball_d - ad).abs() <= 10.0 && ego_pos.x <= a.pos.x)
+                let ally_inv_x = if sym.mirror_x { -a.pos.x } else { a.pos.x };
+                ego_ball_d + 10.0 < ad || ((ego_ball_d - ad).abs() <= 10.0 && ego_inv_x <= ally_inv_x)
             });
 
         let to_own = own_goal - ball_pos;

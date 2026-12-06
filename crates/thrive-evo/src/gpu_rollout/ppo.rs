@@ -2,7 +2,7 @@
 //! `GpuRlWorkspace::collect_and_update` rollout + minibatch update step.
 
 use anyhow::{Result, ensure};
-use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use thrive_brain::{
@@ -161,6 +161,34 @@ pub struct GpuPpoStepReport {
     pub slice_goals: Vec<(String, i64, i64)>,
 }
 
+/// Partition `total_chunks` evenly across `n_groups` gradient-accumulation steps so zero full
+/// minibatches are wasted. The first `total_chunks % n_groups` groups receive `base + 1` chunks
+/// and the rest receive `base` chunks.
+fn balanced_chunk_groups(
+    total_chunks: usize,
+    mb: usize,
+    target_eff_mb: usize,
+) -> Vec<(usize, usize)> {
+    if total_chunks == 0 {
+        return Vec::new();
+    }
+    let chunks_per_group = ((target_eff_mb as f64) / (mb.max(1) as f64)).max(1.0);
+    let n_groups = ((total_chunks as f64) / chunks_per_group)
+        .round()
+        .max(1.0) as usize;
+    let n_groups = n_groups.clamp(1, total_chunks);
+    let base = total_chunks / n_groups;
+    let rem = total_chunks % n_groups;
+    let mut ranges = Vec::with_capacity(n_groups);
+    let mut cur = 0usize;
+    for g in 0..n_groups {
+        let len = base + usize::from(g < rem);
+        ranges.push((cur, cur + len));
+        cur += len;
+    }
+    ranges
+}
+
 impl GpuRlWorkspace {
     /// Collect one full GPU-resident rollout (`rollout_steps × B_agents`) against a mixed slice
     /// of opponents (self-play, historical snapshots, calibrated corpus bosses, AND League Exploiters!)
@@ -311,6 +339,22 @@ impl GpuRlWorkspace {
         let scores_before = self.arenas.download_scores()?;
         let t_steps = self.buf.t_steps;
         let mut total_neural_agent_steps: usize = 0;
+
+        // Zero any non-fused slice's recurrent CfC `z_prev` whenever its opponent snapshot id,
+        // GPU weight pointer, or arena range changes between iterations!
+        for (si, sl) in opponents.iter().enumerate() {
+            let (oid, dptr) = match &sl.opponent {
+                GpuBrainOpponent::BrainSnapshot { id, snap, .. } => {
+                    let (ptr, _guard) = snap.w_bf16.device_ptr(&self.env.stream);
+                    (id.clone(), ptr)
+                }
+                other => (other.label(), 0u64),
+            };
+            self.sync_slice_opponent_id(si, oid, dptr, sl.arena_start, sl.arena_end)?;
+        }
+        if self.slice_opp_id.len() > opponents.len() {
+            self.slice_opp_id.truncate(opponents.len());
+        }
 
         // =====================================================================
         // 1. Zero-roundtrip GPU Parallel Rollout (Fused Blue + LiveSelfPlay!)
@@ -625,6 +669,8 @@ impl GpuRlWorkspace {
                 self.vm.step_motor_tick(&mut self.arenas)?;
                 self.arenas.step_ticks(1)?;
             }
+            // Flush delay ring & camera snap if an arena reset on the final tick (k = tick_skip - 1).
+            self.vm.flush_post_step_resets(&self.arenas)?;
 
             // Exact stateful GigaLearn Slater classes (per-arena book/attempt/aerial state machines).
             if slater_on {
@@ -713,6 +759,29 @@ impl GpuRlWorkspace {
                         .launch(gcfg)?;
                 }
             }
+            if stage_id <= 4 && trap_id == 0 && cfg.use_elite {
+                self.ops.apply_cam_info_bonus(
+                    &self.env,
+                    &self.blue_cars_d,
+                    b_agents,
+                    stage_id,
+                    trap_id,
+                    &self.arenas.arena_time,
+                    &self.arenas.ball_pos,
+                    &self.arenas.ball_vel,
+                    &self.arenas.car_pos,
+                    &self.prev_car_flags,
+                    &self.arenas.car_flags,
+                    &self.step_done,
+                    &self.sampled_b.cont_u01,
+                    &self.sampled_b.bin_taken,
+                    &self.vm.cam_state,
+                    &self.vm.seen_ball,
+                    &self.vm.seen_cars,
+                    &mut self.step_rew_h,
+                    &mut self.step_rew_g,
+                )?;
+            }
             if slater_on {
                 self.ops.apply_slater_rewards(
                     &self.env,
@@ -727,7 +796,9 @@ impl GpuRlWorkspace {
                 )?;
             }
 
-            // Keep CAPS prev_mu strictly X-mirror equivariant (KS-5) & reset-safe across goal/kickoff resets!
+            // Keep CAPS prev_mu strictly X-mirror equivariant (KS-5), reset-safe on the FIRST step
+            // of a new episode (comparing PRE-step `prev_kick` vs step t-1's `prev_caps_kick`!),
+            // and takeoff-safe (`ground -> air` copies `mu_t[2..5]` to `prev_mu[2..5]`).
             {
                 let bi = b_agents as i32;
                 let first_i = if t == 0 { 1i32 } else { 0i32 };
@@ -743,8 +814,10 @@ impl GpuRlWorkspace {
                         .arg(&bi)
                         .arg(&first_i)
                         .arg(&self.blue_cars_d)
-                        .arg(&self.arenas.kickoff_idx)
                         .arg(&self.prev_kick)
+                        .arg(&self.prev_caps_kick)
+                        .arg(&self.prev_car_flags)
+                        .arg(&self.prev_caps_flags)
                         .arg(&self.mirror_x_b)
                         .arg(&self.prev_mir_b)
                         .arg(&self.sampled_b.cont_mean_u01)
@@ -827,13 +900,19 @@ impl GpuRlWorkspace {
             self.env
                 .stream
                 .memcpy_dtod(&self.mirror_x_b.slice(0..b_agents), &mut self.prev_mir_b)?;
+            self.env
+                .stream
+                .memcpy_dtod(&self.prev_kick, &mut self.prev_caps_kick)?;
+            self.env
+                .stream
+                .memcpy_dtod(&self.prev_car_flags, &mut self.prev_caps_flags)?;
         }
 
-        // Bootstrap values at step T for exact GAE (zero host roundtrip!)
+        // Bootstrap values at step T for exact GAE (read-only peek: never mutates vision/camera/RNG state!)
         {
             let orig_bb = self.brain_in_b.batch_size;
             self.brain_in_b.batch_size = b_agents;
-            self.vm.update_vision_and_build_obs(
+            self.vm.peek_vision_and_build_obs(
                 &self.arenas,
                 &self.blue_cars_d,
                 b_agents,
@@ -985,8 +1064,6 @@ impl GpuRlWorkspace {
         let mut c_loss_sum = 0.0_f64;
         let mut w_loss_sum = 0.0_f64;
         let mut ent_sum = 0.0_f64;
-        let mut clip_sum = 0.0_f64;
-        let mut kl_sum = 0.0_f64;
         let mut gnorm_sum = 0.0_f64;
         let mut had_nonfinite = false;
         let mut upd_cnt = 0usize;
@@ -1013,23 +1090,25 @@ impl GpuRlWorkspace {
                 self.perm.swap(i, j);
             }
             let total_chunks = self.perm.len() / mb;
-            // 16,384 effective batch size (GigaLearnPPO/Nexto standard) -> ~12 goals per AdamW step,
-            // 8x lower sparse-goal gradient variance, zero extra VRAM via gradient accumulation!
+            // 16,384 target effective batch size (GigaLearnPPO/Nexto standard) partitioned evenly
+            // across n_groups so ZERO full rollout minibatches are dropped!
             let target_eff_mb = 16384usize;
-            let accum_steps = target_eff_mb.div_ceil(mb).clamp(1, (total_chunks / 2).max(1));
-            let usable_chunks = (total_chunks / accum_steps) * accum_steps;
-            let total_groups = (usable_chunks / accum_steps).max(1);
+            let groups = balanced_chunk_groups(total_chunks, mb, target_eff_mb);
+            let total_groups = groups.len().max(1);
             let sample_stride = if total_groups <= 16 { 1 } else { 4 };
-            let inv_b = 1.0 / (mb * accum_steps) as f32;
             let mut ep_clip_sum = 0.0_f64;
             let mut ep_kl_sum = 0.0_f64;
             let mut ep_clip_cnt = 0usize;
-            for (ci, chunk) in self.perm.chunks_exact(mb).take(usable_chunks).enumerate() {
-                let in_group = ci % accum_steps;
-                let is_group_start = in_group == 0;
-                let is_group_end = in_group + 1 == accum_steps;
-                let g_idx = ci / accum_steps;
-                let sample_m = is_group_end && ((g_idx % sample_stride == sample_stride - 1) || (ci + 1 == usable_chunks));
+            for (g_idx, &(g_start, g_end)) in groups.iter().enumerate() {
+                let group_len = g_end - g_start;
+                let inv_b = 1.0 / (mb * group_len) as f32;
+                let had_prior_update = upd_cnt >= 1;
+                for ci in g_start..g_end {
+                    let chunk = &self.perm[ci * mb..(ci + 1) * mb];
+                    let is_group_start = ci == g_start;
+                    let is_group_end = ci + 1 == g_end;
+                    let sample_m = is_group_end
+                        && ((g_idx % sample_stride == sample_stride - 1) || (g_idx + 1 == total_groups));
                 self.mb_sc.gather_from(&self.env, &self.ops, &self.buf, chunk)?;
                 if use_ks {
                     self.mb_sc.gather_ks_from(&self.env, &self.ops, &self.buf)?;
@@ -1242,18 +1321,21 @@ impl GpuRlWorkspace {
                         false,
                     )?;
 
-                    // Mean-preserving Harmonic Beta concentration ceiling (h_max = 5.0 gnd / 4.0 air -> crisp
-                    // deterministic eval parity without blurring!) + hard cap max_conc=30 + gentle binary floor
+                    // Mean-preserving Harmonic Beta concentration ceiling (active axes ONLY via cont_mask!)
+                    // + hard cap max_conc=30 + binary entropy floor gated proportionally on ent_coef.
                     let max_conc = 30.0;
                     let conc_k = if stage_id <= 4 { 0.003 } else { 0.0015 };
+                    let ent_scale = (cfg.ent_coef / 0.005_f32).clamp(0.0, 1.0);
                     let tether_k = if is_trap { 0.0 } else { 0.008 };
                     self.ops.actor_reg_and_tether(
                         &self.env,
                         actor_g_ref,
                         actor_h_ref,
+                        &self.mb_sc.cont_mask,
                         &self.mb_sc.bin_mask,
                         max_conc,
                         conc_k,
+                        ent_scale,
                         tether_k,
                         inv_b,
                         inv_b,
@@ -1408,12 +1490,14 @@ impl GpuRlWorkspace {
                     c_loss_sum += c_loss;
                     w_loss_sum += w_loss;
                     ent_sum += ent_m;
-                    clip_sum += clip_m;
-                    kl_sum += kl_m;
                     metric_cnt += 1;
-                    ep_clip_sum += clip_m;
-                    ep_kl_sum += kl_m;
-                    ep_clip_cnt += 1;
+                    // Only accumulate KL/clip into early-stop averages AFTER at least 1 AdamW step
+                    // (the very first group forward pass is on un-updated rollout weights where KL == 0).
+                    if had_prior_update {
+                        ep_clip_sum += clip_m;
+                        ep_kl_sum += kl_m;
+                        ep_clip_cnt += 1;
+                    }
                     // Schulman KL + clip trust-region early stop after a completed accumulated step!
                     if is_group_end
                         && !cfg.freeze_actors
@@ -1422,6 +1506,7 @@ impl GpuRlWorkspace {
                     {
                         break 'ppo_epochs;
                     }
+                }
                 }
             }
             if !cfg.freeze_actors
@@ -1433,76 +1518,183 @@ impl GpuRlWorkspace {
             }
         }
 
+        // True post-update KL (Schulman k3: (exp(lr) - 1) - lr) & clip fraction audit over up to 16
+        // shuffled rollout chunks (<= 4,096 transitions) evaluated at exact rollout parity (`k_rollout`).
+        let mut post_kl = 0.0_f32;
+        let mut post_clip = 0.0_f32;
+        let total_chunks_all = self.perm.len() / mb;
+        if !cfg.freeze_actors && upd_cnt > 0 && total_chunks_all > 0 {
+            let n_audit = total_chunks_all.min(16);
+            let use_merged_audit = !fast_hego_only && self.infer_sc.max_batch >= mb;
+            if use_merged_audit {
+                self.merged_self
+                    .refresh_from_brain(&self.env, kernels, brain, cfg.k_rollout)?;
+            }
+            let audit_ppo_cfg = CtPpoLossConfig {
+                clip_eps: cfg.clip_eps,
+                ent_coef: 0.0,
+                caps_t_coef: 0.0,
+                grad_scale: 0.0,
+            };
+            let eps = cfg.clip_eps as f64;
+            let mut audit_kl_sum = 0.0_f64;
+            let mut audit_clip_sum = 0.0_f64;
+            let mut audit_n = 0usize;
+            for chunk in self.perm.chunks_exact(mb).take(n_audit) {
+                self.mb_sc.gather_from(&self.env, &self.ops, &self.buf, chunk)?;
+                let (ht_opt, tr_opt) = if fast_hego_only {
+                    (
+                        Some(brain.forward_heads_from_hego(&self.env, kernels, &self.mb_sc.hego, mb)?),
+                        None,
+                    )
+                } else if use_merged_audit {
+                    brain.forward_infer_merged(
+                        &self.env,
+                        kernels,
+                        &self.merged_self,
+                        &self.mb_sc.input,
+                        cfg.k_rollout,
+                        false,
+                        &mut self.infer_sc,
+                    )?;
+                    (None, None)
+                } else {
+                    (
+                        None,
+                        Some(brain.forward(
+                            &self.env,
+                            kernels,
+                            &self.mb_sc.input,
+                            LoopControl::fixed(cfg.k_rollout),
+                        )?),
+                    )
+                };
+                let ag_ref = if let Some(ref ht) = ht_opt {
+                    &ht.actor_g_out
+                } else if let Some(ref tr) = tr_opt {
+                    &tr.actor_g_out
+                } else {
+                    &self.infer_sc.actor_g_out
+                };
+                self.ops.split_actor_17(
+                    &self.env,
+                    ag_ref,
+                    &mut self.mb_sc.raw_ab,
+                    &mut self.mb_sc.bin_logits,
+                    mb,
+                )?;
+                kernels.beta_bernoulli_ctppo_loss_masked(
+                    &self.env,
+                    &self.mb_sc.raw_ab,
+                    &self.mb_sc.cont_u01,
+                    &self.mb_sc.cont_mask,
+                    &self.mb_sc.prev_mu,
+                    &self.mb_sc.bin_logits,
+                    &self.mb_sc.bin_taken,
+                    &self.mb_sc.bin_mask,
+                    &self.mb_sc.old_logp_g,
+                    &self.mb_sc.adv_g,
+                    &self.mb_sc.input.dt_e,
+                    &mut self.mb_sc.d_raw_ab,
+                    &mut self.mb_sc.d_bin_logits,
+                    None,
+                    Some(&mut self.mb_sc.logp_tmp),
+                    None,
+                    None,
+                    mb,
+                    ACTOR_CONT,
+                    ACTOR_BIN,
+                    audit_ppo_cfg,
+                )?;
+                let lp_new = self.env.stream.clone_dtoh(&self.mb_sc.logp_tmp)?;
+                let lp_old = self.env.stream.clone_dtoh(&self.mb_sc.old_logp_g)?;
+                for (&n, &o) in lp_new.iter().zip(&lp_old) {
+                    let lr = ((n - o) as f64).clamp(-10.0, 10.0);
+                    let r = lr.exp();
+                    audit_kl_sum += (r - 1.0) - lr;
+                    if (r - 1.0).abs() > eps {
+                        audit_clip_sum += 1.0;
+                    }
+                    audit_n += 1;
+                }
+            }
+            if audit_n > 0 {
+                post_kl = (audit_kl_sum / audit_n as f64) as f32;
+                post_clip = (audit_clip_sum / audit_n as f64) as f32;
+            }
+        }
+
         // Ultra-fast cached-h_ego critic-only refinement (2 extra head-only passes -> < 0.3s/iter, pushes Critic EV 0.36 -> 0.72+!)
+        // Balanced zero-waste chunking + 4-group AdamW (0, 0, c_lr, 0) so world_model/veto/exit_probe
+        // are NOT stepped with grad == 0 and step_trunk/step_actor/step_aux stay untouched!
         if !cfg.freeze_actors && cfg.lr > 0.0 {
             let total_chunks = self.perm.len() / mb;
-            let c_accum = 8192usize.div_ceil(mb).clamp(1, (total_chunks / 2).max(1));
-            let c_usable = (total_chunks / c_accum) * c_accum;
-            let c_inv_b = 1.0 / (mb * c_accum) as f32;
+            let c_groups = balanced_chunk_groups(total_chunks, mb, 8192);
             let c_lr = (cfg.lr * 2.5).min(3.5e-4);
             for _cep in 0..2 {
                 for i in (1..self.perm.len()).rev() {
                     let j = (rng.next_u64() as usize) % (i + 1);
                     self.perm.swap(i, j);
                 }
-                for (ci, chunk) in self.perm.chunks_exact(mb).take(c_usable).enumerate() {
-                    let in_g = ci % c_accum;
-                    if in_g == 0 {
-                        brain.params.zero_grad(&self.env, &brain.ops)?;
-                    }
-                    self.mb_sc.gather_from(&self.env, &self.ops, &self.buf, chunk)?;
-                    let ht = brain.forward_heads_from_hego(&self.env, kernels, &self.mb_sc.hego, mb)?;
-                    brain.ops.hl_gauss_critic_fwd_bwd(
-                        &self.env,
-                        &ht.critic_proxy_logits,
-                        Some(&self.mb_sc.ret_h),
-                        &mut self.mb_sc.ev_tmp,
-                        Some(&mut self.mb_sc.d_cp),
-                        None,
-                        mb,
-                        CRITIC_BINS,
-                        CRITIC_V_MIN,
-                        CRITIC_V_MAX,
-                        CRITIC_SIGMA,
-                        cfg.critic_coef * 0.5 * c_inv_b,
-                    )?;
-                    brain.ops.hl_gauss_critic_fwd_bwd(
-                        &self.env,
-                        &ht.critic_canon_logits,
-                        Some(&self.mb_sc.ret_g),
-                        &mut self.mb_sc.ev_tmp,
-                        Some(&mut self.mb_sc.d_cc),
-                        None,
-                        mb,
-                        CRITIC_BINS,
-                        CRITIC_V_MIN,
-                        CRITIC_V_MAX,
-                        CRITIC_SIGMA,
-                        cfg.critic_coef * 0.5 * c_inv_b,
-                    )?;
-                    brain.backward_heads_from_hego(
-                        &self.env,
-                        kernels,
-                        &self.mb_sc.hego,
-                        &ht,
-                        None,
-                        None,
-                        Some(&self.mb_sc.d_cp),
-                        Some(&self.mb_sc.d_cc),
-                    )?;
-                    if in_g + 1 == c_accum {
-                        let (_, nonfin) = optim.step_with_split_lr(
+                for &(g_start, g_end) in &c_groups {
+                    let group_len = g_end - g_start;
+                    let c_inv_b = 1.0 / (mb * group_len) as f32;
+                    brain.params.zero_grad(&self.env, &brain.ops)?;
+                    for ci in g_start..g_end {
+                        let chunk = &self.perm[ci * mb..(ci + 1) * mb];
+                        self.mb_sc.gather_from(&self.env, &self.ops, &self.buf, chunk)?;
+                        let ht = brain.forward_heads_from_hego(&self.env, kernels, &self.mb_sc.hego, mb)?;
+                        brain.ops.hl_gauss_critic_fwd_bwd(
+                            &self.env,
+                            &ht.critic_proxy_logits,
+                            Some(&self.mb_sc.ret_h),
+                            &mut self.mb_sc.ev_tmp,
+                            Some(&mut self.mb_sc.d_cp),
+                            None,
+                            mb,
+                            CRITIC_BINS,
+                            CRITIC_V_MIN,
+                            CRITIC_V_MAX,
+                            CRITIC_SIGMA,
+                            cfg.critic_coef * 0.5 * c_inv_b,
+                        )?;
+                        brain.ops.hl_gauss_critic_fwd_bwd(
+                            &self.env,
+                            &ht.critic_canon_logits,
+                            Some(&self.mb_sc.ret_g),
+                            &mut self.mb_sc.ev_tmp,
+                            Some(&mut self.mb_sc.d_cc),
+                            None,
+                            mb,
+                            CRITIC_BINS,
+                            CRITIC_V_MIN,
+                            CRITIC_V_MAX,
+                            CRITIC_SIGMA,
+                            cfg.critic_coef * 0.5 * c_inv_b,
+                        )?;
+                        brain.backward_heads_from_hego(
                             &self.env,
                             kernels,
-                            &brain.ops,
-                            &mut brain.params,
-                            0.0,
-                            0.0,
-                            c_lr,
+                            &self.mb_sc.hego,
+                            &ht,
+                            None,
+                            None,
+                            Some(&self.mb_sc.d_cp),
+                            Some(&self.mb_sc.d_cc),
                         )?;
-                        if nonfin {
-                            had_nonfinite = true;
-                        }
+                    }
+                    let (_, nonfin) = optim.step_with_4group_lr(
+                        &self.env,
+                        kernels,
+                        &brain.ops,
+                        &mut brain.params,
+                        0.0,
+                        0.0,
+                        c_lr,
+                        0.0,
+                    )?;
+                    if nonfin {
+                        had_nonfinite = true;
                     }
                 }
             }
@@ -1530,8 +1722,8 @@ impl GpuRlWorkspace {
             critic_ev,
             wm_loss: (w_loss_sum / mc) as f32,
             mean_entropy: (ent_sum / mc) as f32,
-            clip_fraction: (clip_sum / mc) as f32,
-            approx_kl: (kl_sum / mc) as f32,
+            clip_fraction: post_clip,
+            approx_kl: post_kl,
             grad_norm: (gnorm_sum / uc) as f32,
             had_nonfinite,
             slater_counters,

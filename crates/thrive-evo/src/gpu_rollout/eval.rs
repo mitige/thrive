@@ -31,9 +31,162 @@ pub struct GpuKinematicSummary {
     pub cam_toggles_per_min: f32,
     pub mean_abs_steer: f32,
     pub mean_abs_throttle: f32,
+    /// Exact all-active-blue-cars executed jump button rate (`[0, 1]`).
+    #[serde(default)]
+    pub jump_rate: f32,
+    /// Exact all-active-blue-cars executed boost button rate (`[0, 1]`).
+    #[serde(default)]
+    pub boost_rate: f32,
+    /// Exact all-active-blue-cars executed handbrake button rate (`[0, 1]`).
+    #[serde(default)]
+    pub handbrake_rate: f32,
+    /// Exact all-active-blue-cars mean `|pitch|`.
+    #[serde(default)]
+    pub mean_abs_pitch: f32,
     /// Subsampled per-step raw controls `[throttle, steer, pitch, yaw, roll, jump, boost, hb]`
-    /// for offline/Turing spectral & discriminator analysis.
+    /// sampled uniformly across all active Blue cars & arenas over the match.
     pub control_trace: Vec<[f32; 8]>,
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+macro_rules! mirror_antithetic_slice {
+    ($stream:expr, $buf:expr, $m_pert:expr) => {{
+        let m: usize = $m_pert;
+        let mut host = $stream.clone_dtoh(&$buf)?;
+        debug_assert_eq!(host.len() % m, 0);
+        let stride = host.len() / m;
+        for pair in 0..(m / 2) {
+            let src = (2 * pair) * stride;
+            let dst = (2 * pair + 1) * stride;
+            host.copy_within(src..src + stride, dst);
+        }
+        $stream.memcpy_htod(&host, &mut $buf)?;
+    }};
+}
+
+fn mirror_vm_antithetic_pairs(vm: &mut GpuVisionMotorBatch, m_pert: usize) -> Result<()> {
+    let stream = &vm.env.stream;
+    mirror_antithetic_slice!(stream, vm.last_kickoff_seen, m_pert);
+    mirror_antithetic_slice!(stream, vm.cam_state, m_pert);
+    mirror_antithetic_slice!(stream, vm.own_glide, m_pert);
+    mirror_antithetic_slice!(stream, vm.seen_ball, m_pert);
+    mirror_antithetic_slice!(stream, vm.seen_cars, m_pert);
+    mirror_antithetic_slice!(stream, vm.seen_pads, m_pert);
+    mirror_antithetic_slice!(stream, vm.motor_persona, m_pert);
+    mirror_antithetic_slice!(stream, vm.motor_axes, m_pert);
+    mirror_antithetic_slice!(stream, vm.motor_osc, m_pert);
+    mirror_antithetic_slice!(stream, vm.motor_btns, m_pert);
+    mirror_antithetic_slice!(stream, vm.motor_meta, m_pert);
+    mirror_antithetic_slice!(stream, vm.agent_rng, m_pert);
+    Ok(())
+}
+
+struct KinAccum {
+    blue_cars: Vec<i32>,
+    n_games: usize,
+    ctrl_len: usize,
+    dt_pair: f32,
+    trace_stride: u64,
+    prev_ctrl: Vec<Option<[f32; 8]>>,
+    trace: Vec<[f32; 8]>,
+    stick_speed_sum: f64,
+    dwell_cnt: u64,
+    boost_toggle_cnt: u64,
+    abs_steer_sum: f64,
+    abs_thr_sum: f64,
+    abs_pitch_sum: f64,
+    jmp_cnt: u64,
+    bst_cnt: u64,
+    hb_cnt: u64,
+    seen: u64,
+    pair_n: u64,
+}
+
+impl KinAccum {
+    fn new(blue_cars: Vec<i32>, n_games: usize, reg_steps: usize, dt_pair: f32) -> Self {
+        let n_blue = blue_cars.len().max(1);
+        let est_total = (reg_steps / 2).max(1).saturating_mul(n_blue);
+        let mut stride = (est_total / 4000).max(1);
+        if n_blue > 1 && stride > 1 {
+            while gcd_usize(stride, n_blue) != 1 {
+                stride += 1;
+            }
+        }
+        Self {
+            prev_ctrl: vec![None; blue_cars.len()],
+            blue_cars,
+            n_games,
+            ctrl_len: n_games * MAX_CARS_PER_ARENA * 8,
+            dt_pair,
+            trace_stride: stride as u64,
+            trace: Vec::new(),
+            stick_speed_sum: 0.0,
+            dwell_cnt: 0,
+            boost_toggle_cnt: 0,
+            abs_steer_sum: 0.0,
+            abs_thr_sum: 0.0,
+            abs_pitch_sum: 0.0,
+            jmp_cnt: 0,
+            bst_cnt: 0,
+            hb_cnt: 0,
+            seen: 0,
+            pair_n: 0,
+        }
+    }
+
+    fn ingest_batch(&mut self, ctrl_h: &[f32], done_h: &[u32], slots: usize) {
+        for s in 0..slots {
+            let c_base = s * self.ctrl_len;
+            let d_base = s * self.n_games;
+            for (bi, &cidx_i) in self.blue_cars.iter().enumerate() {
+                let cidx = cidx_i as usize;
+                let a = cidx / MAX_CARS_PER_ARENA;
+                if done_h[d_base + a] != 0 {
+                    self.prev_ctrl[bi] = None;
+                    continue;
+                }
+                let off = c_base + cidx * 8;
+                let mut arr = [0.0_f32; 8];
+                arr.copy_from_slice(&ctrl_h[off..off + 8]);
+                if arr[1].abs() < 0.06 && arr[2].abs() < 0.06 {
+                    self.dwell_cnt += 1;
+                }
+                self.abs_steer_sum += arr[1].abs() as f64;
+                self.abs_thr_sum += arr[0].abs() as f64;
+                self.abs_pitch_sum += arr[2].abs() as f64;
+                if arr[5] > 0.5 {
+                    self.jmp_cnt += 1;
+                }
+                if arr[6] > 0.5 {
+                    self.bst_cnt += 1;
+                }
+                if arr[7] > 0.5 {
+                    self.hb_cnt += 1;
+                }
+                if let Some(prev) = self.prev_ctrl[bi] {
+                    let ds = ((arr[1] - prev[1]).powi(2) + (arr[2] - prev[2]).powi(2)).sqrt();
+                    self.stick_speed_sum += (ds / self.dt_pair) as f64;
+                    if (arr[6] > 0.5) != (prev[6] > 0.5) {
+                        self.boost_toggle_cnt += 1;
+                    }
+                    self.pair_n += 1;
+                }
+                self.prev_ctrl[bi] = Some(arr);
+                if self.seen % self.trace_stride == 0 && self.trace.len() < 8000 {
+                    self.trace.push(arr);
+                }
+                self.seen += 1;
+            }
+        }
+    }
 }
 
 /// Complete report from GPU full-match evaluation of `GpuBrain` vs an opponent.
@@ -169,15 +322,20 @@ pub fn gpu_eval_brain_vs_opponent(
 
     let max_ticks = ((match_secs + 120.0) * 120.0) as usize;
     let max_steps = max_ticks / tick_skip;
+    let reg_steps = (((match_secs * 120.0) as usize) / tick_skip).max(1);
     let mut total_agent_events = 0u64;
-    let mut kin_trace: Vec<[f32; 8]> = Vec::new();
-    let mut prev_c0: Option<[f32; 8]> = None;
-    let mut stick_speed_sum = 0.0_f64;
-    let mut dwell_cnt = 0u64;
-    let mut boost_toggle_cnt = 0u64;
-    let mut abs_steer_sum = 0.0_f64;
-    let mut abs_thr_sum = 0.0_f64;
-    let mut kin_n = 0u64;
+    let ctrl_len = n_games * MAX_CARS_PER_ARENA * 8;
+    let stage_cap = (4 * 1024 * 1024 / (ctrl_len.max(1) * 4)).clamp(1, 30);
+    let mut kin_stage = if record_kinematics {
+        Some((
+            env.alloc_f32(stage_cap * ctrl_len)?,
+            env.alloc_u32(stage_cap * n_games)?,
+            0usize,
+            KinAccum::new(blue_cars_h.clone(), n_games, reg_steps, 2.0 * dt_ev),
+        ))
+    } else {
+        None
+    };
 
     for step in 0..max_steps {
         if let Some(p) = boss_pool.as_mut() {
@@ -297,6 +455,7 @@ pub fn gpu_eval_brain_vs_opponent(
         }
 
         // Exact 120 Hz motor + delay-ring + 3D physics stepping
+        arenas.clear_step_events()?;
         for _ in 0..tick_skip {
             vm_blue.push_delay_ring(&arenas)?;
             vm_blue.step_motor_tick(&mut arenas)?;
@@ -306,32 +465,46 @@ pub fn gpu_eval_brain_vs_opponent(
             }
             arenas.step_ticks(1)?;
         }
+        vm_blue.flush_post_step_resets(&arenas)?;
+        if let Some(vo) = vm_orange.as_mut() {
+            vo.flush_post_step_resets(&arenas)?;
+        }
 
-        // Subsampled kinematic telemetry for T3 Turing audit (1 download every 4 steps on arena 0..4)
-        if record_kinematics && (step % 2 == 0) && kin_trace.len() < 4000 {
-            let host_ctrl = env.stream.clone_dtoh(&arenas.car_controls.slice(0..8))?;
-            let mut arr = [0.0_f32; 8];
-            arr.copy_from_slice(&host_ctrl[0..8]);
-            if let Some(prev) = prev_c0 {
-                let ds = ((arr[1] - prev[1]).powi(2) + (arr[2] - prev[2]).powi(2)).sqrt();
-                stick_speed_sum += (ds / (2.0 * dt_ev)) as f64;
-                if arr[1].abs() < 0.06 && arr[2].abs() < 0.06 {
-                    dwell_cnt += 1;
-                }
-                if (arr[6] > 0.5) != (prev[6] > 0.5) {
-                    boost_toggle_cnt += 1;
-                }
-                abs_steer_sum += arr[1].abs() as f64;
-                abs_thr_sum += arr[0].abs() as f64;
-                kin_n += 1;
+        // Batched GPU-staged all-active-Blue-cars kinematic telemetry (zero per-step host sync!)
+        if let Some((ctrl_stage, done_stage, slot, acc)) = kin_stage.as_mut()
+            && step % 2 == 0
+        {
+            let c_off = (*slot) * ctrl_len;
+            let d_off = (*slot) * n_games;
+            env.stream.memcpy_dtod(
+                &arenas.car_controls,
+                &mut ctrl_stage.slice_mut(c_off..c_off + ctrl_len),
+            )?;
+            env.stream.memcpy_dtod(
+                &arenas.match_done,
+                &mut done_stage.slice_mut(d_off..d_off + n_games),
+            )?;
+            *slot += 1;
+            if *slot == stage_cap {
+                let ctrl_h = env.stream.clone_dtoh(&ctrl_stage.slice(0..(*slot) * ctrl_len))?;
+                let done_h = env.stream.clone_dtoh(&done_stage.slice(0..(*slot) * n_games))?;
+                acc.ingest_batch(&ctrl_h, &done_h, *slot);
+                *slot = 0;
             }
-            prev_c0 = Some(arr);
-            kin_trace.push(arr);
         }
 
         if (step + 1) % 60 == 0 && arenas.count_done()? == n_games {
             break;
         }
+    }
+
+    if let Some((ctrl_stage, done_stage, slot, acc)) = kin_stage.as_mut()
+        && *slot > 0
+    {
+        let ctrl_h = env.stream.clone_dtoh(&ctrl_stage.slice(0..(*slot) * ctrl_len))?;
+        let done_h = env.stream.clone_dtoh(&done_stage.slice(0..(*slot) * n_games))?;
+        acc.ingest_batch(&ctrl_h, &done_h, *slot);
+        *slot = 0;
     }
 
     let wall_secs = t0.elapsed().as_secs_f64();
@@ -355,18 +528,32 @@ pub fn gpu_eval_brain_vs_opponent(
     let elo_diff = 400.0 * (p_clamped / (1.0 - p_clamped)).log10();
 
     let (cc_frac, cam_checks_pm, cam_toggles_pm) = vm_blue.aggregate_vision_telemetry(&blue_cars_h)?;
-    let kn = kin_n.max(1) as f64;
-    let kinematics = GpuKinematicSummary {
-        samples: kin_trace.len(),
-        mean_stick_speed: (stick_speed_sum / kn) as f32,
-        dead_center_dwell: (dwell_cnt as f64 / kn) as f32,
-        boost_feather_rate: (boost_toggle_cnt as f64 / (kn * 2.0 * dt_ev as f64).max(1e-3)) as f32,
-        car_cam_fraction: cc_frac as f32,
-        cam_checks_per_min: cam_checks_pm as f32,
-        cam_toggles_per_min: cam_toggles_pm as f32,
-        mean_abs_steer: (abs_steer_sum / kn) as f32,
-        mean_abs_throttle: (abs_thr_sum / kn) as f32,
-        control_trace: kin_trace,
+    let kinematics = if let Some((_, _, _, acc)) = kin_stage {
+        let kn = acc.seen.max(1) as f64;
+        let pn = acc.pair_n.max(1) as f64;
+        GpuKinematicSummary {
+            samples: acc.seen as usize,
+            mean_stick_speed: (acc.stick_speed_sum / pn) as f32,
+            dead_center_dwell: (acc.dwell_cnt as f64 / kn) as f32,
+            boost_feather_rate: (acc.boost_toggle_cnt as f64 / (pn * 2.0 * dt_ev as f64).max(1e-3)) as f32,
+            car_cam_fraction: cc_frac as f32,
+            cam_checks_per_min: cam_checks_pm as f32,
+            cam_toggles_per_min: cam_toggles_pm as f32,
+            mean_abs_steer: (acc.abs_steer_sum / kn) as f32,
+            mean_abs_throttle: (acc.abs_thr_sum / kn) as f32,
+            jump_rate: (acc.jmp_cnt as f64 / kn) as f32,
+            boost_rate: (acc.bst_cnt as f64 / kn) as f32,
+            handbrake_rate: (acc.hb_cnt as f64 / kn) as f32,
+            mean_abs_pitch: (acc.abs_pitch_sum / kn) as f32,
+            control_trace: acc.trace,
+        }
+    } else {
+        GpuKinematicSummary {
+            car_cam_fraction: cc_frac as f32,
+            cam_checks_per_min: cam_checks_pm as f32,
+            cam_toggles_per_min: cam_toggles_pm as f32,
+            ..GpuKinematicSummary::default()
+        }
     };
 
     Ok(GpuBrainEvalReport {
@@ -430,6 +617,37 @@ pub fn gpu_eggroll_es_burst(
         1.0,
         gen_seed,
     )?;
+    if es_cfg.antithetic {
+        // Common Random Numbers (CRN): mirror initial arena state, kickoff formation, jitter,
+        // and arena_rng across antithetic pairs `(2*p, 2*p+1)` (`pair_idx = p / 2`) for variance reduction.
+        let s = &env.stream;
+        mirror_antithetic_slice!(s, arenas.ball_pos, m_pert);
+        mirror_antithetic_slice!(s, arenas.ball_vel, m_pert);
+        mirror_antithetic_slice!(s, arenas.ball_ang, m_pert);
+        mirror_antithetic_slice!(s, arenas.ball_last_touch_car, m_pert);
+        mirror_antithetic_slice!(s, arenas.ball_last_touch_team, m_pert);
+        mirror_antithetic_slice!(s, arenas.pad_respawn_at, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_pos, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_vel, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_rot, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_ang, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_surf_n, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_flip_tq, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_scalars, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_timers, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_flags, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_controls, m_pert);
+        mirror_antithetic_slice!(s, arenas.car_events, m_pert);
+        mirror_antithetic_slice!(s, arenas.arena_time, m_pert);
+        mirror_antithetic_slice!(s, arenas.time_remaining, m_pert);
+        mirror_antithetic_slice!(s, arenas.scores, m_pert);
+        mirror_antithetic_slice!(s, arenas.step_goal_event, m_pert);
+        mirror_antithetic_slice!(s, arenas.match_done, m_pert);
+        mirror_antithetic_slice!(s, arenas.kickoff_idx, m_pert);
+        mirror_antithetic_slice!(s, arenas.in_overtime, m_pert);
+        mirror_antithetic_slice!(s, arenas.step_tick, m_pert);
+        mirror_antithetic_slice!(s, arenas.arena_rng, m_pert);
+    }
     let team_sizes = vec![team_size; n_arenas];
     let (blue_cars_h, orange_cars_h) = collect_team_car_indices(&team_sizes);
     let n_blue = blue_cars_h.len(); // M * (app * 2)
@@ -444,6 +662,9 @@ pub fn gpu_eggroll_es_burst(
         cm_b[c as usize] = 1;
     }
     vm_blue.set_controlled_mask(&cm_b)?;
+    if es_cfg.antithetic {
+        mirror_vm_antithetic_pairs(&mut vm_blue, m_pert)?;
+    }
 
     let mut brain_in_b = BrainInputBatch::alloc_empty(&env, n_blue)?;
     let mut mirror_x_b = env.alloc_u32(n_blue)?;
@@ -473,6 +694,9 @@ pub fn gpu_eggroll_es_burst(
                 cm[c as usize] = 1;
             }
             vo.set_controlled_mask(&cm)?;
+            if es_cfg.antithetic {
+                mirror_vm_antithetic_pairs(&mut vo, m_pert)?;
+            }
             (Some(vo), Some(BrainInputBatch::alloc_empty(&env, n_orange)?), Some(env.alloc_u32(n_orange)?))
         }
         GpuBrainOpponent::LiveSelfPlay { .. } => {
@@ -482,6 +706,9 @@ pub fn gpu_eggroll_es_burst(
                 cm[c as usize] = 1;
             }
             vo.set_controlled_mask(&cm)?;
+            if es_cfg.antithetic {
+                mirror_vm_antithetic_pairs(&mut vo, m_pert)?;
+            }
             (Some(vo), Some(BrainInputBatch::alloc_empty(&env, n_orange)?), Some(env.alloc_u32(n_orange)?))
         }
         _ => (None, None, None),
@@ -560,6 +787,7 @@ pub fn gpu_eggroll_es_burst(
         )?;
         vm_blue.sample_actor_to_motor(&arenas, &blue_cars_d, n_blue, &pert_actor, &mirror_x_b, false, false, None)?;
 
+        arenas.clear_step_events()?;
         for _ in 0..tick_skip {
             vm_blue.push_delay_ring(&arenas)?;
             vm_blue.step_motor_tick(&mut arenas)?;
@@ -568,6 +796,10 @@ pub fn gpu_eggroll_es_burst(
                 vo.step_motor_tick(&mut arenas)?;
             }
             arenas.step_ticks(1)?;
+        }
+        vm_blue.flush_post_step_resets(&arenas)?;
+        if let Some(vo) = vm_orange.as_mut() {
+            vo.flush_post_step_resets(&arenas)?;
         }
     }
 

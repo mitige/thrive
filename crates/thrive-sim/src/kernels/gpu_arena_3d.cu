@@ -273,6 +273,14 @@ __device__ __forceinline__ M3 m3_orthonormalize(M3 m) {
     V3 u2 = vnorm_or(vcross(f, l), v3(0,0,1));
     return m3_from_cols(f, l, u2);
 }
+__device__ __forceinline__ M3 m3_from_fwd_up(V3 fwd_hint, V3 up_dir, V3 fallback_fwd) {
+    V3 u = vnorm_or(up_dir, v3(0.0f, 0.0f, 1.0f));
+    V3 f_proj = vsub(fwd_hint, vmul(u, vdot(fwd_hint, u)));
+    V3 f = vnorm_or(f_proj, fallback_fwd);
+    V3 l = vnorm_or(vcross(u, f), v3(0.0f, 1.0f, 0.0f));
+    f = vnorm_or(vcross(l, u), fallback_fwd);
+    return m3_from_cols(f, l, u);
+}
 __device__ __forceinline__ M3 load_rot(const float* buf, int idx) {
     const float* r = buf + idx * 9;
     return m3_from_cols(
@@ -725,6 +733,8 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
     float side_sign = (sm64_f32(rng) < 0.5f) ? 1.0f : -1.0f;
     float x_sign = (sm64_f32(rng) < 0.5f) ? 1.0f : -1.0f;
     V3 bp = v3(0, 0, BALL_R), bv = v3(0, 0, 0);
+    int s2_is_backboard = 0;
+    int s3_is_ceiling = 0;
 
     if (scenario == 1) {
         // Aerial / redirect
@@ -732,8 +742,8 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
         bv = v3((sm64_f32(rng) - 0.5f) * 1400.0f, side_sign * (400.0f + sm64_f32(rng) * 1100.0f), 150.0f + sm64_f32(rng) * 420.0f);
     } else if (scenario == 2) {
         // Wall / Backboard double-tap
-        int is_backboard = (sm64_f32(rng) < 0.55f) ? 1 : 0;
-        if (is_backboard) {
+        s2_is_backboard = (sm64_f32(rng) < 0.55f) ? 1 : 0;
+        if (s2_is_backboard) {
             bp = v3((sm64_f32(rng) - 0.5f) * 2200.0f, side_sign * (3800.0f + sm64_f32(rng) * 900.0f), 680.0f + sm64_f32(rng) * 750.0f);
             bv = v3((sm64_f32(rng) - 0.5f) * 700.0f, side_sign * (600.0f + sm64_f32(rng) * 900.0f), 120.0f + sm64_f32(rng) * 350.0f);
         } else {
@@ -741,9 +751,15 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
             bv = v3(-x_sign * (200.0f + sm64_f32(rng) * 500.0f), side_sign * (400.0f + sm64_f32(rng) * 700.0f), 300.0f + sm64_f32(rng) * 400.0f);
         }
     } else if (scenario == 3) {
-        // Ceiling / Flip-reset setup
-        bp = v3(x_sign * (1200.0f + sm64_f32(rng) * 1600.0f), side_sign * (600.0f + sm64_f32(rng) * 2000.0f), 850.0f + sm64_f32(rng) * 600.0f);
-        bv = v3(-x_sign * (150.0f + sm64_f32(rng) * 350.0f), side_sign * (450.0f + sm64_f32(rng) * 550.0f), 180.0f + sm64_f32(rng) * 280.0f);
+        // Ceiling drop (50%) / Flip-reset setup (50%)
+        s3_is_ceiling = (sm64_f32(rng) < 0.50f) ? 1 : 0;
+        if (s3_is_ceiling) {
+            bp = v3(x_sign * (600.0f + sm64_f32(rng) * 1400.0f), side_sign * (600.0f + sm64_f32(rng) * 1800.0f), 1400.0f + sm64_f32(rng) * 320.0f);
+            bv = v3(-x_sign * (120.0f + sm64_f32(rng) * 280.0f), side_sign * (450.0f + sm64_f32(rng) * 500.0f), -60.0f + sm64_f32(rng) * 180.0f);
+        } else {
+            bp = v3(x_sign * (1200.0f + sm64_f32(rng) * 1600.0f), side_sign * (600.0f + sm64_f32(rng) * 2000.0f), 850.0f + sm64_f32(rng) * 600.0f);
+            bv = v3(-x_sign * (150.0f + sm64_f32(rng) * 350.0f), side_sign * (450.0f + sm64_f32(rng) * 550.0f), 180.0f + sm64_f32(rng) * 280.0f);
+        }
     } else if (scenario == 4) {
         // Low-boost save / shadow defense
         bp = v3((sm64_f32(rng) - 0.5f) * 2600.0f, side_sign * (1600.0f + sm64_f32(rng) * 1800.0f), 180.0f + sm64_f32(rng) * 550.0f);
@@ -773,20 +789,79 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
         int local_s = (s >= 3) ? (s - 3) : s;
         int active = (local_s < ts) ? 1 : 0;
         float tsign = (team == 0) ? -1.0f : 1.0f;
+        int is_att = ((side_sign > 0.0f && team == 0) || (side_sign < 0.0f && team == 1)) ? 1 : 0;
 
         float cx, cy, cz = OCT_REST_H;
         int grounded = 1;
+        int set_has_jumped = 0;
+        float init_flip_timer = -1.0f;
+        int custom_rot = 0;
+        M3 crot = m3_from_yaw(0.0f);
+        int custom_surf = 0;
+        V3 csurf_n = v3(0.0f, 0.0f, 1.0f);
         float cboost = 25.0f + sm64_f32(rng) * 75.0f;
         V3 cv = v3(0,0,0);
 
-        if (scenario == 4 && ((side_sign > 0.0f && team == 1) || (side_sign < 0.0f && team == 0))) {
-            // Defending team on low-boost save
-            cx = (local_s == 0) ? ((sm64_f32(rng) - 0.5f) * 1200.0f) : (x_sign * 900.0f);
+        if (scenario == 1 && is_att && local_s == 0 && sm64_f32(rng) < 0.60f) {
+            // Primary attacker spawned airborne (60%), pitched toward ball with active dodge window
+            cx = clampf(bp.x + (sm64_f32(rng) - 0.5f) * 700.0f, -3400.0f, 3400.0f);
+            cy = clampf(bp.y - side_sign * (420.0f + sm64_f32(rng) * 580.0f), -4400.0f, 4400.0f);
+            cz = clampf(bp.z - 120.0f + (sm64_f32(rng) - 0.5f) * 260.0f, 350.0f, 950.0f);
+            V3 to_b = vsub(bp, v3(cx, cy, cz));
+            V3 aim = vnorm_or(
+                v3(to_b.x + (sm64_f32(rng) - 0.5f) * 180.0f, to_b.y, fmaxf(to_b.z, 80.0f)),
+                v3(0.0f, side_sign, 0.30f)
+            );
+            V3 up_h = (fabsf(aim.z) > 0.95f) ? v3(1.0f, 0.0f, 0.0f) : v3(0.0f, 0.0f, 1.0f);
+            crot = m3_orthonormalize(m3_from_cols(aim, v3(0.0f, 1.0f, 0.0f), up_h));
+            custom_rot = 1;
+            float aspd = 700.0f + sm64_f32(rng) * 650.0f;
+            cv = vclamp_len(vadd(vmul(aim, aspd), v3(0.0f, 0.0f, 120.0f)), 1650.0f);
+            grounded = 0;
+            set_has_jumped = 1;
+            init_flip_timer = 0.15f + sm64_f32(rng) * 0.45f;
+            cboost = 45.0f + sm64_f32(rng) * 50.0f;
+        } else if (scenario == 2 && is_att && local_s == 0 && sm64_f32(rng) < 0.50f) {
+            // Primary attacker spawned flush on flat side wall or backboard (50%), strictly clear
+            // of corner bevels, floor/ceiling coves, and goal opening/crossbar.
+            V3 wall_n;
+            V3 fb_fwd;
+            if (s2_is_backboard) {
+                wall_n = v3(0.0f, -side_sign, 0.0f);
+                fb_fwd = v3(0.0f, 0.0f, 1.0f);
+                cx = clampf(bp.x + (sm64_f32(rng) - 0.5f) * 900.0f, -2400.0f, 2400.0f);
+                cy = side_sign * (FIELD_HALF_L - 18.0f);
+                float min_cz = (fabsf(cx) < GOAL_HALF_W + 120.0f) ? 760.0f : 450.0f;
+                cz = clampf(bp.z - 80.0f + (sm64_f32(rng) - 0.5f) * 240.0f, min_cz, 1150.0f);
+            } else {
+                wall_n = v3(-x_sign, 0.0f, 0.0f);
+                fb_fwd = v3(0.0f, side_sign, 0.0f);
+                cx = x_sign * (FIELD_HALF_W - 18.0f);
+                cy = clampf(bp.y - side_sign * (350.0f + sm64_f32(rng) * 450.0f), -3200.0f, 3200.0f);
+                cz = clampf(bp.z - 60.0f + (sm64_f32(rng) - 0.5f) * 260.0f, 450.0f, 1150.0f);
+            }
+            V3 fwd_h = vsub(bp, v3(cx, cy, cz));
+            crot = m3_from_fwd_up(fwd_h, wall_n, fb_fwd);
+            custom_rot = 1;
+            custom_surf = 1;
+            csurf_n = wall_n;
+            float wspd = 500.0f + sm64_f32(rng) * 750.0f;
+            cv = vmul(crot.c0, wspd);
+            grounded = 1;
+            cboost = 50.0f + sm64_f32(rng) * 50.0f;
+        } else if (scenario == 4 && !is_att) {
+            // Defending team on low-boost save (separate local_s == 1 and 2 in 3v3)
+            if (local_s == 0) {
+                cx = (sm64_f32(rng) - 0.5f) * 1200.0f;
+            } else if (local_s == 1) {
+                cx = x_sign * 750.0f;
+            } else {
+                cx = -x_sign * 750.0f;
+            }
             cy = -tsign * (-3600.0f - sm64_f32(rng) * 1100.0f); // near own goal
             cboost = sm64_f32(rng) * 28.0f;
         } else if (scenario == 6) {
             // Fast-break / shot-finish: attackers lined up behind ball with pace, defenders back-post!
-            int is_att = ((side_sign > 0.0f && team == 0) || (side_sign < 0.0f && team == 1)) ? 1 : 0;
             if (is_att && local_s == 0) {
                 cx = clampf(bp.x + (sm64_f32(rng) - 0.5f) * 700.0f, -3400.0f, 3400.0f);
                 cy = clampf(bp.y - side_sign * (420.0f + sm64_f32(rng) * 650.0f), -4400.0f, 4400.0f);
@@ -804,14 +879,36 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
                 cy = clampf(bp.y + side_sign * (900.0f + sm64_f32(rng) * 1600.0f), -4700.0f, 4700.0f);
                 cboost = 25.0f + sm64_f32(rng) * 60.0f;
             }
-        } else if (scenario == 3 && local_s == 0 && ((side_sign > 0.0f && team == 0) || (side_sign < 0.0f && team == 1))) {
-            // Airborne attacker positioned underneath/behind ball for flip-reset / air-dribble
-            cx = clampf(bp.x - x_sign * 220.0f, -3400.0f, 3400.0f);
-            cy = clampf(bp.y - side_sign * 340.0f, -4400.0f, 4400.0f);
-            cz = clampf(bp.z - 140.0f, 260.0f, 1500.0f);
+        } else if (scenario == 3 && local_s == 0 && is_att) {
             grounded = 0;
             cboost = 60.0f + sm64_f32(rng) * 40.0f;
-            cv = v3(bv.x * 0.8f, bv.y * 0.9f, bv.z * 0.6f + 120.0f);
+            if (s3_is_ceiling) {
+                // Ceiling drop / ceiling shot: inverted under ceiling with infinite flip timer
+                cx = clampf(bp.x - x_sign * 140.0f, -3200.0f, 3200.0f);
+                cy = clampf(bp.y - side_sign * 260.0f, -4000.0f, 4000.0f);
+                cz = FIELD_CEIL_Z - 22.0f;
+                V3 fwd_h = v3(bp.x - cx, bp.y - cy, 0.0f);
+                crot = m3_from_fwd_up(fwd_h, v3(0.0f, 0.0f, -1.0f), v3(0.0f, side_sign, 0.0f));
+                custom_rot = 1;
+                cv = v3(bv.x * 0.85f, bv.y * 0.95f, -40.0f);
+                set_has_jumped = 0;
+                init_flip_timer = -1.0f;
+            } else {
+                // Airborne attacker underneath/behind ball for flip-reset / air-dribble
+                cx = clampf(bp.x - x_sign * 220.0f, -3400.0f, 3400.0f);
+                cy = clampf(bp.y - side_sign * 340.0f, -4400.0f, 4400.0f);
+                cz = clampf(bp.z - 140.0f, 260.0f, 1500.0f);
+                V3 aim = vnorm_or(vsub(bp, v3(cx, cy, cz)), v3(0.0f, side_sign, 0.25f));
+                V3 up_h = (fabsf(aim.z) > 0.95f) ? v3(1.0f, 0.0f, 0.0f) : v3(0.0f, 0.0f, 1.0f);
+                crot = m3_orthonormalize(m3_from_cols(aim, v3(0.0f, 1.0f, 0.0f), up_h));
+                custom_rot = 1;
+                cv = vclamp_len(
+                    v3(bv.x * 0.85f + aim.x * 160.0f, bv.y * 0.92f + aim.y * 160.0f, bv.z * 0.65f + 130.0f),
+                    1750.0f
+                );
+                set_has_jumped = 1;
+                init_flip_timer = 0.40f + sm64_f32(rng) * 0.55f;
+            }
         } else if (local_s == 0) {
             // First man near ball on team's defensive side
             cx = clampf(bp.x + (sm64_f32(rng) - 0.5f) * 1400.0f, -3500.0f, 3500.0f);
@@ -822,18 +919,41 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
             cy = clampf(bp.y + tsign * (1500.0f + sm64_f32(rng) * 2200.0f), -4700.0f, 4700.0f);
         }
 
-        V3 cp = v3(cx, cy, cz);
-        V3 to_ball = vsub(bp, cp);
-        float yaw = atan2f(to_ball.y, to_ball.x) + (sm64_f32(rng) - 0.5f) * 0.45f;
-        if (grounded) {
-            float spd = 300.0f + sm64_f32(rng) * 1100.0f;
-            cv = v3(cosf(yaw) * spd, sinf(yaw) * spd, 0.0f);
+        // Project inside 45-deg corner-bevel perimeter (`|x| + |y| <= 7900 < 8064`)
+        float sum_xy = fabsf(cx) + fabsf(cy);
+        if (sum_xy > 7900.0f) {
+            float sc_xy = 7900.0f / sum_xy;
+            cx *= sc_xy;
+            cy *= sc_xy;
         }
+
+        V3 cp = v3(cx, cy, cz);
+        M3 rot_use = crot;
+        if (!custom_rot) {
+            V3 to_ball = vsub(bp, cp);
+            float yaw = atan2f(to_ball.y, to_ball.x) + (sm64_f32(rng) - 0.5f) * 0.45f;
+            rot_use = m3_from_yaw(yaw);
+            if (grounded) {
+                float spd = 300.0f + sm64_f32(rng) * 1100.0f;
+                cv = v3(cosf(yaw) * spd, sinf(yaw) * spd, 0.0f);
+            }
+        }
+        int cidx = a * 6 + s;
         spawn_car_clean(
-            a * 6 + s, cp, cv, m3_from_yaw(yaw),
+            cidx, cp, cv, rot_use,
             cboost, now, grounded, active,
             car_pos, car_vel, car_rot, car_ang, car_surf_n, car_flip_tq, car_scalars, car_timers, car_flags
         );
+        if (custom_surf) {
+            car_surf_n[cidx * 3 + 0] = csurf_n.x;
+            car_surf_n[cidx * 3 + 1] = csurf_n.y;
+            car_surf_n[cidx * 3 + 2] = csurf_n.z;
+        }
+        if (set_has_jumped) {
+            car_flags[cidx] |= CF_HAS_JUMPED;
+            car_scalars[cidx * CS_STRIDE + CS_FLIP_TIMER] = init_flip_timer;
+            car_timers[cidx * CT_STRIDE + CT_FLIP_TIMER] = (double)init_flip_timer;
+        }
     }
 }
 
@@ -923,11 +1043,16 @@ extern "C" __global__ void arena3d_init(
 extern "C" __global__ void arena3d_clear_step_events(
     int n_arenas,
     float* car_events,
-    int* step_goal_event
+    int* step_goal_event,
+    unsigned int* car_flags
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n_arenas) {
         step_goal_event[idx] = 0;
+    }
+    int total_cars = n_arenas * 6;
+    for (int c = idx; c < total_cars; c += gridDim.x * blockDim.x) {
+        car_flags[c] &= ~CF_GOT_FLIP_RESET;
     }
     int total_ce = n_arenas * 6 * CE_STRIDE;
     for (int i = idx; i < total_ce; i += gridDim.x * blockDim.x) {
@@ -990,8 +1115,8 @@ extern "C" __global__ void arena3d_step_cars(
         return;
     }
 
-    // Clear per-tick got_flip_reset
-    flags &= ~CF_GOT_FLIP_RESET;
+    // Latch CF_GOT_FLIP_RESET across multi-tick decision intervals; cleared in arena3d_clear_step_events
+    int got_flip_reset = (flags & CF_GOT_FLIP_RESET) ? 1 : 0;
     sc[CS_LAST_TIME] = now;
     tm[CT_LAST_TIME] += dt_d;
 
@@ -1551,6 +1676,7 @@ extern "C" __global__ void arena3d_step_cars(
     if (can_flip) new_fl |= CF_CAN_FLIP;
     if (is_flipping) new_fl |= CF_IS_FLIPPING;
     if (prev_jump) new_fl |= CF_PREV_JUMP;
+    if (got_flip_reset) new_fl |= CF_GOT_FLIP_RESET;
     if (has_flip_reset) new_fl |= CF_HAS_FLIP_RESET;
     if (is_boosting) new_fl |= CF_IS_BOOSTING;
     if (is_supersonic) new_fl |= CF_IS_SUPERSONIC;
@@ -1719,8 +1845,14 @@ extern "C" __global__ void arena3d_step_world(
                         float other_away = vdot(vv, vel_dir);
                         if (speed_towards <= other_away) continue;
                         M3 ra = load_rot(car_rot, ca);
-                        float support_x = (vdot(dir_to, ra.c0) >= 0.0f) ? OCT_HX : -OCT_HX;
-                        if (OCT_OFF_X + support_x <= BUMP_MIN_FWD) continue;
+                        M3 rv = load_rot(car_rot, cv);
+                        V3 att_off = v3(OCT_OFF_X, OCT_OFF_Y, OCT_OFF_Z);
+                        V3 att_obb_c = vadd(pa, m3_mul_v(ra, att_off));
+                        V3 vic_obb_c = vadd(pv, m3_mul_v(rv, att_off));
+                        V3 rel_local = m3_tmul_v(ra, vsub(vic_obb_c, att_obb_c));
+                        float local_contact_x = clampf(rel_local.x, -OCT_HX, OCT_HX);
+                        float local_dir_x = vdot(dir_to, ra.c0);
+                        if (OCT_OFF_X + local_contact_x <= BUMP_MIN_FWD || local_dir_x <= 0.35f) continue;
                         int same_team = ((ai < 3) == (vi2 < 3)) ? 1 : 0;
                         if ((fa & CF_IS_SUPERSONIC) && !same_team) {
                             car_flags[cv] |= CF_IS_DEMOLISHED;
@@ -1732,7 +1864,6 @@ extern "C" __global__ void arena3d_step_world(
                             int vic_ground = (fv & CF_ON_GROUND) ? 1 : 0;
                             float base = bump_vel_curve_dev(speed_towards, vic_ground);
                             float up_amt = bump_up_curve_dev(speed_towards);
-                            M3 rv = load_rot(car_rot, cv);
                             V3 hit_up = vic_ground ? rv.c2 : v3(0,0,1);
                             V3 nvel = vadd(vv, vadd(vmul(vel_dir, base), vmul(hit_up, up_amt)));
                             car_vel[cv*3+0] = nvel.x; car_vel[cv*3+1] = nvel.y; car_vel[cv*3+2] = nvel.z;

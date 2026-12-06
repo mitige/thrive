@@ -323,6 +323,7 @@ impl GpuArenaBatch {
                 .arg(&n)
                 .arg(&mut self.car_events)
                 .arg(&mut self.step_goal_event)
+                .arg(&mut self.car_flags)
                 .launch(cfg)?;
         }
         Ok(())
@@ -448,18 +449,25 @@ impl GpuArenaBatch {
         }
         let mut b_slot = 0usize;
         let mut o_slot = 3usize;
+        let mut last_touch_slot: i32 = -1;
         for car in &world.cars {
             let slot = if car.team == Team::Blue {
+                if b_slot >= 3 {
+                    continue;
+                }
                 let x = b_slot;
                 b_slot += 1;
                 x
             } else {
+                if o_slot >= 6 {
+                    continue;
+                }
                 let x = o_slot;
                 o_slot += 1;
                 x
             };
-            if slot >= 6 {
-                continue;
+            if world.ball.last_touch_car == Some(car.id) {
+                last_touch_slot = slot as i32;
             }
             cp[slot * 3] = car.pos.x;
             cp[slot * 3 + 1] = car.pos.y;
@@ -547,7 +555,7 @@ impl GpuArenaBatch {
         self.env.stream.memcpy_htod(&tr, &mut self.time_remaining)?;
         let mut ltc = self.env.stream.clone_dtoh(&self.ball_last_touch_car)?;
         let mut ltt = self.env.stream.clone_dtoh(&self.ball_last_touch_team)?;
-        ltc[0] = world.ball.last_touch_car.map(|id| (id - 1) as i32).unwrap_or(-1);
+        ltc[0] = last_touch_slot;
         ltt[0] = match world.ball.last_touch_team {
             Some(Team::Blue) => 0,
             Some(Team::Orange) => 1,

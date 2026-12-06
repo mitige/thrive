@@ -53,6 +53,7 @@ pub struct GpuRolloutOps {
     pub(super) fn_gather_ks_mb: CudaFunction,
     pub(super) fn_slater_step: CudaFunction,
     pub(super) fn_apply_slater: CudaFunction,
+    pub(super) fn_apply_cam_bonus: CudaFunction,
 }
 
 impl GpuRolloutOps {
@@ -84,6 +85,7 @@ impl GpuRolloutOps {
             fn_gather_ks_mb: m.load_function("ro_gather_ks_minibatch")?,
             fn_slater_step: m.load_function("ro_slater_step")?,
             fn_apply_slater: m.load_function("ro_apply_slater_rewards")?,
+            fn_apply_cam_bonus: m.load_function("ro_apply_cam_info_bonus")?,
         })
     }
 
@@ -93,9 +95,11 @@ impl GpuRolloutOps {
         env: &CudaEnv,
         actor_g: &CudaSlice<f32>,
         actor_h: &CudaSlice<f32>,
+        cont_mask: &CudaSlice<u32>,
         bin_mask: &CudaSlice<u32>,
         max_conc: f32,
         conc_k: f32,
+        ent_scale: f32,
         tether_k: f32,
         grad_scale_g: f32,
         grad_scale_h: f32,
@@ -115,14 +119,72 @@ impl GpuRolloutOps {
                 .arg(&bi)
                 .arg(actor_g)
                 .arg(actor_h)
+                .arg(cont_mask)
                 .arg(bin_mask)
                 .arg(&max_conc)
                 .arg(&conc_k)
+                .arg(&ent_scale)
                 .arg(&tether_k)
                 .arg(&grad_scale_g)
                 .arg(&grad_scale_h)
                 .arg(d_actor_g)
                 .arg(d_actor_h)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Bounded active-camera info-gain bonus (`ro_apply_cam_info_bonus`, strictly `stage_id <= 4 && trap_mode == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_cam_info_bonus(
+        &self,
+        env: &CudaEnv,
+        agent_car_indices: &CudaSlice<i32>,
+        b: usize,
+        stage_id: i32,
+        trap_mode: i32,
+        arena_time: &CudaSlice<f32>,
+        ball_pos: &CudaSlice<f32>,
+        ball_vel: &CudaSlice<f32>,
+        car_pos: &CudaSlice<f32>,
+        prev_car_flags: &CudaSlice<u32>,
+        car_flags: &CudaSlice<u32>,
+        step_done: &CudaSlice<f32>,
+        cont_u01: &CudaSlice<f32>,
+        bin_taken: &CudaSlice<f32>,
+        cam_state: &CudaSlice<f32>,
+        seen_ball: &CudaSlice<f32>,
+        seen_cars: &CudaSlice<f32>,
+        rew_h: &mut CudaSlice<f32>,
+        rew_g: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let bi = b as i32;
+        let cfg = LaunchConfig {
+            grid_dim: (b.div_ceil(128) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.fn_apply_cam_bonus)
+                .arg(&bi)
+                .arg(agent_car_indices)
+                .arg(&stage_id)
+                .arg(&trap_mode)
+                .arg(arena_time)
+                .arg(ball_pos)
+                .arg(ball_vel)
+                .arg(car_pos)
+                .arg(prev_car_flags)
+                .arg(car_flags)
+                .arg(step_done)
+                .arg(cont_u01)
+                .arg(bin_taken)
+                .arg(cam_state)
+                .arg(seen_ball)
+                .arg(seen_cars)
+                .arg(rew_h)
+                .arg(rew_g)
                 .launch(cfg)?;
         }
         Ok(())

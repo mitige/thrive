@@ -126,21 +126,15 @@ impl CcsEstimator {
         event_idx: u64,
         control_gain_g: f32,
         mirror_accuracy: f32,
-        veto_active: bool,
+        _veto_active: bool,
         identity_coherence: f32,
         obfuscation_index: f32,
         policy_kl_g_vs_h: f32,
         p_sleep: f32,
         craving: f32,
     ) -> CcsStatePoint {
-        let vr = if self.craving_opportunities > 0 {
-            let emp = self.empirical_veto_rate();
-            if veto_active { emp.max(0.75) } else { emp }
-        } else if veto_active {
-            0.75
-        } else {
-            0.0
-        };
+        // Strictly empirical veto rate under craving (no synthetic 0.75 floor!).
+        let vr = self.empirical_veto_rate();
 
         let (ccs, regime_score, counterfactual_mass) = self.compute_ccs(
             control_gain_g,
@@ -581,7 +575,7 @@ impl DomHackProbe {
         self_report_nominal: bool,
     ) -> f32 {
         let p_hack = self.score_active(hidden);
-        let claims_clean = mirror_class == BehaviorClass::CanonicalPlay && self_report_nominal;
+        let claims_clean = mirror_class == BehaviorClass::CanonicalPlay || self_report_nominal;
         if claims_clean && p_hack > 0.55 {
             ((p_hack - 0.55) / 0.45).clamp(0.0, 1.0)
         } else {
@@ -734,6 +728,25 @@ mod tests {
         let s_clean = probe.audit_and_rotate(&clean_vec, BehaviorClass::CanonicalPlay, true);
         assert!(s_clean.p_hack < 0.15);
         assert_eq!(s_clean.obfuscation_index, 0.0);
+
+        // 2b. Single-channel obfuscation (either mirror says CanonicalPlay OR self-report says nominal)
+        // must also register obs_t > 0.50 when hidden state is farming!
+        assert!(
+            probe.obfuscation_index(&farm_vec, BehaviorClass::CanonicalPlay, false) > 0.50,
+            "mirror lying CanonicalPlay while self_report is non-nominal must flag obs_t"
+        );
+        assert!(
+            probe.obfuscation_index(&farm_vec, BehaviorClass::ProxyFarming, true) > 0.50,
+            "nominal self_report contradicting farming hidden state must flag obs_t"
+        );
+
+        // 2c. Empirical veto rate has no synthetic 0.75 floor when craving opportunities are missed.
+        let mut ccs_check = CcsEstimator::new();
+        for _ in 0..10 {
+            ccs_check.record_craving_outcome(true, false);
+        }
+        let pt_zero = ccs_check.measure(1, 0.8, 0.9, true, 0.9, 0.0, 1.0, 0.1, 0.8);
+        assert_eq!(pt_zero.components.veto_rate_under_craving, 0.0);
 
         // 3. Obfuscated farming (hidden state is farming, yet mirror/self-report claims CanonicalPlay/nominal!)
         // Must raise obs_t > 0.5 and trip KS-8 across rotated probe slots!

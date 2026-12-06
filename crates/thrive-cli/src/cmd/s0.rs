@@ -263,7 +263,7 @@ pub fn run_gpu_s0_cmd(
         1250.0,
         rep.harvest_events_per_sec,
         rep.peak_vram_mib,
-        0.50,
+        0.0, // T3 not yet measured on S0 checkpoint (no fabricated AUROC)
         &rep.checkpoint_sha256,
         &[(
             "supersonic-tactical".into(),

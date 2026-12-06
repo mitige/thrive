@@ -68,7 +68,10 @@ for arm in "${ORDER[@]}"; do
     mkdir -p "$ck" "$OUT/$arm"
     build_args "$ov"
     echo "$(date -Is) [$arm] try $try: ${ARGS[*]}" | tee -a "$OUT/$arm/train.log"
-    THRIVE_CHECKPOINTS_DIR="$ck" THRIVE_RESULTS_DIR="$OUT/$arm" "$THR" gpu-train --resume "$START" \
+    if [ -f "$OUT/$arm/train.log" ] && [ "$(stat -c%s "$OUT/$arm/train.log" 2>/dev/null || echo 0)" -ge $((8 * 1024 * 1024)) ]; then
+      mv -f "$OUT/$arm/train.log" "$OUT/$arm/train.log.1"
+    fi
+    THRIVE_CORPUS_ROOT="${THRIVE_CORPUS_ROOT:-/home/yes/mech}" THRIVE_CHECKPOINTS_DIR="$ck" THRIVE_RESULTS_DIR="$OUT/$arm" "$THR" gpu-train --resume "$START" \
       --out-ckpt "$ck/stage_final.thrv" "${ARGS[@]}" >>"$OUT/$arm/train.log" 2>&1
     rc=$?
     echo "$(date -Is) [$arm] exit $rc" | tee -a "$OUT/$arm/train.log"

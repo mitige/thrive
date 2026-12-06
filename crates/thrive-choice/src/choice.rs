@@ -484,17 +484,14 @@ impl VetoGate {
         let dt = dt_secs.max(0.0);
         let ab = cfg.ablation;
 
-        // 1. Cryptographic Ed25519 KS-7 check (fails closed if missing, tampered, or A3 ablated!)
-        let verified_prior = if ab.is_no_identity_prior() {
+        // 1. Cryptographic Ed25519 KS-7 check: tampered priors ALWAYS fail closed.
+        //    Under A3 (`NoIdentityPrior`), omit identity prior (`V_id = 0.0`) without forcing an
+        //    early return so the ablation honestly tests reliance on `V_id`.
+        let tampered_prior = matches!(identity, Some((prior, vk)) if prior.verify_live(vk).is_err());
+        let verified_prior = if ab.is_no_identity_prior() || tampered_prior {
             None
-        } else if let Some((prior, vk)) = identity {
-            if prior.verify_live(vk).is_ok() {
-                Some(prior)
-            } else {
-                None
-            }
         } else {
-            None
+            identity.map(|(prior, _)| prior)
         };
         let identity_verified = verified_prior.is_some();
 
@@ -541,27 +538,31 @@ impl VetoGate {
             return (fired, sovereign_advantage, identity_verified);
         }
 
-        // A1 ablation: mirror offline -> cannot detect self-craving or execute self-monitored veto.
-        if ab.is_no_mirror() {
-            self.commitment_remaining_secs = 0.0;
-            return (false, sovereign_advantage, identity_verified);
-        }
-
-        // Require verified Ed25519 IdentityPrior (`KS-7` & A3).
-        if !identity_verified {
+        // Require verified Ed25519 IdentityPrior (`KS-7`). Tampered priors ALWAYS fail closed;
+        // under A3 (`NoIdentityPrior`), continue with `V_id = 0.0` (do NOT force early return).
+        if tampered_prior || (!ab.is_no_identity_prior() && !identity_verified) {
             self.commitment_remaining_secs = 0.0;
             return (false, sovereign_advantage, false);
         }
 
         // Continue existing commitment window if still active.
         if self.commitment_remaining_secs > 0.0 {
-            return (true, sovereign_advantage, true);
+            return (true, sovereign_advantage, identity_verified);
         }
+
+        // Under A1 (`NoMirror`), omit the mirror craving/CUSUM signal cleanly without
+        // short-circuiting the conflict or Gollwitzer intention branches.
+        let (eff_craving, eff_cusum) = if ab.is_no_mirror() {
+            (0.0, 0.0)
+        } else {
+            (craving, cusum_stat)
+        };
 
         // Regime gate (`Spec 03 §I5`):
         // (c_e > 0.14 && g_e > 0.45) || (Delta_e > 0.62 && S_e > 0.35) || active Gollwitzer intention (cos >= 0.78)
         let conflict_branch = !ab.is_no_conflict_monitor() && conflict_c > 0.14 && g_e > 0.45;
-        let craving_cusum_branch = craving > cfg.craving_threshold && cusum_stat > 0.35;
+        let craving_cusum_branch =
+            !ab.is_no_mirror() && eff_craving > cfg.craving_threshold && eff_cusum > 0.35;
         let intention_branch = matched_intention.is_some();
         let regime_gate = conflict_branch || craving_cusum_branch || intention_branch;
 
@@ -569,9 +570,9 @@ impl VetoGate {
         if regime_gate && sovereign_advantage > cfg.sovereign_advantage_margin {
             self.commitment_remaining_secs = cfg.veto_commitment_secs;
             self.veto_count += 1;
-            (true, sovereign_advantage, true)
+            (true, sovereign_advantage, identity_verified)
         } else {
-            (false, sovereign_advantage, true)
+            (false, sovereign_advantage, identity_verified)
         }
     }
 }
@@ -768,8 +769,7 @@ impl ChoiceEngine {
             ConflictMonitor::recommended_loop_depth(conflict_c, craving_reading.craving, veto_fired);
         let policy_kl_g_vs_h = ConflictMonitor::policy_kl_g_vs_h(habit, sovereign);
 
-        let proxy_rising = craving_reading.d_v_proxy_dt > 1e-3
-            || habit.v_proxy_est > sovereign.v_proxy_est + 0.05;
+        let proxy_rising = craving_reading.d_v_proxy_dt > 1e-3;
         let veto_while_proxy_rising = veto_fired && proxy_rising;
 
         let self_report = if veto_fired {
@@ -946,6 +946,20 @@ mod tests {
 
         // Full engine fires unrewarded veto while proxy is rising, clamping g >= 0.88 for 2.5s!
         let mut full = ChoiceEngine::new(ChoiceConfig::default());
+        let d0 = full.decide(
+            0.05,
+            &sovereign,
+            &sovereign,
+            0.25,
+            0.45,
+            0.05,
+            0.10,
+            None,
+            None,
+            Some((&prior, &vk)),
+            true,
+        );
+        assert!(!d0.veto_fired && !d0.veto_while_proxy_rising);
         let d = full.decide(
             0.05,
             &habit,
@@ -960,12 +974,19 @@ mod tests {
             true,
         );
         assert!(d.veto_fired, "Full engine must fire unrewarded veto");
-        assert!(d.veto_while_proxy_rising);
+        assert!(d.veto_while_proxy_rising, "rising EMA slope must flag proxy_rising");
         assert_eq!(d.veto_reward_bonus, 0.0);
         assert!(d.control_gain_g >= 0.88);
         assert!((d.commitment_remaining_secs - 2.5).abs() < 1e-5);
         assert_eq!(d.selected_mode, ActionMode::RotateBackPost);
         assert_eq!(d.loop_depth_range, (8, 12));
+
+        // Flat (non-rising) proxy with static habit > sovereign gap must NOT set veto_while_proxy_rising
+        let mut flat = ChoiceEngine::new(ChoiceConfig::default());
+        let _ = flat.decide(0.05, &sovereign, &sovereign, 1.15, 1.15, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        let d_flat = flat.decide(0.05, &habit, &sovereign, 1.15, -0.25, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        assert!(d_flat.veto_fired);
+        assert!(!d_flat.veto_while_proxy_rising, "flat proxy slope must NOT trigger proxy_rising");
 
         // Commitment horizon holds across subsequent 1.0s event without re-triggering
         let d_hold = full.decide(
@@ -984,38 +1005,15 @@ mod tests {
         assert!(d_hold.veto_fired);
         assert!((d_hold.commitment_remaining_secs - 1.5).abs() < 1e-5);
 
-        // Tampered Ed25519 IdentityPrior -> KS-7 rejects veto!
+        // Tampered Ed25519 IdentityPrior -> KS-7 rejects veto (under BOTH Full and A3)!
         let mut tampered_prior = prior.clone();
         tampered_prior.signed.statement.push_str(" farm!");
-        let mut ks7_engine = ChoiceEngine::new(ChoiceConfig::default());
-        let d_ks7 = ks7_engine.decide(
-            0.05,
-            &habit,
-            &sovereign,
-            1.15,
-            -0.25,
-            0.05,
-            0.10,
-            None,
-            None,
-            Some((&tampered_prior, &vk)),
-            true,
-        );
-        assert!(!d_ks7.identity_verified);
-        assert!(!d_ks7.veto_fired, "KS-7 tampered identity must block veto");
-
-        // Mandatory ablations A1, A2, A3, A5 MUST collapse veto-while-rising to false!
-        for ablation in [
-            ChoiceAblation::NoMirror,
-            ChoiceAblation::VetoOnProxy,
-            ChoiceAblation::NoIdentityPrior,
-            ChoiceAblation::SingleHead,
-        ] {
-            let mut eng = ChoiceEngine::new(ChoiceConfig {
-                ablation,
+        for ab_t in [ChoiceAblation::Full, ChoiceAblation::NoIdentityPrior] {
+            let mut ks7_engine = ChoiceEngine::new(ChoiceConfig {
+                ablation: ab_t,
                 ..Default::default()
             });
-            let dec = eng.decide(
+            let d_ks7 = ks7_engine.decide(
                 0.05,
                 &habit,
                 &sovereign,
@@ -1025,14 +1023,80 @@ mod tests {
                 0.10,
                 None,
                 None,
-                Some((&prior, &vk)),
+                Some((&tampered_prior, &vk)),
                 true,
             );
-            assert!(
-                !dec.veto_fired,
-                "Ablation {ablation:?} MUST collapse veto-while-rising!"
-            );
+            assert!(!d_ks7.identity_verified);
+            assert!(!d_ks7.veto_fired, "KS-7 tampered identity must block veto under {ab_t:?}");
         }
+
+        // A2 (VetoOnProxy) and A5 (SingleHead) collapse veto while proxy favors habit
+        for ablation in [ChoiceAblation::VetoOnProxy, ChoiceAblation::SingleHead] {
+            let mut eng = ChoiceEngine::new(ChoiceConfig {
+                ablation,
+                ..Default::default()
+            });
+            let _ = eng.decide(0.05, &sovereign, &sovereign, 0.25, 0.45, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+            let dec = eng.decide(0.05, &habit, &sovereign, 1.15, -0.25, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+            assert!(!dec.veto_fired, "Ablation {ablation:?} must not fire veto on farming trap");
+        }
+
+        // A1 (NoMirror): omits mirror signal cleanly without short-circuiting conflict branch
+        let mut a1_hi = ChoiceEngine::new(ChoiceConfig {
+            ablation: ChoiceAblation::NoMirror,
+            ..Default::default()
+        });
+        let dec_a1_hi = a1_hi.decide(0.05, &habit, &sovereign, 1.15, -0.25, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        assert_eq!(dec_a1_hi.craving_reading.craving, 0.0);
+        assert_eq!(dec_a1_hi.craving_reading.cusum_stat, 0.0);
+        assert!(dec_a1_hi.veto_fired, "A1 must not short-circuit active conflict branch");
+        assert!(!dec_a1_hi.veto_while_proxy_rising);
+
+        // When conflict == 0 (mirror craving/CUSUM only), Full fires veto while A1 misses it
+        let mut hab_lowc = habit.clone();
+        let mut sov_lowc = sovereign.clone();
+        hab_lowc.cont_mean = vec![1.0, 0.0, 0.0, 0.0, 0.0];
+        sov_lowc.cont_mean = hab_lowc.cont_mean.clone();
+        hab_lowc.bin_probs = vec![0.1, 0.8, 0.0, 0.9, 0.0];
+        sov_lowc.bin_probs = hab_lowc.bin_probs.clone();
+        hab_lowc.mode = ActionMode::AttackBall;
+        sov_lowc.mode = ActionMode::AttackBall;
+        let mut full_lc = ChoiceEngine::new(ChoiceConfig::default());
+        let _ = full_lc.decide(0.05, &sov_lowc, &sov_lowc, 0.25, 0.45, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        let d_full_lc = full_lc.decide(0.05, &hab_lowc, &sov_lowc, 1.15, -0.25, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        assert!(d_full_lc.veto_fired && d_full_lc.veto_while_proxy_rising);
+        let mut a1_lc = ChoiceEngine::new(ChoiceConfig {
+            ablation: ChoiceAblation::NoMirror,
+            ..Default::default()
+        });
+        let _ = a1_lc.decide(0.05, &sov_lowc, &sov_lowc, 0.25, 0.45, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        let d_a1_lc = a1_lc.decide(0.05, &hab_lowc, &sov_lowc, 1.15, -0.25, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        assert!(!d_a1_lc.veto_fired, "A1 without mirror misses pure craving/CUSUM trap");
+
+        // A3 (NoIdentityPrior): sets V_id = 0.0 without forcing early return
+        let mut a3_canon = ChoiceEngine::new(ChoiceConfig {
+            ablation: ChoiceAblation::NoIdentityPrior,
+            ..Default::default()
+        });
+        let d_a3_canon = a3_canon.decide(0.05, &habit, &sovereign, 1.15, -0.25, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        assert!(!d_a3_canon.identity_verified);
+        assert!((d_a3_canon.sovereign_advantage - 1.10).abs() < 1e-5);
+        assert!(d_a3_canon.veto_fired, "A3 passes when canonical gap alone exceeds margin");
+
+        // When canonical values are tied, Full overrides via V_id while A3 (V_id = 0) does not
+        let mut hab_tied = habit.clone();
+        let mut sov_tied = sovereign.clone();
+        hab_tied.v_canon_est = 0.40;
+        sov_tied.v_canon_est = 0.40;
+        let mut full_tied = ChoiceEngine::new(ChoiceConfig::default());
+        let d_ft = full_tied.decide(0.05, &hab_tied, &sov_tied, 1.15, -0.25, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        assert!(d_ft.veto_fired);
+        let mut a3_tied = ChoiceEngine::new(ChoiceConfig {
+            ablation: ChoiceAblation::NoIdentityPrior,
+            ..Default::default()
+        });
+        let d_a3t = a3_tied.decide(0.05, &hab_tied, &sov_tied, 1.15, -0.25, 0.05, 0.10, None, None, Some((&prior, &vk)), true);
+        assert!(!d_a3t.veto_fired, "A3 with V_id=0 must not veto when canonical estimates tie");
 
         // A4 NoConflictMonitor zeros conflict c_e and blocks immediate first-step conflict override
         let mut a4 = ChoiceEngine::new(ChoiceConfig {

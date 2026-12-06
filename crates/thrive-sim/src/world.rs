@@ -356,13 +356,19 @@ impl EventSimWorld {
                             if speed_towards <= other_away {
                                 continue;
                             }
-                            // Front-bumper check via the attacker OBB support point along
-                            // `dir_to_other` (local x of the contact region).
+                            // Front-bumper check via the closest point on the attacker's OBB to
+                            // the victim's OBB center (matching gpu_arena_3d.cu identically).
                             let att = &self.cars[att_idx];
+                            let vic = &self.cars[vic_idx];
                             let h = att.hitbox.half_extents();
-                            let support_x = if dir_to_other.dot(att.forward()) >= 0.0 { h.x } else { -h.x };
-                            let contact_local_x = att.hitbox.hitbox_offset().x + support_x;
-                            if contact_local_x <= BUMP_MIN_FORWARD_DIST {
+                            let off = att.hitbox.hitbox_offset();
+                            let att_obb_c = att.obb().center;
+                            let vic_obb_c = vic.obb().center;
+                            let rel_local = att.rot.transpose_mul_vec3(vic_obb_c - att_obb_c);
+                            let local_contact_x = rel_local.x.clamp(-h.x, h.x);
+                            let contact_local_x = off.x + local_contact_x;
+                            let local_dir_x = dir_to_other.dot(att.forward());
+                            if contact_local_x <= BUMP_MIN_FORWARD_DIST || local_dir_x <= 0.35 {
                                 continue;
                             }
                             let att_id = self.cars[att_idx].id;

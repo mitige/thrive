@@ -1266,7 +1266,7 @@ pub fn build_obs_483(
     let Some(me) = world.cars.iter().find(|c| c.id == car_id) else {
         return [0.0; OBS_DIM_483];
     };
-    let dt = 6.0 / 120.0;
+    let dt = 8.0 / 120.0;
     state.update_global(world, dt);
     state.update_player_timers(me, world.time, prev_action, dt, 0.8);
 

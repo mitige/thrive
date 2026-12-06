@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 use thrive_math::SplitMix64;
 
+/// Hard `KS-9` upper bound on 99.9th-percentile stick acceleration (`units / s^2`)
+/// during the 100 Hz smooth-tracking harness (`Profile::elite()` measures `~954 units/s^2`
+/// across `0.08` deadzone transitions; discrete snaps and jitter bots exceed `2000–10000`).
+pub const KS9_MAX_ACCEL_P99_9: f64 = 1500.0;
+
 /// Comprehensive kinematic Turing report (`Spec 05 §5`, `KS-9`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MotorTuringMetrics {
@@ -28,6 +33,7 @@ pub struct MotorTuringMetrics {
     /// Target: `∈ [0.30, 0.65]` (`elite`, Flash & Hogan bell), `< 0.15` (`machine`, step jump).
     pub flick_peak_at: f64,
     /// 99.9th percentile stick angular acceleration (`units / s^2`).
+    /// Target: `∈ (0.0, KS9_MAX_ACCEL_P99_9)` (`elite` `~954`, discrete snaps `>= 10_000`).
     pub accel_p99_9: f64,
     /// Strongest DFT frequency in `4–20 Hz` (Hz). Target: `∈ [7.5, 12.5]` (`elite`).
     pub tremor_peak_hz: f64,
@@ -306,6 +312,9 @@ pub fn evaluate_kinematic_turing(profile: MotorProfile, seed: u64) -> MotorTurin
         && dead_centre_frac < 0.01
         && flick_count >= 10
         && (0.30..=0.65).contains(&flick_peak_at)
+        && accel_p99_9.is_finite()
+        && accel_p99_9 > 0.0
+        && accel_p99_9 < KS9_MAX_ACCEL_P99_9
         && total_power > 1e-8
         && (7.5..=12.5).contains(&peak_hz)
         && tremor_band_share > 0.50

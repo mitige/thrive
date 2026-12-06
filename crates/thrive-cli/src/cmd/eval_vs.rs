@@ -71,7 +71,7 @@ pub fn run_eval_vs_cmd(
             snap: &osnap,
             merged: &omerged,
             k_passes,
-            use_elite: true,
+            use_elite: !machine,
         };
         let rep = gpu_eval_brain_vs_opponent(
             env.clone(),
@@ -132,16 +132,8 @@ pub fn run_eval_vs_cmd(
             true,
             seed,
         )?;
-        let tr = &rep.kinematics.control_trace;
-        let frac = |f: &dyn Fn(&[f32; 8]) -> bool| {
-            if tr.is_empty() {
-                0.0
-            } else {
-                100.0 * tr.iter().filter(|c| f(c)).count() as f64 / tr.len() as f64
-            }
-        };
         println!(
-            "  vs {:<20}: {:>5.1}% ({}W-{}D-{}L, goals {}:{}, 95%CI [{:.1}%,{:.1}%]) | jmp={:.1}% bst={:.1}% hb={:.1}% |str|={:.2} car_cam={:.1}% | {:.1}s",
+            "  vs {:<20}: {:>5.1}% ({}W-{}D-{}L, goals {}:{}, 95%CI [{:.1}%,{:.1}%]) | jmp={:.1}% bst={:.1}% hb={:.1}% |str|={:.2} |pit|={:.2} car_cam={:.1}% tog={:.1}/m | {:.1}s",
             opp_id,
             rep.win_rate * 100.0,
             rep.wins,
@@ -151,11 +143,13 @@ pub fn run_eval_vs_cmd(
             rep.goals_against,
             rep.wilson_ci_low * 100.0,
             rep.wilson_ci_high * 100.0,
-            frac(&|c| c[5] > 0.5),
-            frac(&|c| c[6] > 0.5),
-            frac(&|c| c[7] > 0.5),
+            rep.kinematics.jump_rate * 100.0,
+            rep.kinematics.boost_rate * 100.0,
+            rep.kinematics.handbrake_rate * 100.0,
             rep.kinematics.mean_abs_steer,
+            rep.kinematics.mean_abs_pitch,
             rep.kinematics.car_cam_fraction * 100.0,
+            rep.kinematics.cam_toggles_per_min,
             rep.wall_secs
         );
     }

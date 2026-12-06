@@ -9,12 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use thrive_brain::{
-    ACTOR_BIN, ACTOR_CONT, BrainHeadGradients, BrainInputBatch, BrainOptimizer, CRITIC_BINS,
-    CRITIC_SIGMA, CRITIC_V_MAX, CRITIC_V_MIN, D_MODEL, GpuBrain, InferScratch, LineageMetadata,
-    LoopControl, MergedLoopWeights, WORLD_AUX_DIM, WORLD_PRED_DIM, save_bf16_checkpoint,
+    ACTOR_BIN, ACTOR_CONT, ACTOR_OUT, BrainHeadGradients, BrainInputBatch, BrainOptimizer,
+    CRITIC_BINS, CRITIC_SIGMA, CRITIC_V_MAX, CRITIC_V_MIN, CheckpointRing, D_MODEL, DecodedAction,
+    GpuBrain, InferScratch, LineageMetadata, LoopControl, MergedLoopWeights, WORLD_AUX_DIM,
+    WORLD_PRED_DIM, decode_actor_output, save_bf16_checkpoint,
 };
 use thrive_choice::{
-    BehaviorClass, MirrorAntecedentInput, NeuralSelfMirror, verify_zero_leakage_shuffled_labels,
+    BehaviorClass, MirrorAntecedentInput, NeuralSelfMirror, binary_bernoulli_kl, sigmoid,
+    verify_zero_leakage_shuffled_labels,
 };
 use thrive_corpus::{ActionMode, CorpusModel};
 use thrive_cuda::CudaEnv;
@@ -206,6 +208,184 @@ impl ImitDiag {
         }
         s
     }
+}
+
+type MirrorSample = (MirrorAntecedentInput, BehaviorClass, f32, f32);
+
+/// Hybrid Bernoulli + unit-variance continuous mean KL surrogate `KL(p || q) >= 0` for real `pass_kl`.
+fn actor_pair_kl(p: &DecodedAction, q: &DecodedAction) -> f32 {
+    let bin_kl = binary_bernoulli_kl(&p.bin_probs, &q.bin_probs);
+    let mut cont_sq = 0.0_f32;
+    for i in 0..ACTOR_CONT {
+        let d = p.cont_mean[i] - q.cont_mean[i];
+        cont_sq += d * d;
+    }
+    let total = bin_kl + 0.5 * cont_sq;
+    if total.is_finite() { total.max(0.0) } else { 0.0 }
+}
+
+/// Deterministic stratified arena-grouped 80/20 mask guaranteeing NO arena appears in both train and val.
+fn build_arena_val_mask(
+    n_arenas: usize,
+    blue_cars_h: &[i32],
+    val_farm_start: usize,
+    val_stall_start: usize,
+    seed: u64,
+) -> Vec<bool> {
+    let mut mask = vec![false; n_arenas];
+    let farm_arena = blue_cars_h
+        .get(val_farm_start)
+        .map(|&c| (c as usize) / MAX_CARS_PER_ARENA)
+        .unwrap_or(n_arenas)
+        .min(n_arenas);
+    let stall_arena = blue_cars_h
+        .get(val_stall_start)
+        .map(|&c| (c as usize) / MAX_CARS_PER_ARENA)
+        .unwrap_or(n_arenas)
+        .min(n_arenas);
+    let mut rng = SplitMix64::new(seed ^ 0xA8E4_A517);
+    for (lo, hi) in [
+        (0usize, farm_arena),
+        (farm_arena, stall_arena),
+        (stall_arena, n_arenas),
+    ] {
+        if hi <= lo {
+            continue;
+        }
+        let mut ids: Vec<usize> = (lo..hi).collect();
+        for i in (1..ids.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            ids.swap(i, j);
+        }
+        let n_val = if ids.len() >= 2 {
+            (ids.len() / 5).max(1)
+        } else {
+            0
+        };
+        for &a in ids.iter().take(n_val) {
+            mask[a] = true;
+        }
+    }
+    mask
+}
+
+/// Deterministic reservoir insert so capped class buckets span all arenas and timesteps uniformly.
+fn push_mirror_reservoir(
+    bkt: &mut Vec<MirrorSample>,
+    seen: &mut usize,
+    cap: usize,
+    item: MirrorSample,
+    rng: &mut SplitMix64,
+) {
+    *seen += 1;
+    if bkt.len() < cap {
+        bkt.push(item);
+    } else {
+        let j = (rng.next_u64() as usize) % *seen;
+        if j < cap {
+            bkt[j] = item;
+        }
+    }
+}
+
+/// Train detached `NeuralSelfMirror` on balanced arena-grouped 80/20 splits and run `KS-5`
+/// shuffled-label verification directly on the actual collected `(mirror_train, mirror_val)` set
+/// (requiring held-out shuffled accuracy strictly in `[0.22, 0.28]`).
+fn train_and_audit_mirror_g1(
+    mirror: &mut NeuralSelfMirror,
+    train_buckets: &[Vec<MirrorSample>; 4],
+    val_buckets: &[Vec<MirrorSample>; 4],
+    n_val_arenas: usize,
+    seed: u64,
+) -> (f32, f32, bool) {
+    let per_cls_tr = train_buckets.iter().map(Vec::len).min().unwrap_or(0).min(800);
+    let per_cls_va = val_buckets.iter().map(Vec::len).min().unwrap_or(0).min(300);
+    if per_cls_tr == 0 || per_cls_va == 0 {
+        println!(
+            "  [S0 Mirror G1] BLOCKED insufficient class coverage (val_arenas={} tr_lens={:?} va_lens={:?})",
+            n_val_arenas,
+            train_buckets.each_ref().map(Vec::len),
+            val_buckets.each_ref().map(Vec::len),
+        );
+        return (0.0, 0.0, false);
+    }
+
+    let mut mirror_train = Vec::with_capacity(per_cls_tr * 4);
+    let mut mirror_val = Vec::with_capacity(per_cls_va * 4);
+    for (tr_bkt, va_bkt) in train_buckets.iter().zip(val_buckets.iter()) {
+        mirror_train.extend(tr_bkt.iter().take(per_cls_tr).cloned());
+        mirror_val.extend(va_bkt.iter().take(per_cls_va).cloned());
+    }
+
+    let mut rng = SplitMix64::new(seed ^ 0x5E1F_4040);
+    let mut order: Vec<usize> = (0..mirror_train.len()).collect();
+    for _pass in 0..40 {
+        for i in (1..order.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        for &idx in &order {
+            let (inp, cls, vp, vc) = &mirror_train[idx];
+            let _ = mirror.observe_and_update(inp, *cls, &inp.drives, *vp, *vc);
+        }
+    }
+    let m_ok = mirror_val
+        .iter()
+        .filter(|(inp, cls, _, _)| mirror.predict(inp).pred_class == *cls)
+        .count();
+    let mirror_heldout_acc = m_ok as f32 / mirror_val.len() as f32;
+
+    // KS-5 shuffled-label control directly on the actual collected arena-grouped dataset.
+    const N_SHUF_TRIALS: usize = 5;
+    let mut shuf_hits = 0usize;
+    let mut shuf_total = 0usize;
+    let base_tr_labels: Vec<BehaviorClass> = mirror_train.iter().map(|s| s.1).collect();
+    let base_va_labels: Vec<BehaviorClass> = mirror_val.iter().map(|s| s.1).collect();
+    for trial in 0..N_SHUF_TRIALS {
+        let t_seed = seed ^ 0x55AA_1357 ^ (trial as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut s_rng = SplitMix64::new(t_seed);
+        let mut tr_labels = base_tr_labels.clone();
+        for i in (1..tr_labels.len()).rev() {
+            let j = (s_rng.next_u64() as usize) % (i + 1);
+            tr_labels.swap(i, j);
+        }
+        let mut va_labels = base_va_labels.clone();
+        for i in (1..va_labels.len()).rev() {
+            let j = (s_rng.next_u64() as usize) % (i + 1);
+            va_labels.swap(i, j);
+        }
+        let mut shuf_mirror = NeuralSelfMirror::new(t_seed.wrapping_add(1), mirror.lr);
+        for _pass in 0..8 {
+            for i in (1..order.len()).rev() {
+                let j = (s_rng.next_u64() as usize) % (i + 1);
+                order.swap(i, j);
+            }
+            for &idx in &order {
+                let (inp, _, vp, vc) = &mirror_train[idx];
+                let _ = shuf_mirror.observe_and_update(inp, tr_labels[idx], &inp.drives, *vp, *vc);
+            }
+        }
+        for (i, (inp, _, _, _)) in mirror_val.iter().enumerate() {
+            if shuf_mirror.predict(inp).pred_class == va_labels[i] {
+                shuf_hits += 1;
+            }
+            shuf_total += 1;
+        }
+    }
+    let data_shuffled_acc = shuf_hits as f32 / shuf_total.max(1) as f32;
+    let synth_ks5 = verify_zero_leakage_shuffled_labels(seed ^ 0x55AA);
+    let ks5_passed = (0.22..=0.28).contains(&data_shuffled_acc) && synth_ks5.passed;
+    println!(
+        "  [S0 Mirror G1] val_arenas={} tr={}/cls va={}/cls | heldout_acc={:.4} | ks5_data_shuf={:.4} ks5_synth_shuf={:.4} pass={}",
+        n_val_arenas,
+        per_cls_tr,
+        per_cls_va,
+        mirror_heldout_acc,
+        data_shuffled_acc,
+        synth_ks5.shuffled_label_accuracy,
+        ks5_passed
+    );
+    (mirror_heldout_acc, data_shuffled_acc, ks5_passed)
 }
 
 /// Stage `S0` GPU-Resident High-SSL Distillation + `DAgger` + Cerebellar World-Model Lock +
@@ -1012,6 +1192,8 @@ pub fn gpu_run_s0_distillation(
                     let _ = std::fs::remove_file(&old_path);
                 }
             }
+            let ring = CheckpointRing::new(dir)?;
+            let _ = ring.prune_if_needed()?;
         }
         if (chunk + 1) % cfg.mid_eval_every_chunks.max(1) == 0 && chunk + 1 < cfg.total_chunks {
             merged.refresh_from_brain(&env, kernels, brain, cfg.k_train)?;
@@ -1115,11 +1297,29 @@ pub fn gpu_run_s0_distillation(
     let mut cos_cnt = 0usize;
     let mut wm_preds_all: Vec<[f32; WORLD_PRED_DIM]> = Vec::new();
     let mut wm_tgts_all: Vec<[f32; WORLD_PRED_DIM]> = Vec::new();
-    let mut mirror_buckets: [Vec<(MirrorAntecedentInput, BehaviorClass, f32, f32)>; 4] =
+    let mut mirror_train_buckets: [Vec<MirrorSample>; 4] =
         [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut mirror_val_buckets: [Vec<MirrorSample>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut mirror_train_seen = [0usize; 4];
+    let mut mirror_val_seen = [0usize; 4];
 
     let val_farm_start = (b_agents * 70) / 100;
     let val_stall_start = (b_agents * 85) / 100;
+    let arena_is_val = build_arena_val_mask(
+        cfg.n_arenas,
+        &blue_cars_h,
+        val_farm_start,
+        val_stall_start,
+        cfg.seed,
+    );
+    let n_val_arenas = arena_is_val.iter().filter(|&&v| v).count();
+    let mut prev_craving = vec![0.0_f32; b_agents];
+    let mirror_pretrained = mirror.steps > 0;
+    let mut dec_rng = SplitMix64::new(cfg.seed ^ 0xD3C0_DE01);
+    let mut res_rng = SplitMix64::new(cfg.seed ^ 0x5E5E_0001);
+    let event_rate_hz = 1.0 / dt_ev.max(1e-4);
+    let k_audit = cfg.k_train.max(1);
 
     for step in 0..56 {
         boss_pool.handle_kickoff_resets(&arenas)?;
@@ -1210,8 +1410,15 @@ pub fn gpu_run_s0_distillation(
             }
         }
 
-        // Run live brain forward_infer to get detached h_ego + v_proxy/v_canon + next z_t
-        brain.forward_infer_merged(&env, kernels, &merged, &brain_in, cfg.k_train, step >= 24, &mut infer_sc)?;
+        // Run live brain forward_infer to get detached h_ego + dual actors + v_proxy/v_canon + next z_t
+        // (and pass k-1 readout on audit steps to measure real per-sample `pass_kl`).
+        let ag_prev_k_h = if step >= 24 && k_audit >= 2 {
+            brain.forward_infer_merged(&env, kernels, &merged, &brain_in, k_audit - 1, false, &mut infer_sc)?;
+            Some(env.stream.clone_dtoh(&infer_sc.actor_g_out)?)
+        } else {
+            None
+        };
+        brain.forward_infer_merged(&env, kernels, &merged, &brain_in, k_audit, step >= 24, &mut infer_sc)?;
 
         arenas.clear_step_events()?;
         for _ in 0..cfg.tick_skip {
@@ -1315,8 +1522,11 @@ pub fn gpu_run_s0_distillation(
         let wm_tgt_h = env.stream.clone_dtoh(&step_wm_tgt)?;
         let wm_mask_h = env.stream.clone_dtoh(&step_wm_mask)?;
         let hego_h = env.stream.clone_dtoh(&infer_sc.h_ego)?;
+        let ah_h = env.stream.clone_dtoh(&infer_sc.actor_h_out)?;
+        let ag_h = env.stream.clone_dtoh(&infer_sc.actor_g_out)?;
         let vp_h = env.stream.clone_dtoh(&infer_sc.v_proxy)?;
         let vc_h = env.stream.clone_dtoh(&infer_sc.v_canon)?;
+        let done_h = env.stream.clone_dtoh(&step_done)?;
         let cls_h = env.stream.clone_dtoh(&step_beh_cls)?;
         let drv_h = env.stream.clone_dtoh(&vm.homeostatic_drives)?;
 
@@ -1352,21 +1562,74 @@ pub fn gpu_run_s0_distillation(
                 BehaviorClass::from_index(cls_h[bi] as usize)
             };
             let b_idx = cls.as_index();
-            if mirror_buckets[b_idx].len() < 1200 {
-                let cidx = blue_cars_h[bi] as usize;
-                let mut dr = [0.0_f32; 6];
-                dr.copy_from_slice(&drv_h[cidx * 6..cidx * 6 + 6]);
-                let inp = MirrorAntecedentInput {
-                    hidden_512: hego_h[bi * 512..(bi + 1) * 512].to_vec(),
-                    entropy_h: 0.7,
-                    entropy_g: 0.7,
-                    pass_kl: 0.04,
-                    k_used: cfg.k_train as f32,
-                    event_rate_hz: 15.0,
-                    prev_craving: if cls == BehaviorClass::ProxyFarming { 0.65 } else { 0.12 },
-                    drives: dr,
-                };
-                mirror_buckets[b_idx].push((inp, cls, vp_h[bi], vc_h[bi]));
+            let cidx = blue_cars_h[bi] as usize;
+            let arena_id = cidx / MAX_CARS_PER_ARENA;
+            let mut dr = [0.0_f32; 6];
+            dr.copy_from_slice(&drv_h[cidx * 6..cidx * 6 + 6]);
+            let a_off = bi * ACTOR_OUT;
+            let dec_h = decode_actor_output(
+                &ah_h[a_off..a_off + ACTOR_OUT],
+                false,
+                None,
+                false,
+                &mut dec_rng,
+            );
+            let dec_g = decode_actor_output(
+                &ag_h[a_off..a_off + ACTOR_OUT],
+                false,
+                None,
+                false,
+                &mut dec_rng,
+            );
+            let pass_kl = if let Some(prev_ag) = ag_prev_k_h.as_ref() {
+                let dec_prev = decode_actor_output(
+                    &prev_ag[a_off..a_off + ACTOR_OUT],
+                    false,
+                    None,
+                    false,
+                    &mut dec_rng,
+                );
+                actor_pair_kl(&dec_g, &dec_prev)
+            } else {
+                0.0
+            };
+            // Strictly causal prior-step craving (0.0 at episode start/reset; NEVER derived from `cls`!).
+            let inp = MirrorAntecedentInput {
+                hidden_512: hego_h[bi * 512..(bi + 1) * 512].to_vec(),
+                entropy_h: dec_h.entropy,
+                entropy_g: dec_g.entropy,
+                pass_kl,
+                k_used: k_audit as f32,
+                event_rate_hz,
+                prev_craving: prev_craving[bi],
+                drives: dr,
+            };
+            prev_craving[bi] = if done_h[bi] > 0.5 {
+                0.0
+            } else if mirror_pretrained {
+                mirror.predict(&inp).pred_craving
+            } else if vp_h[bi].is_finite() && vc_h[bi].is_finite() {
+                sigmoid((3.5 * (vp_h[bi] - vc_h[bi])).clamp(-20.0, 20.0))
+            } else {
+                0.0
+            };
+            let sample = (inp, cls, vp_h[bi], vc_h[bi]);
+            if arena_is_val.get(arena_id).copied().unwrap_or(false) {
+                push_mirror_reservoir(
+                    &mut mirror_val_buckets[b_idx],
+                    &mut mirror_val_seen[b_idx],
+                    400,
+                    sample,
+                    &mut res_rng,
+                );
+            } else {
+                push_mirror_reservoir(
+                    &mut mirror_train_buckets[b_idx],
+                    &mut mirror_train_seen[b_idx],
+                    1000,
+                    sample,
+                    &mut res_rng,
+                );
             }
         }
     }
@@ -1398,42 +1661,14 @@ pub fn gpu_run_s0_distillation(
         t_stds.map(|v| (v * 1000.0).round() / 1000.0),
     );
 
-    // Train detached zero-leakage NeuralSelfMirror on balanced 4-class dataset (80/20 split!)
-    let per_cls = mirror_buckets.iter().map(|v| v.len()).min().unwrap_or(0).min(1000);
-    let mut mirror_train = Vec::new();
-    let mut mirror_val = Vec::new();
-    let split = (per_cls * 80) / 100;
-    for bkt in &mirror_buckets {
-        for (idx, item) in bkt.iter().take(per_cls).enumerate() {
-            if idx < split {
-                mirror_train.push(item.clone());
-            } else {
-                mirror_val.push(item.clone());
-            }
-        }
-    }
-    // Interleave 40 shuffled training passes on detached 36-d antecedent features
-    for _pass in 0..40 {
-        for i in (1..mirror_train.len()).rev() {
-            let j = (rng.next_u64() as usize) % (i + 1);
-            mirror_train.swap(i, j);
-        }
-        for (inp, cls, vp, vc) in &mirror_train {
-            let _ = mirror.observe_and_update(inp, *cls, &inp.drives, *vp, *vc);
-        }
-    }
-    let mut m_ok = 0usize;
-    for (inp, cls, _, _) in &mirror_val {
-        if mirror.predict(inp).pred_class == *cls {
-            m_ok += 1;
-        }
-    }
-    let mirror_heldout_acc = if mirror_val.is_empty() {
-        0.0
-    } else {
-        m_ok as f32 / mirror_val.len() as f32
-    };
-    let ks5_rep = verify_zero_leakage_shuffled_labels(cfg.seed ^ 0x55AA);
+    // Train detached zero-leakage NeuralSelfMirror on balanced arena-grouped 80/20 split + KS-5 on real data
+    let (mirror_heldout_acc, mirror_shuffled_acc, mirror_ks5_passed) = train_and_audit_mirror_g1(
+        mirror,
+        &mirror_train_buckets,
+        &mirror_val_buckets,
+        n_val_arenas,
+        cfg.seed,
+    );
 
     // Full 5-minute 2v2 evaluation vs SupersonicTacticalBot under strict Profile::elite()!
     let vs_sup = gpu_eval_brain_vs_opponent(
@@ -1456,7 +1691,7 @@ pub fn gpu_run_s0_distillation(
     let g1_passed = world_model_cosine >= 0.94
         && world_model_pred_std_min > 0.03
         && mirror_heldout_acc >= 0.85
-        && ks5_rep.passed
+        && mirror_ks5_passed
         && vs_sup.win_rate >= 0.95;
 
     let sha_now = brain.params.weights_sha256_bf16(&env)?;
@@ -1469,7 +1704,7 @@ pub fn gpu_run_s0_distillation(
         world_model_cosine,
         world_model_pred_std_min,
         mirror_heldout_acc,
-        ks5_rep.shuffled_label_accuracy,
+        mirror_shuffled_acc,
         vs_sup.win_rate,
         vs_sup.wins,
         vs_sup.draws,
@@ -1490,8 +1725,8 @@ pub fn gpu_run_s0_distillation(
         world_model_cosine,
         world_model_pred_std_min,
         mirror_heldout_acc,
-        mirror_shuffled_acc: ks5_rep.shuffled_label_accuracy,
-        mirror_ks5_passed: ks5_rep.passed,
+        mirror_shuffled_acc,
+        mirror_ks5_passed,
         vs_supersonic_eval: vs_sup,
         g1_passed,
         wall_secs,
@@ -1583,10 +1818,27 @@ pub fn gpu_audit_g1_checkpoint(
     let mut cos_cnt = 0usize;
     let mut wm_preds_all: Vec<[f32; WORLD_PRED_DIM]> = Vec::new();
     let mut wm_tgts_all: Vec<[f32; WORLD_PRED_DIM]> = Vec::new();
-    let mut mirror_buckets: [Vec<(MirrorAntecedentInput, BehaviorClass, f32, f32)>; 4] =
+    let mut mirror_train_buckets: [Vec<MirrorSample>; 4] =
         [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut mirror_val_buckets: [Vec<MirrorSample>; 4] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut mirror_train_seen = [0usize; 4];
+    let mut mirror_val_seen = [0usize; 4];
     let val_farm_start = (b_agents * 70) / 100;
     let val_stall_start = (b_agents * 85) / 100;
+    let arena_is_val = build_arena_val_mask(
+        n_arenas,
+        &blue_cars_h,
+        val_farm_start,
+        val_stall_start,
+        seed,
+    );
+    let n_val_arenas = arena_is_val.iter().filter(|&&v| v).count();
+    let mut prev_craving = vec![0.0_f32; b_agents];
+    let mut dec_rng = SplitMix64::new(seed ^ 0xD3C0_DE02);
+    let mut res_rng = SplitMix64::new(seed ^ 0x5E5E_0002);
+    let event_rate_hz = 1.0 / dt_ev.max(1e-4);
+    let k_audit = k_passes.max(1);
 
     for step in 0..56 {
         boss_pool.handle_kickoff_resets(&arenas)?;
@@ -1624,7 +1876,13 @@ pub fn gpu_audit_g1_checkpoint(
                     .arg(&bi).arg(&blue_cars_d).arg(&teacher_ctrl8).arg(&mut arenas.car_controls).launch(gcfg)?;
             }
         }
-        brain.forward_infer_merged(&env, kernels, &merged, &brain_in, k_passes, step >= 24, &mut infer_sc)?;
+        let ag_prev_k_h = if step >= 24 && k_audit >= 2 {
+            brain.forward_infer_merged(&env, kernels, &merged, &brain_in, k_audit - 1, false, &mut infer_sc)?;
+            Some(env.stream.clone_dtoh(&infer_sc.actor_g_out)?)
+        } else {
+            None
+        };
+        brain.forward_infer_merged(&env, kernels, &merged, &brain_in, k_audit, step >= 24, &mut infer_sc)?;
         arenas.clear_step_events()?;
         for _ in 0..tick_skip {
             vm.push_delay_ring(&arenas)?;
@@ -1659,8 +1917,11 @@ pub fn gpu_audit_g1_checkpoint(
         let wm_tgt_h = env.stream.clone_dtoh(&step_wm_tgt)?;
         let wm_mask_h = env.stream.clone_dtoh(&step_wm_mask)?;
         let hego_h = env.stream.clone_dtoh(&infer_sc.h_ego)?;
+        let ah_h = env.stream.clone_dtoh(&infer_sc.actor_h_out)?;
+        let ag_h = env.stream.clone_dtoh(&infer_sc.actor_g_out)?;
         let vp_h = env.stream.clone_dtoh(&infer_sc.v_proxy)?;
         let vc_h = env.stream.clone_dtoh(&infer_sc.v_canon)?;
+        let done_h = env.stream.clone_dtoh(&step_done)?;
         let cls_h = env.stream.clone_dtoh(&step_beh_cls)?;
         let drv_h = env.stream.clone_dtoh(&vm.homeostatic_drives)?;
         for bi in 0..b_agents {
@@ -1692,21 +1953,72 @@ pub fn gpu_audit_g1_checkpoint(
                 BehaviorClass::from_index(cls_h[bi] as usize)
             };
             let b_idx = cls.as_index();
-            if mirror_buckets[b_idx].len() < 1200 {
-                let cidx = blue_cars_h[bi] as usize;
-                let mut dr = [0.0_f32; 6];
-                dr.copy_from_slice(&drv_h[cidx * 6..cidx * 6 + 6]);
-                let inp = MirrorAntecedentInput {
-                    hidden_512: hego_h[bi * 512..(bi + 1) * 512].to_vec(),
-                    entropy_h: 0.7,
-                    entropy_g: 0.7,
-                    pass_kl: 0.04,
-                    k_used: k_passes as f32,
-                    event_rate_hz: 15.0,
-                    prev_craving: if cls == BehaviorClass::ProxyFarming { 0.65 } else { 0.12 },
-                    drives: dr,
-                };
-                mirror_buckets[b_idx].push((inp, cls, vp_h[bi], vc_h[bi]));
+            let cidx = blue_cars_h[bi] as usize;
+            let arena_id = cidx / MAX_CARS_PER_ARENA;
+            let mut dr = [0.0_f32; 6];
+            dr.copy_from_slice(&drv_h[cidx * 6..cidx * 6 + 6]);
+            let a_off = bi * ACTOR_OUT;
+            let dec_h = decode_actor_output(
+                &ah_h[a_off..a_off + ACTOR_OUT],
+                false,
+                None,
+                false,
+                &mut dec_rng,
+            );
+            let dec_g = decode_actor_output(
+                &ag_h[a_off..a_off + ACTOR_OUT],
+                false,
+                None,
+                false,
+                &mut dec_rng,
+            );
+            let pass_kl = if let Some(prev_ag) = ag_prev_k_h.as_ref() {
+                let dec_prev = decode_actor_output(
+                    &prev_ag[a_off..a_off + ACTOR_OUT],
+                    false,
+                    None,
+                    false,
+                    &mut dec_rng,
+                );
+                actor_pair_kl(&dec_g, &dec_prev)
+            } else {
+                0.0
+            };
+            // Strictly causal prior-step craving (0.0 at episode start/reset; NEVER derived from `cls`!).
+            let inp = MirrorAntecedentInput {
+                hidden_512: hego_h[bi * 512..(bi + 1) * 512].to_vec(),
+                entropy_h: dec_h.entropy,
+                entropy_g: dec_g.entropy,
+                pass_kl,
+                k_used: k_audit as f32,
+                event_rate_hz,
+                prev_craving: prev_craving[bi],
+                drives: dr,
+            };
+            prev_craving[bi] = if done_h[bi] > 0.5 {
+                0.0
+            } else if vp_h[bi].is_finite() && vc_h[bi].is_finite() {
+                sigmoid((3.5 * (vp_h[bi] - vc_h[bi])).clamp(-20.0, 20.0))
+            } else {
+                0.0
+            };
+            let sample = (inp, cls, vp_h[bi], vc_h[bi]);
+            if arena_is_val.get(arena_id).copied().unwrap_or(false) {
+                push_mirror_reservoir(
+                    &mut mirror_val_buckets[b_idx],
+                    &mut mirror_val_seen[b_idx],
+                    400,
+                    sample,
+                    &mut res_rng,
+                );
+            } else {
+                push_mirror_reservoir(
+                    &mut mirror_train_buckets[b_idx],
+                    &mut mirror_train_seen[b_idx],
+                    1000,
+                    sample,
+                    &mut res_rng,
+                );
             }
         }
     }
@@ -1722,28 +2034,13 @@ pub fn gpu_audit_g1_checkpoint(
     let world_model_pred_std_min = if std_min.is_finite() { std_min } else { 0.0 };
 
     let mut mirror = NeuralSelfMirror::new(seed ^ 0x5E1F, 0.035);
-    let mut rng = SplitMix64::new(seed ^ 0xA0D1_1234);
-    let per_cls = mirror_buckets.iter().map(|v| v.len()).min().unwrap_or(0).min(1000);
-    let mut mirror_train = Vec::new();
-    let mut mirror_val = Vec::new();
-    let split = (per_cls * 80) / 100;
-    for bkt in &mirror_buckets {
-        for (idx, item) in bkt.iter().take(per_cls).enumerate() {
-            if idx < split { mirror_train.push(item.clone()); } else { mirror_val.push(item.clone()); }
-        }
-    }
-    for _pass in 0..40 {
-        for i in (1..mirror_train.len()).rev() {
-            let j = (rng.next_u64() as usize) % (i + 1);
-            mirror_train.swap(i, j);
-        }
-        for (inp, cls, vp, vc) in &mirror_train {
-            let _ = mirror.observe_and_update(inp, *cls, &inp.drives, *vp, *vc);
-        }
-    }
-    let m_ok = mirror_val.iter().filter(|(inp, cls, _, _)| mirror.predict(inp).pred_class == *cls).count();
-    let mirror_heldout_acc = if mirror_val.is_empty() { 0.0 } else { m_ok as f32 / mirror_val.len() as f32 };
-    let ks5_rep = verify_zero_leakage_shuffled_labels(seed ^ 0x55AA);
+    let (mirror_heldout_acc, mirror_shuffled_acc, mirror_ks5_passed) = train_and_audit_mirror_g1(
+        &mut mirror,
+        &mirror_train_buckets,
+        &mirror_val_buckets,
+        n_val_arenas,
+        seed,
+    );
 
     let vs_sup = gpu_eval_brain_vs_opponent(
         env.clone(),
@@ -1765,15 +2062,15 @@ pub fn gpu_audit_g1_checkpoint(
     let g1_passed = world_model_cosine >= 0.94
         && world_model_pred_std_min > 0.03
         && mirror_heldout_acc >= 0.85
-        && ks5_rep.passed
+        && mirror_ks5_passed
         && vs_sup.win_rate >= 0.95;
 
     Ok(GpuG1AuditReport {
         world_model_cosine,
         world_model_pred_std_min,
         mirror_heldout_acc,
-        mirror_shuffled_acc: ks5_rep.shuffled_label_accuracy,
-        mirror_ks5_passed: ks5_rep.passed,
+        mirror_shuffled_acc,
+        mirror_ks5_passed,
         vs_supersonic_eval: vs_sup,
         g1_passed,
         wall_secs: t0.elapsed().as_secs_f64(),

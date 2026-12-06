@@ -35,6 +35,7 @@ pub fn upload_cpu_world_to_gpu_arena(
     let mut csn = env.stream.clone_dtoh(&arenas.car_surf_n)?;
     let mut cft = env.stream.clone_dtoh(&arenas.car_flip_tq)?;
     let mut csc = env.stream.clone_dtoh(&arenas.car_scalars)?;
+    let mut ctm = env.stream.clone_dtoh(&arenas.car_timers)?;
     let mut cfl = env.stream.clone_dtoh(&arenas.car_flags)?;
 
     bp[a*3..a*3+3].copy_from_slice(&[world.ball.pos.x, world.ball.pos.y, world.ball.pos.z]);
@@ -66,17 +67,22 @@ pub fn upload_cpu_world_to_gpu_arena(
     for car in &world.cars {
         let s = match car.team {
             thrive_sim::Team::Blue => {
+                if b_slot >= 3 {
+                    continue;
+                }
                 let cur = b_slot;
-                b_slot = (b_slot + 1).min(3);
+                b_slot += 1;
                 cur
             }
             thrive_sim::Team::Orange => {
+                if o_slot >= 6 {
+                    continue;
+                }
                 let cur = o_slot;
-                o_slot = (o_slot + 1).min(6);
+                o_slot += 1;
                 cur
             }
         };
-        if s >= 6 { continue; }
         if world.ball.last_touch_car == Some(car.id) {
             blc[a] = s as i32;
         }
@@ -94,7 +100,7 @@ pub fn upload_cpu_world_to_gpu_arena(
         cft[cidx*3..cidx*3+3].copy_from_slice(&[car.flip_torque_local.x, car.flip_torque_local.y, car.flip_torque_local.z]);
 
         let sb = cidx * thrive_sim::CAR_SCALARS_STRIDE;
-        csc[sb + 0] = car.boost;
+        csc[sb] = car.boost;
         csc[sb + 1] = car.wheels_contact_avg;
         csc[sb + 2] = car.handbrake_blend;
         csc[sb + 3] = car.jump_time as f32;
@@ -102,9 +108,28 @@ pub fn upload_cpu_world_to_gpu_arena(
         csc[sb + 5] = car.flip_time as f32;
         csc[sb + 6] = car.air_time_since_jump as f32;
         csc[sb + 7] = car.boost_time as f32;
+        csc[sb + 8] = car.auto_flip_timer as f32;
+        csc[sb + 9] = car.auto_flip_torque_scale;
+        csc[sb + 10] = car.supersonic_timer as f32;
         csc[sb + 11] = car.respawn_at as f32;
+        csc[sb + 12] = car.extra_force_ready_at as f32;
+        csc[sb + 13] = car.dodge_deadzone;
+        csc[sb + 14] = world.time as f32;
+        csc[sb + 15] = car.bump_ready_at as f32;
 
-        let mut fl = thrive_sim::CF_ACTIVE;
+        let tb = cidx * thrive_sim::gpu_arena::CAR_TIMERS_STRIDE;
+        ctm[tb] = car.jump_time;
+        ctm[tb + 1] = car.flip_timer;
+        ctm[tb + 2] = car.flip_time;
+        ctm[tb + 3] = car.air_time_since_jump;
+        ctm[tb + 4] = car.boost_time;
+        ctm[tb + 5] = car.auto_flip_timer;
+        ctm[tb + 6] = car.supersonic_timer;
+        ctm[tb + 7] = car.respawn_at;
+        ctm[tb + 8] = car.extra_force_ready_at;
+        ctm[tb + 9] = world.time;
+
+        let mut fl = thrive_sim::CF_ACTIVE | (((car.wheels_on_surface as u32) & 7) << 16);
         if car.on_ground { fl |= thrive_sim::CF_ON_GROUND; }
         if car.has_jumped { fl |= thrive_sim::CF_HAS_JUMPED; }
         if car.is_holding_jump { fl |= thrive_sim::CF_IS_HOLDING_JUMP; }
@@ -112,6 +137,7 @@ pub fn upload_cpu_world_to_gpu_arena(
         if car.has_flipped { fl |= thrive_sim::CF_HAS_FLIPPED; }
         if car.can_flip { fl |= thrive_sim::CF_CAN_FLIP; }
         if car.is_flipping { fl |= thrive_sim::CF_IS_FLIPPING; }
+        if car.prev_jump_input { fl |= thrive_sim::CF_PREV_JUMP_INPUT; }
         if car.got_flip_reset { fl |= thrive_sim::CF_GOT_FLIP_RESET; }
         if car.has_flip_reset { fl |= thrive_sim::CF_HAS_FLIP_RESET; }
         if car.is_boosting { fl |= thrive_sim::CF_IS_BOOSTING; }
@@ -140,6 +166,7 @@ pub fn upload_cpu_world_to_gpu_arena(
     env.stream.memcpy_htod(&csn, &mut arenas.car_surf_n)?;
     env.stream.memcpy_htod(&cft, &mut arenas.car_flip_tq)?;
     env.stream.memcpy_htod(&csc, &mut arenas.car_scalars)?;
+    env.stream.memcpy_htod(&ctm, &mut arenas.car_timers)?;
     env.stream.memcpy_htod(&cfl, &mut arenas.car_flags)?;
     let _ = D_MODEL;
     Ok(())

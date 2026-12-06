@@ -249,7 +249,7 @@ enum Command {
         match_secs: f32,
         #[arg(long, default_value_t = 2)]
         k_passes: usize,
-        #[arg(long, default_value_t = 15)]
+        #[arg(long, default_value_t = 80)]
         exploiter_iters: usize,
         #[arg(long, default_value_t = 0x6AAD_2026)]
         seed: u64,

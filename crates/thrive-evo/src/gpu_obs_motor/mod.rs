@@ -18,7 +18,7 @@ use std::sync::Arc;
 use thrive_cuda::CudaEnv;
 use thrive_sim::{GpuArenaBatch, MAX_CARS_PER_ARENA};
 
-pub const DELAY_RING_CAP: usize = 32;
+pub const DELAY_RING_CAP: usize = 64;
 pub const CAM_STATE_STRIDE: usize = 16;
 pub const OWN_GLIDE_STRIDE: usize = 9;
 pub const SEEN_BALL_STRIDE: usize = 14;
@@ -52,9 +52,9 @@ pub struct GpuVisionMotorBatch {
     pub last_kickoff_seen: CudaSlice<u32>, // [n_arenas]
     pub ring_head: CudaSlice<i32>,         // [n_arenas]
     pub ring_len: CudaSlice<i32>,          // [n_arenas]
-    pub ring_time: CudaSlice<f32>,         // [n_arenas * 32]
-    pub ring_ball: CudaSlice<f32>,         // [n_arenas * 32 * 6]
-    pub ring_cars: CudaSlice<f32>,         // [n_arenas * 32 * 6 * 6]
+    pub ring_time: CudaSlice<f32>,         // [n_arenas * 64]
+    pub ring_ball: CudaSlice<f32>,         // [n_arenas * 64 * 6]
+    pub ring_cars: CudaSlice<f32>,         // [n_arenas * 64 * 6 * 6]
 
     // Per-car vision + motor state (n_arenas * 6)
     pub cam_state: CudaSlice<f32>,          // [n_cars * 16]

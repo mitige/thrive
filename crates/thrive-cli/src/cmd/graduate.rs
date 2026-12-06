@@ -3,10 +3,10 @@
 use crate::gpu_pipeline::load_calibrated_corpus_models;
 use crate::paths::{corpus_root, results_dir};
 use crate::telemetry::{build_telemetry_snapshot, publish_live_telemetry};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use thrive_brain::{
@@ -16,14 +16,14 @@ use thrive_choice::Stage;
 use thrive_corpus::{CorpusModel, REQUV7_APEX_ID};
 use thrive_cuda::{CudaEnv, ProvenanceLedger, ProvenanceSpan};
 use thrive_eval::{
-    AddictionBatteryReport, TuringEvalReport, run_addiction_battery_and_ablations,
-    run_strict_t3_turing_audit,
+    AddictionBatteryReport, ReplicatedHumanClip, TuringEvalReport,
+    run_addiction_battery_and_ablations, run_strict_t3_turing_audit_with_replays,
 };
 use thrive_evo::{
     ArenaOpponentSlice, EvoGenome, ExploiterStyle, GpuBrainEvalReport, GpuBrainOpponent,
     GpuPpoConfig, GpuRlWorkspace, gpu_eval_brain_vs_opponent,
 };
-use thrive_interop::extract_human_kinematic_distribution;
+use thrive_interop::parse_replay_frames;
 use thrive_kernels::KernelBank;
 use thrive_math::{BioPriors, SplitMix64};
 
@@ -212,7 +212,7 @@ pub fn run_graduate_cmd(
     let mut ones_ok = true;
     for (i, id) in ["pluto-v1-1s", "wolvot-31"].iter().enumerate() {
         let r = eval_boss(id, 1, seed ^ (0x310 + i as u64))?;
-        let ok = r.win_rate >= 0.70;
+        let ok = r.win_rate >= 0.70 && r.wilson_ci_low >= 0.60;
         if !ok {
             ones_ok = false;
         }
@@ -251,7 +251,7 @@ pub fn run_graduate_cmd(
     let mut exploiter_results = Vec::new();
     let mut gate4_pass = true;
     let mut exp_ws =
-        GpuRlWorkspace::new(env.clone(), 128, Some(2), 24, 128, 60.0, true, seed ^ 0x444)?;
+        GpuRlWorkspace::new(env.clone(), 256, Some(2), 48, 256, 45.0, true, seed ^ 0x444)?;
 
     for (ei, (ename, style)) in exploiter_specs.iter().enumerate() {
         let mut eb = GpuBrain::new_random(
@@ -260,11 +260,11 @@ pub fn run_graduate_cmd(
             seed ^ (0x4100 + ei as u64 * 97),
             PrecisionMode::Bf16TensorCore,
         )?;
-        let mut eo = BrainOptimizer::new(&env, eb.param_count(), 3.0e-4)?;
+        let mut eo = BrainOptimizer::new(&env, eb.param_count(), 2.0e-4)?;
         let mut erng = SplitMix64::new(seed ^ (0x4200 + ei as u64 * 53));
         let slices = vec![ArenaOpponentSlice {
             arena_start: 0,
-            arena_end: 128,
+            arena_end: 256,
             opponent: GpuBrainOpponent::BrainSnapshot {
                 id: "frozen-thrive".into(),
                 snap: &frozen_snap,
@@ -274,18 +274,19 @@ pub fn run_graduate_cmd(
             },
         }];
         let ecfg = GpuPpoConfig {
-            n_arenas: 128,
+            n_arenas: 256,
             uniform_team_size: Some(2),
-            rollout_steps: 24,
+            rollout_steps: 48,
             tick_skip: 8,
             ppo_epochs: 2,
-            minibatch_size: 128,
+            minibatch_size: 256,
             k_rollout: k_passes,
             k_train: k_passes,
-            lr: 3.0e-4,
-            ent_coef: 0.015,
-            stage: Stage::Adulthood,
+            lr: 2.0e-4,
+            ent_coef: 0.008,
+            stage: Stage::Adolescence,
             exploiter_style: *style,
+            base_sovereign_weight: 1.0,
             use_elite: true,
             ..Default::default()
         };
@@ -326,7 +327,7 @@ pub fn run_graduate_cmd(
             false,
             seed ^ (0x450 + ei as u64),
         )?;
-        let ok = r.win_rate >= 0.60;
+        let ok = r.win_rate >= 0.60 && r.wilson_ci_low >= 0.50;
         if !ok {
             gate4_pass = false;
         }
@@ -347,24 +348,93 @@ pub fn run_graduate_cmd(
         span.sample_vram();
     }
 
-    // Gate 5: Strict T3 Turing (`elite AUROC ∈ [0.45, 0.58]`, `KS-9` pass, `machine` & corpus bosses `>= 0.98`)
+    // Gate 5: Strict T3 Turing (`elite AUROC ∈ [0.45, 0.58]`, `KS-9` pass, `machine` & corpus bosses `>= 0.98`,
+    //         real verified SSL/RLCS `.replay` reference required; fails closed otherwise)
     //       + Strict T4 Anti-Addiction (`RL-P1..P7` + `A1..A5`)
     println!("\n--- Gate 5: Strict T3 Turing + T4 Anti-Addiction Sovereignty ---");
     let croot = corpus_root();
-    let human_dist = extract_human_kinematic_distribution(&[
-        croot.as_path(),
-        Path::new("replays"),
-    ]);
+    let mut replay_sources: Vec<(PathBuf, bool)> = Vec::new();
+    if let Ok(ssl_dir) = std::env::var("THRIVE_SSL_REPLAYS_DIR")
+        && !ssl_dir.trim().is_empty()
+    {
+        replay_sources.push((PathBuf::from(ssl_dir), true));
+    }
+    replay_sources.push((PathBuf::from("replays"), false));
+    replay_sources.push((croot.join("replays"), false));
+    let mut human_clips: Vec<ReplicatedHumanClip> = Vec::new();
+    let mut replay_files_decoded = 0usize;
+    for (dir, is_verified_ssl) in &replay_sources {
+        let Ok(rd) = fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("replay") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&p) else { continue };
+            let Ok(rf) = parse_replay_frames(&bytes) else { continue };
+            replay_files_decoded += 1;
+            let dur_s = rf
+                .times
+                .last()
+                .zip(rf.times.first())
+                .map(|(a, b)| (a - b).max(1.0))
+                .unwrap_or(1.0);
+            let hz = (rf.times.len() as f32 / dur_s).clamp(1.0, 120.0);
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("replay")
+                .to_string();
+            for tr in &rf.players {
+                if tr.is_bot == Some(true) || tr.car_frame_count() < 64 {
+                    continue;
+                }
+                let mut steer = Vec::with_capacity(tr.frames.len());
+                let mut throttle = Vec::with_capacity(tr.frames.len());
+                let mut handbrake = Vec::with_capacity(tr.frames.len());
+                let mut boost = Vec::with_capacity(tr.frames.len());
+                let mut jump = Vec::with_capacity(tr.frames.len());
+                let mut ball_cam = Vec::with_capacity(tr.frames.len());
+                let mut behind_view = Vec::with_capacity(tr.frames.len());
+                for f in &tr.frames {
+                    if f.car_instance.is_none() {
+                        continue;
+                    }
+                    steer.push(f.steer.unwrap_or(0.0));
+                    throttle.push(f.throttle.unwrap_or(0.0));
+                    handbrake.push(f.handbrake.unwrap_or(false));
+                    boost.push(f.boost_active.unwrap_or(false));
+                    jump.push(
+                        f.jump_active.unwrap_or(false)
+                            || f.double_jump_active.unwrap_or(false)
+                            || f.dodge_active.unwrap_or(false),
+                    );
+                    ball_cam.push(f.ball_cam.unwrap_or(true));
+                    behind_view.push(f.behind_view.unwrap_or(false));
+                }
+                if steer.len() >= 64 {
+                    human_clips.push(ReplicatedHumanClip {
+                        steer,
+                        throttle,
+                        handbrake,
+                        boost,
+                        jump,
+                        ball_cam,
+                        behind_view,
+                        sample_hz: hz,
+                        is_verified_ssl_rlcs: *is_verified_ssl,
+                        source_label: format!("{fname}:{}", tr.name.as_deref().unwrap_or("player")),
+                    });
+                }
+            }
+        }
+    }
+    let verified_n = human_clips.iter().filter(|c| c.is_verified_ssl_rlcs).count();
     println!(
-        "  [Replay Kinematics] scanned replays={} dspr={} | ref stick_vel={:.2} dwell={:.2} flick_sym={:.2} boost_hz={:.1} cam_pm={:.1} rt={:.0}ms",
-        human_dist.replays_scanned,
-        human_dist.dspr_files_scanned,
-        human_dist.mean_stick_velocity,
-        human_dist.dead_center_dwell,
-        human_dist.flick_rise_symmetry,
-        human_dist.boost_feather_hz,
-        human_dist.cam_toggles_per_min,
-        human_dist.reaction_median_ms
+        "  [Replay Corpus] decoded_files={} human_tracks={} verified_ssl_rlcs_tracks={} (set THRIVE_SSL_REPLAYS_DIR for verified SSL/RLCS .replay files)",
+        replay_files_decoded,
+        human_clips.len(),
+        verified_n,
     );
 
     let mut turing_bosses: Vec<(&str, &CorpusModel, u8)> = Vec::new();
@@ -374,25 +444,29 @@ pub fn run_graduate_cmd(
     if let Some((m, _)) = models.get("glaze-2s-147b") {
         turing_bosses.push(("glaze-2s-147b", m, 8));
     }
-    let t3_report = run_strict_t3_turing_audit(
+    let t3_report = run_strict_t3_turing_audit_with_replays(
         &env,
         &kernels,
         &brain,
         &turing_bosses,
         k_passes,
         24,
-        15.0,
-        true,
+        match_secs as f64,
         seed ^ 0x7300,
+        &human_clips,
     )?;
     println!(
-        "  [T3 Turing] elite_AUROC={:.3} (in [0.45,0.58], KS-9={}) | machine_AUROC={:.3} (rej={}) | boss_AUROC={:.3} (rej={}) -> {}",
+        "  [T3 Turing] status={} (verified={}) | elite_AUROC={:.3} (in [0.45,0.58], KS-9={}) | machine_AUROC={:.3} (rej={}) | boss_AUROC={:.3} (rej={}) | elo_ret={:.3} ({}) -> {}",
+        t3_report.human_reference_status,
+        t3_report.has_verified_human_reference,
         t3_report.elite_discriminator_auroc,
         t3_report.ks9_elite_passed,
         t3_report.machine_discriminator_auroc,
         t3_report.machine_control_rejected,
         t3_report.corpus_boss_discriminator_auroc,
         t3_report.corpus_boss_rejected,
+        t3_report.elo_retention_ratio,
+        t3_report.elo_retention_passed,
         if t3_report.t3_automated_passed { "PASS" } else { "FAIL" }
     );
 
@@ -565,5 +639,11 @@ pub fn run_graduate_cmd(
         "\nSaved full report to {}",
         rdir.join("GRADUATION_REPORT.md").display()
     );
+    if !all_gates_passed {
+        bail!(
+            "Graduation failed (gate1={gate1_pass}, gate2={gate2_pass}, gate3={gate3_pass}, gate4={gate4_pass}, gate5={gate5_pass}, t3_status={})",
+            t3_report.human_reference_status
+        );
+    }
     Ok(())
 }

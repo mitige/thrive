@@ -35,12 +35,21 @@ pub(crate) fn build_telemetry_snapshot(
     snap.system.checkpoint_sha256 = ckpt_sha.to_string();
     snap.system.checkpoint_verified = !ckpt_sha.is_empty();
     if let Some(ks9) = snap.system.kill_switches.get_mut(8) {
-        ks9.detail = format!("auroc {t3_auroc:.3}");
-        ks9.tripped = !(0.45..=0.58).contains(&t3_auroc);
+        if t3_auroc > 0.0 && t3_auroc.is_finite() {
+            ks9.detail = format!("auroc {t3_auroc:.3}");
+            ks9.tripped = !(0.45..=0.58).contains(&t3_auroc);
+        } else {
+            ks9.detail = "unmeasured".into();
+            ks9.tripped = false;
+        }
     }
     if let Some(m0) = snap.population.minds.first_mut() {
         m0.elo = elo_est;
-        m0.turing = (1.0 - (t3_auroc - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+        m0.turing = if t3_auroc > 0.0 && t3_auroc.is_finite() {
+            (1.0 - (t3_auroc - 0.5).abs() * 2.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
     if !boss_wrs.is_empty() {
         snap.league.bots = boss_wrs

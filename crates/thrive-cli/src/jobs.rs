@@ -310,32 +310,43 @@ pub(crate) fn parse_progress(line: &str) -> Progress {
 // Read-only host scans (checkpoints / research tree / gate badges)
 // =========================================================================
 
-/// Newest-first `.thrv` checkpoint list for the train / eval panels.
+/// Newest-first `.thrv` checkpoint list for the train / eval panels (walks subdirectories such as `runs/*`).
 pub(crate) fn scan_checkpoints(dir: &Path) -> Vec<CheckpointEntry> {
-    let mut found: Vec<(SystemTime, CheckpointEntry)> = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("thrv") {
-            continue;
+    fn walk(root: &Path, cur: &Path, depth: usize, out: &mut Vec<(SystemTime, CheckpointEntry)>) {
+        if depth > 4 {
+            return;
         }
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
+        let Ok(rd) = std::fs::read_dir(cur) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                walk(root, &path, depth + 1, out);
+                continue;
+            }
+            if !meta.is_file() || path.extension().and_then(|e| e.to_str()) != Some("thrv") {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            let name = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            out.push((
+                mtime,
+                CheckpointEntry {
+                    name,
+                    path: path.display().to_string(),
+                    bytes: meta.len(),
+                },
+            ));
         }
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        let name = entry.file_name().to_string_lossy().into_owned();
-        found.push((
-            mtime,
-            CheckpointEntry {
-                name,
-                path: path.display().to_string(),
-                bytes: meta.len(),
-            },
-        ));
     }
+    let mut found: Vec<(SystemTime, CheckpointEntry)> = Vec::new();
+    walk(dir, dir, 0, &mut found);
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found.truncate(CHECKPOINT_LIST_CAP);
     found.into_iter().map(|(_, e)| e).collect()

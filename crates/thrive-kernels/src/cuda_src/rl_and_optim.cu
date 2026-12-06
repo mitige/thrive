@@ -81,8 +81,12 @@ __device__ __forceinline__ double trigamma_pos_f64(double x) {
 // =========================================================================
 // 1. Continuous-Time Exponential GAE over Irregular dt_k Episodes
 //    gamma_k = exp(-rho * dt_k)
-//    delta_k = rewards[e, k] + (1 - done[e, k]) * gamma_k * V_{k+1} - V_k
-//    A_k     = delta_k + (1 - done[e, k]) * gae_lambda * gamma_k * A_{k+1}
+//    dones[e, k] encoding (backward-compatible with {0, 1}):
+//      0.0 -> continue:           delta = r + gamma_k * V_{k+1} - V_k, gae_cont = 1
+//      1.0 -> true terminal:      delta = r - V_k,                     gae_cont = 0
+//      2.0 (>1.5) -> timeout truncation (in-place auto-reset to kickoff):
+//                                 delta = r + gamma_k * V_k - V_k,     gae_cont = 0
+//    A_k     = delta_k + gae_cont * gae_lambda * gamma_k * A_{k+1}
 //    R_k     = A_k + V_k
 //    Layout: [E, T], bootstrap_values [E]
 // =========================================================================
@@ -110,10 +114,19 @@ extern "C" __global__ void ct_gae_variable_dt(
         size_t idx = base + t;
         float r = rewards[idx];
         float v = values[idx];
-        float not_done = 1.0f - dones[idx];
+        float d = dones[idx];
         float gamma_k = expf(-rho * dts[idx]);
-        float delta = r + not_done * gamma_k * next_val - v;
-        gae = delta + not_done * gae_lambda * gamma_k * gae;
+        float delta;
+        float gae_cont;
+        if (d > 1.5f) {
+            delta = r + gamma_k * v - v;
+            gae_cont = 0.0f;
+        } else {
+            float not_done = 1.0f - d;
+            delta = r + not_done * gamma_k * next_val - v;
+            gae_cont = not_done;
+        }
+        gae = delta + gae_cont * gae_lambda * gamma_k * gae;
         advantages[idx] = gae;
         returns_out[idx] = gae + v;
         next_val = v;
@@ -147,28 +160,39 @@ extern "C" __global__ void ct_gae_variable_dt_bwd(
 
     for (int t = 0; t < T; ++t) {
         size_t idx = base + t;
-        float not_done = 1.0f - dones[idx];
+        float d = dones[idx];
+        bool is_trunc = (d > 1.5f);
+        float not_done = is_trunc ? 0.0f : (1.0f - d);
         float gamma_k = expf(-rho * dts[idx]);
 
         // Total upstream adjoint into A_t
         float g_a = d_adv[idx] + d_ret[idx] + adj_next_gae;
         d_rewards[idx] = g_a;
 
-        // Contribution of V_t to A_t (via -V_t) and R_t (via +V_t)
+        // Contribution of V_t to A_t (via -V_t, plus +gamma_k*V_t on timeout truncation) and R_t (via +V_t)
         float dv = d_ret[idx] - g_a;
+        if (is_trunc) {
+            dv += g_a * gamma_k;
+        }
         if (t > 0) {
-            // Also V_t appeared as next_val at step t - 1
+            // Also V_t appeared as next_val at step t - 1 (unless step t - 1 was truncated)
             size_t prev = base + (t - 1);
-            float nd_prev = 1.0f - dones[prev];
+            float d_prev = dones[prev];
+            float nd_prev = (d_prev > 1.5f) ? 0.0f : (1.0f - d_prev);
             float gam_prev = expf(-rho * dts[prev]);
             float g_a_prev = d_rewards[prev];
             dv += g_a_prev * nd_prev * gam_prev;
         }
         d_values[idx] = dv;
 
-        float next_val = (t + 1 < T) ? values[idx + 1] : bootstrap_values[e];
-        float next_gae = (t + 1 < T) ? advantages[idx + 1] : 0.0f;
-        float d_gamma = g_a * not_done * (next_val + gae_lambda * next_gae);
+        float d_gamma;
+        if (is_trunc) {
+            d_gamma = g_a * values[idx];
+        } else {
+            float next_val = (t + 1 < T) ? values[idx + 1] : bootstrap_values[e];
+            float next_gae = (t + 1 < T) ? advantages[idx + 1] : 0.0f;
+            d_gamma = g_a * not_done * (next_val + gae_lambda * next_gae);
+        }
         d_dts[idx] = d_gamma * (-rho * gamma_k);
 
         adj_next_gae = g_a * not_done * gae_lambda * gamma_k;

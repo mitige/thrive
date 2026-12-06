@@ -40,7 +40,7 @@ pub struct GpuRolloutBuffer {
     pub v_canon: CudaSlice<f32>,          // [T * B]
     pub rew_h: CudaSlice<f32>,            // [T * B]
     pub rew_g: CudaSlice<f32>,            // [T * B]
-    pub done: CudaSlice<f32>,             // [T * B]
+    pub done: CudaSlice<f32>,             // [T * B] (0=continue, 1=terminal goal/match_done, 2=timeout trunc)
     pub wm_mask: CudaSlice<f32>,          // [T * B]
     pub act_dt: CudaSlice<f32>,           // [T * B * 12]
     pub wm_tgt: CudaSlice<f32>,           // [T * B * 20]

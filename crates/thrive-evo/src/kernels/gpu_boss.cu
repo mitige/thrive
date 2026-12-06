@@ -509,7 +509,7 @@ extern "C" __global__ void boss_build_legacy_obs(
         const float PV_C = 1.0f / 2300.0f, ANG_C = 1.0f / 5.5f, DEMO_C = 1.0f / 3.0f;
         float* lt = legacy_timers + cidx * LT_STRIDE;
         unsigned int fl = car_flags[cidx];
-        update_coyote_timers(lt, fl, car_scalars[cidx*CS_STRIDE + CS_RESPAWN_AT], now, pact, 6.0f/120.0f, 0.8f);
+        update_coyote_timers(lt, fl, car_scalars[cidx*CS_STRIDE + CS_RESPAWN_AT], now, pact, 8.0f/120.0f, 0.8f);
         RlPhys sp = canonical_car_rl(car_pos, car_vel, car_rot, car_ang, cidx, inv);
         V3 pdiff = vsub(ball.pos, sp.pos);
         V3 vdiff = vsub(ball.vel, sp.vel);
@@ -517,8 +517,9 @@ extern "C" __global__ void boss_build_legacy_obs(
         V3 brv = m3_tmul_v(sp.rot, vdiff);
         V3 angb = m3_tmul_v(sp.rot, sp.ang);
         bool on_g = (fl & CF_ON_GROUND) != 0u;
-        float wavg = car_scalars[cidx*CS_STRIDE + CS_WHEELS_AVG];
-        bool has_c = on_g || (wavg > 0.0f);
+        unsigned int wheels_n = (fl >> 16) & 7u;
+        float wheels_frac = clampf((float)wheels_n * 0.25f, 0.0f, 1.0f);
+        bool has_c = on_g || (wheels_n > 0u);
         V3 cn = v3(0,0,0);
         if (has_c) {
             cn = to_rl_vec(v3(car_surf_n[cidx*3+0], car_surf_n[cidx*3+1], car_surf_n[cidx*3+2]));
@@ -545,7 +546,7 @@ extern "C" __global__ void boss_build_legacy_obs(
         out[off++]=(fl & CF_IS_DEMOLISHED) ? 1.0f : 0.0f;
         out[off++]=(fl & CF_HAS_JUMPED) ? 1.0f : 0.0f;
         out[off++]=(fl & CF_IS_SUPERSONIC) ? 1.0f : 0.0f;
-        out[off++]=clampf(wavg, 0.0f, 1.0f);
+        out[off++]=wheels_frac;
         out[off++]=(fl & CF_HAS_DOUBLE_JUMP) ? 1.0f : 0.0f;
         out[off++]=(fl & CF_HAS_FLIPPED) ? 1.0f : 0.0f;
         out[off++]=car_has_flip_reset_fn(fl, car_scalars[cidx*CS_STRIDE + CS_FLIP_TIMER]) ? 1.0f : 0.0f;

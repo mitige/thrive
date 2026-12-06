@@ -2,18 +2,18 @@
 
 use anyhow::{Context, Result, anyhow, ensure};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thrive_brain::{
     ACTOR_OUT, BrainInputBatch, D_MODEL, GpuBrain, InferScratch, MergedLoopWeights, PrecisionMode,
     decode_actor_output, load_bf16_checkpoint,
 };
 use thrive_cuda::CudaEnv;
 use thrive_interop::{
-    FixedGridParityAdapter, RlBotCoreEvent, RlBridgeStateFrame, decode_core_packet,
-    decode_despair_control_json_line, decode_despair_state_json_line,
+    FixedGridParityAdapter, LocalInteropBridge, RlBotCoreEvent, RlBridgeStateFrame,
+    decode_core_packet, decode_despair_control_json_line, decode_despair_state_json_line,
     decode_interface_packet_player_input, decode_rlbot_v5_tcp, encode_core_game_packet,
     encode_despair_control_json_line, encode_despair_state_json_line,
     encode_interface_player_input, encode_rlbot_v5_tcp,
@@ -60,30 +60,51 @@ pub fn run_play_cmd(
         &meta.weights_sha256[..16.min(meta.weights_sha256.len())]
     );
 
-    let mut step_frame = |frame: &RlBridgeStateFrame| -> Result<thrive_interop::RlBridgeControlFrame> {
+    let mut last_decision_time: Option<f64> = None;
+    let decision_period = 8.0 / 120.0; // 15 Hz cognitive decision cadence; 120 Hz motor execution
+    let mut step_frame = |frame: &RlBridgeStateFrame,
+                          active_car_index: usize,
+                          force_decide: bool|
+     -> Result<thrive_interop::RlBridgeControlFrame> {
+        let prev_time = world.time;
         adapter.ingest_external_frame(frame, &mut world);
-        let ego_id = (car_index + 1) as u32;
-        let dt = 8.0 / 120.0;
-        let pv = vision.observe(&world, ego_id, cam_in, dt);
-        let mut ctx = ObsContext::default();
-        ctx.dt_event_secs = dt as f32;
-        ctx.prev_motor_spline = motor.prev_motor_spline_features();
-        ctx.camera_triplet = pv.camera_triplet;
-        let obs = build_canonical_observation(&world, ego_id, Some(&pv), &ctx);
-        let batch = BrainInputBatch::from_observations(&env, &[obs.clone()], &z_state, &[dt as f32])?;
-        brain.forward_infer_merged(&env, &kernels, &merged, &batch, k_passes, false, &mut scratch)?;
-        let ag = env.stream.clone_dtoh(&scratch.actor_g_out)?;
-        let zn = env.stream.clone_dtoh(&scratch.z_t)?;
-        z_state.copy_from_slice(&zn[..D_MODEL]);
-        let car_opt = world.cars.iter().find(|c| c.id == ego_id);
-        let dec = decode_actor_output(&ag[..ACTOR_OUT], obs.mirror_x, car_opt, false, &mut rng);
-        cam_in = ActiveVisionInput {
-            ball_cam_toggle: dec.intent.ball_cam_toggle,
-            swivel_x: dec.intent.swivel_x,
-            look_back: dec.intent.look_back,
-        };
-        motor.set_intent(world.time, dec.intent, TimingMode::Anticipated);
-        Ok(adapter.sample_motor_for_rlbot(&mut motor, &world, car_index, car_index as u32))
+        if world.time + 1e-4 < prev_time {
+            // Reset recurrent state cleanly on match restart / kickoff rewind.
+            z_state.fill(0.0);
+            last_decision_time = None;
+        }
+        let ego_id = (active_car_index + 1) as u32;
+        let elapsed = last_decision_time
+            .map(|lt| (world.time - lt).max(0.0))
+            .unwrap_or(decision_period);
+        if force_decide || last_decision_time.is_none() || elapsed + 1e-4 >= decision_period {
+            let dt = if elapsed > 1e-4 {
+                elapsed.clamp(1.0 / 120.0, 0.25)
+            } else {
+                decision_period
+            };
+            let pv = vision.observe(&world, ego_id, cam_in, dt);
+            let mut ctx = ObsContext::default();
+            ctx.dt_event_secs = dt as f32;
+            ctx.prev_motor_spline = motor.prev_motor_spline_features();
+            ctx.camera_triplet = pv.camera_triplet;
+            let obs = build_canonical_observation(&world, ego_id, Some(&pv), &ctx);
+            let batch = BrainInputBatch::from_observations(&env, &[obs.clone()], &z_state, &[dt as f32])?;
+            brain.forward_infer_merged(&env, &kernels, &merged, &batch, k_passes, false, &mut scratch)?;
+            let ag = env.stream.clone_dtoh(&scratch.actor_g_out)?;
+            let zn = env.stream.clone_dtoh(&scratch.z_t)?;
+            z_state.copy_from_slice(&zn[..D_MODEL]);
+            let car_opt = world.cars.iter().find(|c| c.id == ego_id);
+            let dec = decode_actor_output(&ag[..ACTOR_OUT], obs.mirror_x, car_opt, false, &mut rng);
+            cam_in = ActiveVisionInput {
+                ball_cam_toggle: dec.intent.ball_cam_toggle,
+                swivel_x: dec.intent.swivel_x,
+                look_back: dec.intent.look_back,
+            };
+            motor.set_intent(world.time, dec.intent, TimingMode::Anticipated);
+            last_decision_time = Some(world.time);
+        }
+        Ok(adapter.sample_motor_for_rlbot(&mut motor, &world, active_car_index, active_car_index as u32))
     };
 
     if self_test {
@@ -129,7 +150,7 @@ pub fn run_play_cmd(
                     .ok_or_else(|| anyhow!("rlbot core packet decode failed"))?;
                 rx_buf.drain(..consumed);
                 if let RlBotCoreEvent::GamePacket(gp) = ev {
-                    let out = step_frame(&gp)?;
+                    let out = step_frame(&gp, car_index, true)?;
                     let reply = encode_rlbot_v5_tcp(&encode_interface_player_input(out))
                         .ok_or_else(|| anyhow!("rlbot tcp reply encode failed"))?;
                     client.write_all(&reply)?;
@@ -147,7 +168,7 @@ pub fn run_play_cmd(
             let frame = RlBridgeStateFrame::from_world(&w_d, tick, 0);
             let line = encode_despair_state_json_line(&frame)?;
             let dec_frame = decode_despair_state_json_line(&line)?;
-            let out = step_frame(&dec_frame)?;
+            let out = step_frame(&dec_frame, car_index, true)?;
             let cline = encode_despair_control_json_line(&out)?;
             let dec_c = decode_despair_control_json_line(&cline)?;
             ensure!(dec_c.throttle.is_finite());
@@ -160,38 +181,41 @@ pub fn run_play_cmd(
         return Ok(());
     }
 
-    // Live connection mode (offline -rlbot or LAN despair TCP)
-    let mut stream = TcpStream::connect(addr)
-        .with_context(|| format!("Failed to connect to local {mode} bridge at {addr}"))?;
-    let mut rx_buf = Vec::new();
-    let mut tmp = [0u8; 8192];
-    loop {
-        let n = stream.read(&mut tmp)?;
-        if n == 0 {
-            break;
+    // Live connection mode via `LocalInteropBridge` (performs full RLBot v5 ConnectionSettings /
+    // InitComplete handshake, PingRequest replies, ControllableTeamInfo assignment, and auto-detect
+    // LAN despair framing; strictly local/LAN, zero EAC/PsyNet).
+    let sock_addr: SocketAddr = addr
+        .parse()
+        .with_context(|| format!("Invalid socket address {addr}"))?;
+    let agent_id = format!("thrive/{}", &meta.weights_sha256[..12.min(meta.weights_sha256.len())]);
+    let bridge = match mode {
+        "rlbot" => LocalInteropBridge::connect_rlbot_v5(sock_addr, &agent_id)
+            .with_context(|| format!("Failed to connect to local RLBot v5 endpoint at {sock_addr}"))?,
+        "listen" => {
+            let (b, bound) = LocalInteropBridge::listen(sock_addr, &agent_id)
+                .with_context(|| format!("Failed to listen on local bridge endpoint {sock_addr}"))?;
+            println!("  [thrive play] listening on {bound} (auto rlbot-v5 / despair-json)");
+            b
         }
-        rx_buf.extend_from_slice(&tmp[..n]);
-        if mode == "rlbot" {
-            while let Some((payload, consumed)) = decode_rlbot_v5_tcp(&rx_buf) {
-                let ev = decode_core_packet(payload)
-                    .ok_or_else(|| anyhow!("rlbot core packet decode failed"))?;
-                rx_buf.drain(..consumed);
-                if let RlBotCoreEvent::GamePacket(gp) = ev {
-                    let out = step_frame(&gp)?;
-                    let reply = encode_rlbot_v5_tcp(&encode_interface_player_input(out))
-                        .ok_or_else(|| anyhow!("rlbot tcp reply encode failed"))?;
-                    stream.write_all(&reply)?;
-                }
-            }
+        _ => LocalInteropBridge::connect_despair_json(sock_addr, &agent_id)
+            .with_context(|| format!("Failed to connect to LAN despair bridge at {sock_addr}"))?,
+    };
+    while mode == "listen" || bridge.is_connected() {
+        let mut latest: Option<RlBridgeStateFrame> = None;
+        while let Some(gp) = bridge.try_recv_state() {
+            latest = Some(gp);
+        }
+        if let Some(gp) = latest {
+            let assigned = bridge
+                .telemetry()
+                .assigned_player_index
+                .map(|i| i as usize)
+                .unwrap_or(car_index);
+            let out = step_frame(&gp, assigned, false)?;
+            // `send_controls` expects right-handed thrive-sim controls (it handles outgoing pitch negation).
+            bridge.send_controls(assigned as u32, out.to_controls());
         } else {
-            while let Some(pos) = rx_buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = rx_buf.drain(..=pos).collect();
-                if let Ok(gp) = decode_despair_state_json_line(&line) {
-                    let out = step_frame(&gp)?;
-                    let reply = encode_despair_control_json_line(&out)?;
-                    stream.write_all(&reply)?;
-                }
-            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
     Ok(())

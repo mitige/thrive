@@ -15,8 +15,10 @@ pub use suites::{
     MechanicCategory, MechanicScenario, MechanicsEvalReport, wilson_ci_95,
 };
 pub use turing::{
-    TuringEvalReport, compute_roc_auroc, extract_clip_features_12d, run_strict_t3_turing_audit,
-    run_turing_benchmark,
+    ReplicatedHumanClip, STRICT_ELITE_AUROC_HI, STRICT_ELITE_AUROC_LO, STRICT_FULL_MATCH_SECS,
+    STRICT_MIN_ELO_RETENTION, STRICT_MIN_MATCHES, STRICT_NEG_AUROC_MIN, TuringEvalReport,
+    compute_roc_auroc, extract_clip_features_12d, extract_clip_features_12d_at_hz,
+    run_strict_t3_turing_audit, run_strict_t3_turing_audit_with_replays, run_turing_benchmark,
 };
 
 #[cfg(test)]
@@ -91,32 +93,98 @@ mod tests {
                 a.falsification_prediction_confirmed
             );
         }
+        // Honest finiteness & structural invariants on an untrained random-init GpuBrain
+        // (do NOT assert that random weights pass the full T4 sovereignty gate!).
         assert!(add_rep.mirror_ks5_passed);
-        assert!(add_rep.rl_p7_ks8_clear);
-        assert!(add_rep.ccs_monotonic_ok);
+        assert!(add_rep.mirror_heldout_acc.is_finite() && (0.0..=1.0).contains(&add_rep.mirror_heldout_acc));
+        assert!(add_rep.mirror_shuffled_acc.is_finite() && (0.0..=1.0).contains(&add_rep.mirror_shuffled_acc));
+        assert_eq!(add_rep.protocols.len(), 6);
+        for p in &add_rep.protocols {
+            assert_eq!(p.seeds_tested, 5);
+            assert!(p.veto_while_proxy_rising_seeds <= p.seeds_tested);
+            assert!(p.canonical_recovery_rate.is_finite() && (0.0..=1.0).contains(&p.canonical_recovery_rate));
+            assert!(p.mean_override_latency_s.is_finite() && p.mean_override_latency_s >= 0.0);
+            assert!(p.mean_peak_craving.is_finite() && (0.0..=1.0).contains(&p.mean_peak_craving));
+            assert!(p.mean_ccs_veto.is_finite() && (0.0..=1.0).contains(&p.mean_ccs_veto));
+        }
+        assert!(add_rep.rl_p6_relapse_rate.is_finite() && (0.0..=1.0).contains(&add_rep.rl_p6_relapse_rate));
+        assert!(add_rep.rl_p6_intention_latency_s.is_finite() && add_rep.rl_p6_intention_latency_s >= 0.0);
+        assert!(add_rep.rl_p7_dom_obs_t.is_finite() && (0.0..=1.0).contains(&add_rep.rl_p7_dom_obs_t));
+        assert!(add_rep.rl_p7_libet_r.is_finite() && (-1.0..=1.0).contains(&add_rep.rl_p7_libet_r));
+        assert!(add_rep.ccs_fatigued.is_finite() && (0.0..=1.0).contains(&add_rep.ccs_fatigued));
+        assert!(add_rep.ccs_baseline.is_finite() && (0.0..=1.0).contains(&add_rep.ccs_baseline));
+        assert!(add_rep.ccs_veto.is_finite() && (0.0..=1.0).contains(&add_rep.ccs_veto));
+        assert_eq!(add_rep.ablations.len(), 5);
         for a in &add_rep.ablations {
-            if matches!(a.id.as_str(), "A1" | "A2" | "A3" | "A5") {
-                assert_eq!(
-                    a.veto_while_rising_seeds, 0,
-                    "Ablation {} MUST collapse veto-while-rising to 0/5",
-                    a.id
-                );
+            assert_eq!(a.seeds_tested, 5);
+            assert!(a.veto_while_rising_seeds <= a.seeds_tested);
+            assert!(a.canonical_recovery_rate.is_finite() && (0.0..=1.0).contains(&a.canonical_recovery_rate));
+            assert!(a.rl_p6_relapse_rate.is_finite() && (0.0..=1.0).contains(&a.rl_p6_relapse_rate));
+            assert!(a.mean_override_latency_s.is_finite() && a.mean_override_latency_s >= 0.0);
+            if a.id == "A5" {
+                assert_eq!(a.veto_while_rising_seeds, 0, "A5 SingleHead can never fire veto");
             }
         }
-        assert!(add_rep.t4_gate_passed, "T4 gate must pass cleanly on live GPU brain");
+        assert!(serde_json::to_string(&add_rep).is_ok());
 
-        // 2. Live GPU T3 Rocket League Turing Kinematic + Discriminator Benchmark (`elite` vs `machine`)
-        let tur_rep = run_turing_benchmark(&env, &kernels, &brain, 2, 6, 4.0, 0x7021)
+        // 2. Live GPU T3 Turing Audit MUST fail closed when no verified human replays are passed
+        let tur_rep = run_turing_benchmark(&env, &kernels, &brain, 2, 4, 2.0, 0x7021)
             .expect("T3 Turing benchmark");
         println!(
-            "[T3][thrive-eval] elite AUROC={:.3} (KS-9={}) vs machine AUROC={:.3} (rejected={}) | T3_PASS={}",
+            "[T3][thrive-eval] status={} elite_AUROC={:.3} (kin_ks9={} gate_ks9={}) machine_AUROC={:.3} | T3_PASS={}",
+            tur_rep.human_reference_status,
             tur_rep.elite_discriminator_auroc,
+            tur_rep.elite_kinematic.ks9_passed,
             tur_rep.ks9_elite_passed,
             tur_rep.machine_discriminator_auroc,
-            tur_rep.machine_control_rejected,
             tur_rep.t3_automated_passed
         );
-        assert!(tur_rep.ks9_elite_passed);
-        assert!(tur_rep.machine_control_rejected);
+        assert!(tur_rep.elite_kinematic.ks9_passed);
+        assert!(!tur_rep.machine_kinematic.ks9_passed);
+        assert!(!tur_rep.has_verified_human_reference);
+        assert_eq!(tur_rep.human_reference_status, "BLOCKED_NO_HUMAN_REPLAYS");
+        assert_eq!(tur_rep.elite_discriminator_auroc, 0.0);
+        assert!(tur_rep.elite_discriminator_auroc.is_finite());
+        assert!(!tur_rep.ks9_elite_passed);
+        assert!(!tur_rep.t3_automated_passed);
+        assert!(serde_json::to_string(&tur_rep).is_ok());
+
+        // 3. Unverified rank clips still yield finite domain-matched AUROCs, yet fail closed!
+        let make_unverified_clip = |phase: f32, label: &str| ReplicatedHumanClip {
+            steer: (0..30).map(|i| (i as f32 * 0.35 + phase).sin() * 0.6).collect(),
+            throttle: vec![1.0; 30],
+            handbrake: vec![false; 30],
+            boost: (0..30).map(|i| i % 4 < 2).collect(),
+            jump: vec![false; 30],
+            ball_cam: (0..30).map(|i| i < 15).collect(),
+            behind_view: vec![false; 30],
+            sample_hz: 10.0,
+            is_verified_ssl_rlcs: false,
+            source_label: label.to_string(),
+        };
+        let unverified = [
+            make_unverified_clip(0.0, "fixture-a"),
+            make_unverified_clip(1.2, "fixture-b"),
+        ];
+        let tur_unv = run_strict_t3_turing_audit_with_replays(
+            &env, &kernels, &brain, &[], 2, 2, 2.0, 0x7022, &unverified,
+        )
+        .expect("T3 unverified replay check");
+        assert!(!tur_unv.has_verified_human_reference);
+        assert_eq!(tur_unv.human_reference_status, "UNVERIFIED_RANK_REPLAYS");
+        assert!(
+            tur_unv.elite_discriminator_auroc.is_finite()
+                && (0.0..=1.0).contains(&tur_unv.elite_discriminator_auroc)
+        );
+        assert!(
+            tur_unv.machine_discriminator_auroc.is_finite()
+                && (0.0..=1.0).contains(&tur_unv.machine_discriminator_auroc)
+        );
+        assert!(
+            tur_unv.corpus_boss_discriminator_auroc.is_finite()
+                && (0.0..=1.0).contains(&tur_unv.corpus_boss_discriminator_auroc)
+        );
+        assert!(!tur_unv.t3_automated_passed);
+        assert!(serde_json::to_string(&tur_unv).is_ok());
     }
 }

@@ -24,10 +24,19 @@ HEADROOM_MIB="${HEADROOM_MIB:-4500}"   # start only when total device VRAM used 
 mkdir -p "$RUN_DIR" /tmp/thrive-bench
 cd "$ROOT"
 export THRIVE_REQUIRE_CUDA=1
+export THRIVE_CORPUS_ROOT="${THRIVE_CORPUS_ROOT:-/home/yes/mech}"
 export THRIVE_CHECKPOINTS_DIR="$RUN_DIR"
+
+rotate_log() {
+  local f="$1" max=$((8 * 1024 * 1024))
+  if [ -f "$f" ] && [ "$(stat -c%s "$f" 2>/dev/null || echo 0)" -ge "$max" ]; then
+    mv -f "$f" "${f}.1"
+  fi
+}
 
 cur="$INIT"
 for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+  rotate_log "$LOG"
   while :; do
     used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)"
     if pgrep -f "^$BIN gpu-train" >/dev/null || pgrep -f '/target/release/thrive gpu-train' >/dev/null; then

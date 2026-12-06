@@ -170,6 +170,33 @@ impl OwnEyeGlide {
         self.changed = t;
         true
     }
+
+    /// Advance and read the smooth proprioceptive position across elapsed step `dt = t - prev_t`.
+    /// Interpolates from the previously drawn position toward `pos` by
+    /// `alpha = clamp(dt / fp, 0, 1)` (`fp = max_glide_secs.max(OWN_EYE_GLIDE_MIN_SECS)`):
+    /// high-rate 120 Hz steps (8.33 ms) glide smoothly with ~22 ms lag, while coarse decision
+    /// steps (`dt >= 30 ms`, e.g. 15 Hz = 66.7 ms) arrive at `pos` with zero stale offset.
+    /// Matches `gpu_obs_motor.cu` Channel-A `OwnEyeGlide` identically.
+    pub fn step_and_drawn_own(&mut self, t: f64, pos: Vec3, max_glide_secs: f64) -> Vec3 {
+        if !self.initialized || t < self.changed || max_glide_secs <= 0.0 {
+            *self = Self::at(t, pos);
+            return pos;
+        }
+        // Kickoff / demo teleport (> 600 uu in a single jump) resets glide immediately
+        if pos.distance(self.newer) > 600.0 {
+            *self = Self::at(t, pos);
+            return pos;
+        }
+        let fp = max_glide_secs.max(OWN_EYE_GLIDE_MIN_SECS);
+        let dt = (t - self.changed).max(0.0);
+        let alpha = (dt / fp).clamp(0.0, 1.0) as f32;
+        let drawn = self.older.lerp(pos, alpha);
+        self.older = drawn;
+        self.newer = pos;
+        self.period = fp;
+        self.changed = t;
+        drawn
+    }
 }
 
 /// 64-entry continuous-time perception ring buffer storing timestamped `(pos, vel)` samples.
@@ -395,14 +422,15 @@ impl DualChannelPerception {
         self.current_delay_secs
     }
 
-    /// Channel A: update and read the smoothstep-glided own car / eye position (`30 ms` Hermite glide).
+    /// Channel A: update and read the smooth-glided own car / eye position (`30 ms` glide cap;
+    /// completes arrival without stale 1-step lag whenever elapsed `dt >= own_glide_secs`).
     pub fn perceive_own_position(&mut self, t: f64, live_pos: Vec3) -> Vec3 {
         if !self.profile.fov_mask || self.profile.own_glide_secs <= 0.0 {
             self.own_glide = OwnEyeGlide::at(t, live_pos);
             return live_pos;
         }
-        let _ = self.own_glide.update_own(t, live_pos, self.profile.own_glide_secs);
-        self.own_glide.drawn_own(t, self.profile.own_glide_secs)
+        self.own_glide
+            .step_and_drawn_own(t, live_pos, self.profile.own_glide_secs)
     }
 
     /// Channel A: push ball sample and compute cerebellar-anticipated ball `(pos, vel)` with

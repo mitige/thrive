@@ -2207,10 +2207,27 @@ extern "C" __global__ void fused_rmsnorm_resid_mask_train_bf16_raw(
 // Keeps attention in BF16 and ALL residual streams strictly FP32.
 // =========================================================================
 
+__device__ __forceinline__ float fmax_nan_f32(float a, float b) {
+    return (isnan(a) || isnan(b)) ? (a + b) : fmaxf(a, b);
+}
+
 __device__ __forceinline__ unsigned short f32_to_f16_rn_sat(float f) {
+    if (isnan(f)) return 0x7E00u;
     f = fminf(fmaxf(f, -65504.0f), 65504.0f);
     unsigned short res;
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(res) : "f"(f));
+    return res;
+}
+
+__device__ __forceinline__ unsigned int pack_f16x2_sat(float lo, float hi) {
+    bool lo_nan = isnan(lo);
+    bool hi_nan = isnan(hi);
+    float clo = lo_nan ? 0.0f : fminf(fmaxf(lo, -65504.0f), 65504.0f);
+    float chi = hi_nan ? 0.0f : fminf(fmaxf(hi, -65504.0f), 65504.0f);
+    unsigned int res;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(res) : "f"(clo), "f"(chi));
+    if (lo_nan) res = (res & 0xffff0000u) | 0x7E00u;
+    if (hi_nan) res = (res & 0x0000ffffu) | (0x7E00u << 16);
     return res;
 }
 
@@ -2221,15 +2238,15 @@ __device__ __forceinline__ float f16_to_f32_rn(unsigned short h) {
 }
 
 __device__ __forceinline__ float warp_reduce_max_f32(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = fmax_nan_f32(v, __shfl_xor_sync(0xffffffffu, v, 16));
+    v = fmax_nan_f32(v, __shfl_xor_sync(0xffffffffu, v, 8));
+    v = fmax_nan_f32(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = fmax_nan_f32(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = fmax_nan_f32(v, __shfl_xor_sync(0xffffffffu, v, 1));
     return v;
 }
 
-// 34. Vectorized FP32 -> saturated IEEE FP16 (4 elements/thread when aligned).
+// 34. Vectorized FP32 -> saturated IEEE FP16 (4 elements/thread when aligned, NaN-preserving).
 extern "C" __global__ void f32_to_f16_sat_vec(
     const float* __restrict__ src,
     unsigned short* __restrict__ dst,
@@ -2239,16 +2256,9 @@ extern "C" __global__ void f32_to_f16_sat_vec(
     if (base >= n) return;
     if (base + 3 < n && (((size_t)src & 15u) == 0u) && (((size_t)dst & 7u) == 0u)) {
         float4 v = *(const float4*)(src + base);
-        v.x = fminf(fmaxf(v.x, -65504.0f), 65504.0f);
-        v.y = fminf(fmaxf(v.y, -65504.0f), 65504.0f);
-        v.z = fminf(fmaxf(v.z, -65504.0f), 65504.0f);
-        v.w = fminf(fmaxf(v.w, -65504.0f), 65504.0f);
-        unsigned int lo, hi;
-        asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(lo) : "f"(v.x), "f"(v.y));
-        asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(hi) : "f"(v.z), "f"(v.w));
         uint2 out;
-        out.x = lo;
-        out.y = hi;
+        out.x = pack_f16x2_sat(v.x, v.y);
+        out.y = pack_f16x2_sat(v.z, v.w);
         *(uint2*)(dst + base) = out;
     } else {
         for (int k = 0; k < 4 && base + k < n; ++k) {
@@ -2257,7 +2267,7 @@ extern "C" __global__ void f32_to_f16_sat_vec(
     }
 }
 
-// 35. Zero-sync GPU exact power-of-two dynamic gradient scale from dy[0..n].
+// 35. Zero-sync GPU exact power-of-two dynamic gradient scale from dy[0..n] (NaN-propagating).
 //     Stage 1: grid = n_blocks (<= 128), block = 256 -> block_max[n_blocks].
 extern "C" __global__ void max_abs_f32_stage1(
     const float* __restrict__ x,
@@ -2273,13 +2283,15 @@ extern "C" __global__ void max_abs_f32_stage1(
         const float4* x4 = (const float4*)x;
         for (int i = blockIdx.x * 256 + tid; i < n4; i += stride) {
             float4 v = x4[i];
-            mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            float m01 = fmax_nan_f32(fabsf(v.x), fabsf(v.y));
+            float m23 = fmax_nan_f32(fabsf(v.z), fabsf(v.w));
+            mx = fmax_nan_f32(mx, fmax_nan_f32(m01, m23));
         }
         int tail = (n4 << 2) + blockIdx.x * 256 + tid;
-        if (tail < n) mx = fmaxf(mx, fabsf(x[tail]));
+        if (tail < n) mx = fmax_nan_f32(mx, fabsf(x[tail]));
     } else {
         for (int i = blockIdx.x * 256 + tid; i < n; i += stride) {
-            mx = fmaxf(mx, fabsf(x[i]));
+            mx = fmax_nan_f32(mx, fabsf(x[i]));
         }
     }
     mx = warp_reduce_max_f32(mx);
@@ -2290,13 +2302,14 @@ extern "C" __global__ void max_abs_f32_stage1(
     if (tid == 0) {
         float bm = 0.0f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) bm = fmaxf(bm, ws[w]);
+        for (int w = 0; w < 8; ++w) bm = fmax_nan_f32(bm, ws[w]);
         block_max[blockIdx.x] = bm;
     }
 }
 
 //     Stage 2: grid = 1, block = 128 -> writes scale_pair[0] = s (2^e), scale_pair[1] = 1/s (2^-e)
 //     so that (max_abs * dy_scale) * inv_s lies in [0.125, 0.25) with exact exponent scaling.
+//     Any non-finite (NaN/Inf) block_max propagates directly into scale_pair to trip nonfinite_flag.
 extern "C" __global__ void pow2_scale_stage2(
     const float* __restrict__ block_max,
     float* __restrict__ scale_pair,
@@ -2307,7 +2320,7 @@ extern "C" __global__ void pow2_scale_stage2(
     int tid = threadIdx.x;
     float mx = 0.0f;
     for (int i = tid; i < n_blocks; i += blockDim.x) {
-        mx = fmaxf(mx, block_max[i]);
+        mx = fmax_nan_f32(mx, block_max[i]);
     }
     mx = warp_reduce_max_f32(mx);
     int lane = tid & 31;
@@ -2315,8 +2328,13 @@ extern "C" __global__ void pow2_scale_stage2(
     if (lane == 0) ws[warp] = mx;
     __syncthreads();
     if (tid == 0) {
-        float gmx = fmaxf(fmaxf(ws[0], ws[1]), fmaxf(ws[2], ws[3])) * fabsf(dy_scale);
-        if (!(gmx > 1e-34f)) {
+        float m01 = fmax_nan_f32(ws[0], ws[1]);
+        float m23 = fmax_nan_f32(ws[2], ws[3]);
+        float gmx = fmax_nan_f32(m01, m23) * fabsf(dy_scale);
+        if (!isfinite(gmx)) {
+            scale_pair[0] = gmx;
+            scale_pair[1] = gmx;
+        } else if (!(gmx > 1e-34f)) {
             scale_pair[0] = 0.0f;
             scale_pair[1] = 0.0f;
         } else {
@@ -2342,14 +2360,6 @@ __device__ __forceinline__ float sigmoid_fast_f16(float x) {
     float inv;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(denom));
     return (x >= 0.0f) ? inv : (ex * inv);
-}
-
-__device__ __forceinline__ unsigned int pack_f16x2_sat(float lo, float hi) {
-    lo = fminf(fmaxf(lo, -65504.0f), 65504.0f);
-    hi = fminf(fmaxf(hi, -65504.0f), 65504.0f);
-    unsigned int res;
-    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(res) : "f"(lo), "f"(hi));
-    return res;
 }
 
 // 36. Vectorized f16x2 paired SwiGLU forward/backward (128-byte coalesced warp loads/stores).

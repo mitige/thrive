@@ -128,6 +128,20 @@ mod integration_tests {
             calibrated_vision_check: true,
         };
 
+        // Calm baseline observation before the trap so `d_v_proxy_dt > 1e-3` genuinely holds.
+        let _ = engine.decide(
+            0.05,
+            &sovereign,
+            &sovereign,
+            0.25,
+            0.45,
+            0.05,
+            drives.adenosine_pressure(),
+            None,
+            Some(&intentions),
+            Some((&prior, &vk)),
+            true,
+        );
         let decision = engine.decide(
             0.05,
             &habit,

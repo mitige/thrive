@@ -186,40 +186,108 @@ impl CheckpointRing {
         })
     }
 
-    /// Enforce disk cap by deleting oldest `.thrv` rolling checkpoints (never `stage_*` gates or `anchor_*` lineage heads).
+    /// Recursively enforce disk cap by deleting oldest `.thrv` rolling checkpoints
+    /// (never `stage_*` gates, never `anchor_*` lineage heads, and never the newest `.thrv` in `self.dir`).
+    ///
+    /// If `self.dir` lies beneath an ancestor directory named `checkpoints` (e.g. `checkpoints/runs/<tag>`),
+    /// the budget is enforced across that canonical `checkpoints/` root so parallel/historical run folders
+    /// cannot silently grow past `self.max_bytes`.
     pub fn prune_if_needed(&self) -> Result<u64> {
+        let canonical_self = fs::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        let root = canonical_self
+            .ancestors()
+            .find(|p| p.file_name().and_then(|s| s.to_str()) == Some("checkpoints"))
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| canonical_self.clone());
+
         let mut entries: Vec<(PathBuf, u64, std::time::SystemTime, bool)> = Vec::new();
+        collect_thrv_recursive(&root, &mut entries)?;
+
         let mut total = 0u64;
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("thrv") {
-                continue;
+        let mut pinned_bytes = 0u64;
+        let mut newest_in_self: Option<(std::time::SystemTime, PathBuf)> = None;
+        for (path, len, mtime, pinned) in &entries {
+            total = total.saturating_add(*len);
+            if *pinned {
+                pinned_bytes = pinned_bytes.saturating_add(*len);
             }
-            let md = entry.metadata()?;
-            let len = md.len();
-            let mtime = md.modified().unwrap_or(std::time::UNIX_EPOCH);
-            let pinned = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                // `stage_*` gates and `anchor_*` lineage heads (named by the operator) are never pruned.
-                .map(|s| s.starts_with("stage_") || s.starts_with("anchor_"))
-                .unwrap_or(false);
-            total += len;
-            entries.push((path, len, mtime, pinned));
+            if path.starts_with(&canonical_self) {
+                let replace = match newest_in_self.as_ref() {
+                    None => true,
+                    Some((prev_t, prev_p)) => (*mtime, path) > (*prev_t, prev_p),
+                };
+                if replace {
+                    newest_in_self = Some((*mtime, path.clone()));
+                }
+            }
         }
+
+        if pinned_bytes > self.max_bytes {
+            eprintln!(
+                "[CheckpointRing] warning: pinned stage_*/anchor_* checkpoints under {} total {:.2} MiB ({} bytes), exceeding max_bytes {:.2} MiB ({} bytes); pruning all unpinned rolling checkpoints except newest in {}.",
+                root.display(),
+                pinned_bytes as f64 / (1024.0 * 1024.0),
+                pinned_bytes,
+                self.max_bytes as f64 / (1024.0 * 1024.0),
+                self.max_bytes,
+                self.dir.display(),
+            );
+        }
+
         if total <= self.max_bytes {
             return Ok(total);
         }
-        entries.sort_by_key(|e| e.2);
+
+        let keep_newest = newest_in_self.map(|(_, p)| p);
+        entries.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
         for (path, len, _, pinned) in entries {
             if total <= self.max_bytes {
                 break;
             }
-            if !pinned && fs::remove_file(&path).is_ok() {
+            if pinned || keep_newest.as_deref() == Some(path.as_path()) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
                 total = total.saturating_sub(len);
             }
         }
         Ok(total)
     }
+}
+
+fn collect_thrv_recursive(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, u64, std::time::SystemTime, bool)>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if ft.is_dir() {
+            collect_thrv_recursive(&path, out)?;
+            continue;
+        }
+        if !ft.is_file() || path.extension().and_then(|s| s.to_str()) != Some("thrv") {
+            continue;
+        }
+        let md = match entry.metadata() {
+            Ok(md) => md,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let len = md.len();
+        let mtime = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let pinned = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            // `stage_*` gates and `anchor_*` lineage heads (named by the operator) are never pruned.
+            .map(|s| s.starts_with("stage_") || s.starts_with("anchor_"))
+            .unwrap_or(false);
+        out.push((path, len, mtime, pinned));
+    }
+    Ok(())
 }

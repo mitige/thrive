@@ -3,7 +3,7 @@
 use crate::gpu_pipeline::load_calibrated_corpus_models;
 use crate::paths::{RotatingLog, checkpoints_dir, results_dir};
 use crate::telemetry::{build_telemetry_snapshot, publish_live_telemetry};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -11,23 +11,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use thrive_brain::{
-    ACTOR_OUT, BrainInputBatch, BrainOptimizer, CheckpointRing, D_MODEL, EggrollConfig, GpuBrain,
-    InferScratch, LineageMetadata, MergedLoopWeights, PrecisionMode, WORLD_AUX_DIM, WORLD_PRED_DIM,
-    WeightSnapshot, load_bf16_checkpoint, save_bf16_checkpoint,
+    ACTOR_OUT, BrainOptimizer, CheckpointRing, EggrollConfig, GpuBrain, InferScratch,
+    LineageMetadata, MergedLoopWeights, PrecisionMode, WeightSnapshot, load_bf16_checkpoint,
+    save_bf16_checkpoint,
 };
-use thrive_choice::{DrivesState, Stage};
-use thrive_corpus::{ActionMode, REQUV7_APEX_ID};
+use thrive_choice::{
+    CcsEstimator, ChoiceConfig, ChoiceEngine, DrivesState, IdentityPrior, NeuralSelfMirror, Stage,
+};
+use thrive_corpus::{ActionMode, BotDifficulty, REQUV7_APEX_ID, SimBot};
 use thrive_cuda::{CudaEnv, ProvenanceLedger, ProvenanceSpan};
 use thrive_dusk::{DuskConfig, DuskReplaySample, DuskSession};
 use thrive_evo::{
     ArenaOpponentSlice, EvoGenome, ExploiterStyle, GpuBrainOpponent, GpuPpoConfig, GpuRlWorkspace,
     PlantedTrapMode, RewardSet, SlaterWeights, gpu_eggroll_es_burst, gpu_eval_brain_vs_opponent,
+    rollout_episode_with_brain,
 };
 use thrive_kernels::KernelBank;
 use thrive_math::{BioPriors, SplitMix64};
-use thrive_memory::{EpisodicStore, IntentionStore, PlayOrganStore};
-use thrive_obs::{ObsContext, build_canonical_observation};
-use thrive_sim::EventSimWorld;
+use thrive_memory::{EpisodicStore, IntentionStore, PlayOrganStore, WorkingMemory};
 
 // =========================================================================
 // 2. Stages S1 -> S5+ Crash-Resumable GPU-Resident Evolution (`thrive gpu-train`)
@@ -378,7 +379,8 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
     } else if matches!(stage, Stage::SchoolAge) {
         sp_mix_bounds(args.n_arenas, args.sp_frac).0
     } else {
-        (args.n_arenas * 45) / 100
+        // Match S1 `a_sp_end = (n_arenas * 40) / 100` so Slice 1 (`BrainSnapshot`) never overlaps.
+        (args.n_arenas * 40) / 100
     };
     let mut ws = GpuRlWorkspace::new_with_selfplay_arenas(
         env.clone(),
@@ -393,7 +395,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
     )?;
 
     let mut total_events = parent_meta.total_events;
-    let mut best_eval_score = f64::NEG_INFINITY;
+    let mut best_eval_score: f64;
     let mut best_snap = brain.params.snapshot_trainable(&env)?;
     let mut last_elo_est = 1500.0_f32;
     let total_wall_t0 = Instant::now();
@@ -410,14 +412,19 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             Stage::Adolescence | Stage::Adulthood => vec!["glaze-2s-147b", "requv7-apex"],
         };
         for pid in init_probes {
-            let opp = if let Some((m, mode)) = models.get(pid) {
+            let opp = if pid == "supersonic-tactical" {
+                GpuBrainOpponent::SupersonicTactical
+            } else if let Some((m, mode)) = models.get(pid) {
                 GpuBrainOpponent::CorpusBoss {
                     id: pid.to_string(),
                     model: m,
                     mode: *mode,
                 }
             } else {
-                GpuBrainOpponent::SupersonicTactical
+                bail!(
+                    "Requested corpus boss '{pid}' failed to load (loaded {} models; check THRIVE_CORPUS_ROOT or cwd — refusing to silently substitute supersonic-tactical)",
+                    models.len()
+                );
             };
             let ev = gpu_eval_brain_vs_opponent(
                 env.clone(),
@@ -448,7 +455,49 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 ev.goals_against
             );
         }
+        // Seed `best_eval_score` from starting-checkpoint expectation (`0.50` vs self + baseline boss WRs)
+        // so a regressed checkpoint never overwrites `best_snap` or `stage_final.thrv`.
+        let base_targets: &[&str] = match stage {
+            Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => {
+                &["supersonic-tactical", "nyxcontinuos-test", "pluto-v1-1s", "wolvot-31"]
+            }
+            Stage::SchoolAge if args.stage_tag.eq_ignore_ascii_case("S2") => {
+                &["supersonic-tactical", "nyxcontinuos-test", "pluto-v1-1s", "wolvot-31", "kairo-pp"]
+            }
+            Stage::SchoolAge => &["pluto-v1-1s", "wolvot-31", "kairo-pp", "nyx-399", "glaze-2s-147b"],
+            Stage::Adolescence | Stage::Adulthood => &["glaze-2s-147b", "requiem-v6-kx", "requv7-apex"],
+        };
+        let mut b_sum = 0.50 * 1.25;
+        let mut b_w = 1.25_f64;
+        for &tid in base_targets {
+            let w = if tid == REQUV7_APEX_ID {
+                2.5
+            } else if matches!(stage, Stage::SchoolAge) && tid == "supersonic-tactical" {
+                0.5
+            } else {
+                1.0
+            };
+            let wr = pfsp_wr.get(tid).copied().unwrap_or(0.0);
+            b_sum += 0.75 * wr * w;
+            b_w += w;
+        }
+        best_eval_score = b_sum / b_w.max(1.0);
     }
+
+    // Persistent cognitive/sovereignty stores hoisted across iterations so Dusk Phase 1-3 actually
+    // accumulate ARC-tagged episodes, compile Gollwitzer intentions, distill PlayOrgans, and track
+    // live I1-I8 CCS instead of dropping empty stores every call.
+    let (id_prior, id_vk) = IdentityPrior::default_signed_with_seed([0x54u8; 32]);
+    id_prior.verify_live(&id_vk)?;
+    let mut dusk_ep_store = EpisodicStore::new();
+    let mut dusk_int_store = IntentionStore::new();
+    let mut dusk_org_store = PlayOrganStore::new();
+    let mut dusk_drives = DrivesState::with_priors(stage, priors.clone());
+    let mut dusk_mirror = NeuralSelfMirror::new(args.seed ^ 0x517C, 0.12);
+    let mut dusk_choice = ChoiceEngine::new(ChoiceConfig::default());
+    let mut dusk_ccs_est = CcsEstimator::new();
+    let mut dusk_wm = WorkingMemory::new();
+    let mut last_measured_ccs = 0.0_f64;
 
     let exp_styles = [
         ExploiterStyle::FakeKickoffCounter,
@@ -644,6 +693,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 caps_t_coef: args.caps_t_coef,
                 stage,
                 exploiter_style: style,
+                base_sovereign_weight: 1.0,
                 use_elite: true,
                 reward_set: args.reward_set,
                 ..Default::default()
@@ -673,15 +723,20 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             ws.reset_arenas(args.seed ^ ((iter as u64 + 1) * 0x1357), true)?;
         }
 
-        let make_boss_opp = |id: &str| -> GpuBrainOpponent<'_> {
-            if let Some((m, mode)) = models.get(id) {
-                GpuBrainOpponent::CorpusBoss {
+        let make_boss_opp = |id: &str| -> Result<GpuBrainOpponent<'_>> {
+            if id == "supersonic-tactical" {
+                Ok(GpuBrainOpponent::SupersonicTactical)
+            } else if let Some((m, mode)) = models.get(id) {
+                Ok(GpuBrainOpponent::CorpusBoss {
                     id: id.to_string(),
                     model: m,
                     mode: *mode,
-                }
+                })
             } else {
-                GpuBrainOpponent::SupersonicTactical
+                bail!(
+                    "Requested corpus boss '{id}' not loaded (loaded {} models; set THRIVE_CORPUS_ROOT=/home/yes/mech or run inside workspace — refusing to fall back to supersonic-tactical)",
+                    models.len()
+                )
             }
         };
 
@@ -707,7 +762,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             ArenaOpponentSlice {
                 arena_start: a_hist_end,
                 arena_end: a_boss_end,
-                opponent: make_boss_opp(&boss1_id),
+                opponent: make_boss_opp(&boss1_id)?,
             },
         ];
         if let Some((_, _, ref esnap, ref eml)) = exploiter_brain_opt {
@@ -726,7 +781,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             slices.push(ArenaOpponentSlice {
                 arena_start: a_boss_end,
                 arena_end: args.n_arenas,
-                opponent: make_boss_opp(&boss2_id),
+                opponent: make_boss_opp(&boss2_id)?,
             });
         }
 
@@ -794,13 +849,13 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         }
         span.sample_vram();
 
-        // Adaptive Schulman KL trust-region LR controller tuned for 16,384-sample low-variance updates
+        // Adaptive Schulman KL trust-region LR controller on TRUE post-update KL & clip fraction
         if !freeze_actors {
             iters_since_reset += 1;
-            if rep.approx_kl > 0.018 || rep.clip_fraction > 0.22 {
-                kl_lr_mult = (kl_lr_mult * 0.90).clamp(kl_lr_lo, kl_lr_hi);
-            } else if rep.approx_kl < 0.006 && rep.clip_fraction < 0.08 {
-                kl_lr_mult = (kl_lr_mult * 1.06).clamp(kl_lr_lo, kl_lr_hi);
+            if rep.approx_kl > 0.020 || rep.clip_fraction > 0.22 {
+                kl_lr_mult = (kl_lr_mult * 0.88).clamp(kl_lr_lo, kl_lr_hi);
+            } else if rep.approx_kl < 0.004 && rep.clip_fraction < 0.05 {
+                kl_lr_mult = (kl_lr_mult * 1.04).clamp(kl_lr_lo, kl_lr_hi);
             }
         }
 
@@ -883,7 +938,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| hist_snaps[0].0.clone());
             let es_opp = if let Some(ref bid) = es_opp_id {
-                make_boss_opp(bid)
+                make_boss_opp(bid)?
             } else {
                 GpuBrainOpponent::BrainSnapshot {
                     id: hist_snaps[0].0.clone(),
@@ -895,13 +950,14 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             };
             let pre_es_snap = brain.params.snapshot_trainable(&env)?;
             let es_gate_seed = args.seed ^ ((iter as u64 + 1) * 0xE577);
+            let m_even = args.es_perturb.max(2) + (args.es_perturb.max(2) % 2);
             let es_rep = gpu_eggroll_es_burst(
                 env.clone(),
                 &kernels,
                 &mut brain,
                 &es_opp,
                 EggrollConfig {
-                    num_perturb: args.es_perturb.max(16),
+                    num_perturb: m_even,
                     rank: 4,
                     sigma: 0.001,
                     alpha: 5.0e-6,
@@ -962,53 +1018,75 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             log.log_line(&emsg);
         }
 
-        // Periodic live 5-phase GPU Dusk consolidation with REAL sovereign targets & REAL KS-1 <= 3.0 pt rollback!
+        // Periodic live 5-phase GPU Dusk consolidation with persistent ARC-tagged episodic stores,
+        // live I1-I8 ChoiceEngine rollout transitions (real world_target & act_dt), & KS-1 rollback!
         if args.dusk_every > 0 && (iter + 1) % args.dusk_every == 0 && !freeze_actors {
             let mut dusk_cfg = DuskConfig::default();
             dusk_cfg.consolidation_steps = 6;
-            dusk_cfg.consolidation_lr = (args.lr * 0.5).clamp(5e-5, 1.5e-4);
+            dusk_cfg.consolidation_lr = (args.lr * 0.35).clamp(1e-5, 8e-5);
             dusk_cfg.ks1_max_drop_pts = 3.0;
             dusk_cfg.k_ripple = 6;
-            let mut ep_store = EpisodicStore::new();
-            let mut int_store = IntentionStore::new();
-            let mut org_store = PlayOrganStore::new();
-            let mut drives = DrivesState::with_priors(stage, priors.clone());
             let mut dusk_samples: Vec<DuskReplaySample> = Vec::new();
-            let mut dusk_sc = InferScratch::new(&env, 8)?;
-            let mut dusk_merged = MergedLoopWeights::new(&env)?;
-            dusk_merged.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
-            let mut w_demo = EventSimWorld::new_standard_match(2);
-            let mut obs_vec = Vec::with_capacity(8);
-            for s in 0..8 {
-                if s > 0 {
-                    for _ in 0..8 {
-                        w_demo.step_fixed_parity_120hz(&[]);
+            let mut dusk_sc = InferScratch::new(&env, 2)?;
+            let mut dusk_sim_opp = SimBot::supersonic("dusk-rollout-sup", BotDifficulty::Supersonic);
+            let mut ccs_acc = 0.0_f64;
+            let n_dusk_eps = 2usize;
+            for ep_i in 0..n_dusk_eps {
+                let trap = if ep_i == 1 && stage >= Stage::Childhood {
+                    PlantedTrapMode::RlP1BoostJackpot
+                } else {
+                    PlantedTrapMode::None
+                };
+                let roll = rollout_episode_with_brain(
+                    &env,
+                    &kernels,
+                    &brain,
+                    &mut dusk_sc,
+                    &mut dusk_sim_opp,
+                    stage,
+                    &priors,
+                    &genome,
+                    &mut dusk_drives,
+                    &mut dusk_mirror,
+                    &mut dusk_choice,
+                    &mut dusk_ccs_est,
+                    &mut dusk_wm,
+                    &dusk_int_store,
+                    &mut dusk_ep_store,
+                    (&id_prior, &id_vk),
+                    true,
+                    trap,
+                    12.0,
+                    ep_i % 2 == 0,
+                    args.seed ^ ((iter as u64 + 1) * 0xD05C) ^ (ep_i as u64 * 17),
+                )?;
+                ccs_acc += roll.mean_ccs as f64;
+                let stride = (roll.steps.len() / 6).max(1);
+                for st in roll.steps.iter().step_by(stride).take(6) {
+                    let mut tgt17 = [0.0_f32; ACTOR_OUT];
+                    for j in 0..6 {
+                        let u = st.cont_u01[j].clamp(0.05, 0.95);
+                        tgt17[2 * j] = (u * 3.0).ln();
+                        tgt17[2 * j + 1] = ((1.0 - u) * 3.0).ln();
                     }
+                    for j in 0..5 {
+                        tgt17[12 + j] = if st.bin_taken[j] > 0.5 { 1.5 } else { -1.5 };
+                    }
+                    dusk_samples.push(DuskReplaySample {
+                        episode_id: (iter * 10 + ep_i + 1) as u64,
+                        obs: st.obs.clone(),
+                        z_prev: st.z_prev,
+                        dt_e: st.dt_e,
+                        sovereign_target_17: tgt17,
+                        habit_act_dt: st.act_dt,
+                        sovereign_act_dt: st.act_dt,
+                        canonical_return: st.reward_sovereign.clamp(-10.0, 10.0),
+                        world_target: st.world_target,
+                        priority: 1.5 + st.craving + if st.veto_fired { 2.0 } else { 0.0 },
+                    });
                 }
-                obs_vec.push(build_canonical_observation(&w_demo, 1, None, &ObsContext::default()));
             }
-            let z_zeros = vec![0.0_f32; 8 * D_MODEL];
-            let dt_vec = vec![8.0_f32 / 120.0; 8];
-            let dusk_batch = BrainInputBatch::from_observations(&env, &obs_vec, &z_zeros, &dt_vec)?;
-            brain.forward_infer_merged(&env, &kernels, &dusk_merged, &dusk_batch, args.k_rollout, true, &mut dusk_sc)?;
-            let ag_h = env.stream.clone_dtoh(&dusk_sc.actor_g_out)?;
-            let vc_h = env.stream.clone_dtoh(&dusk_sc.v_canon)?;
-            for (s, obs) in obs_vec.into_iter().enumerate() {
-                let mut sov17 = [0.0_f32; ACTOR_OUT];
-                sov17.copy_from_slice(&ag_h[s * ACTOR_OUT..(s + 1) * ACTOR_OUT]);
-                dusk_samples.push(DuskReplaySample {
-                    episode_id: s as u64 + 1,
-                    obs,
-                    z_prev: [0.0; D_MODEL],
-                    dt_e: 8.0 / 120.0,
-                    sovereign_target_17: sov17,
-                    habit_act_dt: [0.0; WORLD_AUX_DIM],
-                    sovereign_act_dt: [0.0; WORLD_AUX_DIM],
-                    canonical_return: vc_h[s].clamp(-10.0, 10.0),
-                    world_target: [0.0; WORLD_PRED_DIM],
-                    priority: 1.0,
-                });
-            }
+            last_measured_ccs = (ccs_acc / n_dusk_eps as f64).clamp(0.0, 1.0);
             let dusk_probe_id = match stage {
                 Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => "supersonic-tactical",
                 Stage::SchoolAge => {
@@ -1022,13 +1100,9 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 }
                 Stage::Adolescence | Stage::Adulthood => "glaze-2s-147b",
             };
-            let dusk_opp = make_boss_opp(dusk_probe_id);
-            // Preserve the main PPO AdamW state across Dusk. Dusk's consolidation requires a FRESH
-            // optimizer (R25-R40: stale v_t must not survive into Dusk), but wiping the shared `optim`
-            // every `dusk_every` iters also destroyed the PPO momentum (m/v/step) the main loop relies
-            // on -> the policy re-entered a sign-SGD-like regime every ~80 optimizer steps and drifted.
-            // Snapshot m/v/step here, let Dusk reset+consolidate, then restore the PPO state afterwards.
-            let ppo_step_saved = optim.step;
+            let dusk_opp = make_boss_opp(dusk_probe_id)?;
+            // Preserve the main PPO AdamW state (including all per-group step counters!) across Dusk.
+            let ppo_steps_saved = optim.step_counts();
             let mut ppo_m_saved = env.alloc_f32(optim.total_params)?;
             let mut ppo_v_saved = env.alloc_f32(optim.total_params)?;
             env.stream.memcpy_dtod(&optim.m, &mut ppo_m_saved)?;
@@ -1039,10 +1113,10 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 &env,
                 &kernels,
                 &mut brain,
-                &mut ep_store,
-                &mut org_store,
-                &mut int_store,
-                &mut drives,
+                &mut dusk_ep_store,
+                &mut dusk_org_store,
+                &mut dusk_int_store,
+                &mut dusk_drives,
                 &mut genome.proxy_shaping_scales,
                 &dusk_samples,
                 (iter as f64 + 1.0) * 60.0,
@@ -1056,7 +1130,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                         &dm,
                         &dusk_opp,
                         2,
-                        16,
+                        32,
                         60.0,
                         8,
                         args.k_rollout,
@@ -1068,25 +1142,22 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                     Ok(vec![(dusk_probe_id.to_string(), (ev.win_rate * 100.0) as f32)])
                 },
             )?;
-            // Restore the PPO AdamW momentum that Dusk's mandatory fresh-reset wiped. Dusk's own
-            // consolidation used the fresh state (invariant respected); the main PPO loop resumes
-            // with its accumulated m/v/step instead of restarting from zero every `dusk_every` iters.
             env.stream.memcpy_dtod(&ppo_m_saved, &mut optim.m)?;
             env.stream.memcpy_dtod(&ppo_v_saved, &mut optim.v)?;
-            optim.step = ppo_step_saved;
+            optim.set_step_counts(ppo_steps_saved);
             let dmsg = format!(
-                "  [Dusk 5-Phase {}] rollback={} worst_drop={:.2} organs={} intentions={} ppo_adamw_step_preserved={}",
+                "  [Dusk 5-Phase {}] rollback={} worst_drop={:.2} ep_replayed={} organs={} intentions={} ccs={:.3} ppo_adamw_step_preserved={}",
                 args.stage_tag,
                 dusk_rep.ks1_rollback_triggered,
                 dusk_rep.ks1_worst_drop_pts,
+                dusk_rep.phase1_episodes_replayed,
                 dusk_rep.phase3_organs_created,
                 dusk_rep.phase3_intentions_compiled.len(),
+                last_measured_ccs,
                 optim.step
             );
             println!("{dmsg}");
             log.log_line(&dmsg);
-            // PPO momentum preserved across Dusk -> no LR warmup re-engagement needed (the old
-            // `iters_since_reset = 0` here cut lr to 20% for 5 iters after every Dusk, ~25% of iters).
         }
 
         // Periodic full GPU evaluation + historical snapshot push + rolling checkpoint (< 1.5 GiB)!
@@ -1157,7 +1228,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             let mut ui_boss_wrs = Vec::new();
             let mut eval_human_score = 0.90_f64;
             for (tidx, tid) in eval_targets.iter().copied().enumerate() {
-                let opp = make_boss_opp(tid);
+                let opp = make_boss_opp(tid)?;
                 let ev = gpu_eval_brain_vs_opponent(
                     env.clone(),
                     &kernels,
@@ -1174,13 +1245,17 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                     tidx == 0,
                     args.seed ^ ((iter as u64 + 7) * 997),
                 )?;
-                let kin_note = if tidx == 0 && !ev.kinematics.control_trace.is_empty() {
-                    let n_tr = ev.kinematics.control_trace.len() as f64;
-                    let apit = ev.kinematics.control_trace.iter().map(|c| c[2].abs() as f64).sum::<f64>() / n_tr;
-                    let jp = 100.0 * ev.kinematics.control_trace.iter().filter(|c| c[5] > 0.5).count() as f64 / n_tr;
-                    let bp = 100.0 * ev.kinematics.control_trace.iter().filter(|c| c[6] > 0.5).count() as f64 / n_tr;
-                    let hp = 100.0 * ev.kinematics.control_trace.iter().filter(|c| c[7] > 0.5).count() as f64 / n_tr;
-                    format!(" | |str|={:.2} |pit|={:.2} jmp={:.1}% bst={:.1}% hb={:.1}%", ev.kinematics.mean_abs_steer, apit, jp, bp, hp)
+                let kin_note = if tidx == 0 && ev.kinematics.samples > 0 {
+                    format!(
+                        " | |str|={:.2} |pit|={:.2} jmp={:.1}% bst={:.1}% hb={:.1}% cc={:.1}% tog={:.1}/m",
+                        ev.kinematics.mean_abs_steer,
+                        ev.kinematics.mean_abs_pitch,
+                        ev.kinematics.jump_rate * 100.0,
+                        ev.kinematics.boost_rate * 100.0,
+                        ev.kinematics.handbrake_rate * 100.0,
+                        ev.kinematics.car_cam_fraction * 100.0,
+                        ev.kinematics.cam_toggles_per_min,
+                    )
                 } else {
                     String::new()
                 };
@@ -1270,7 +1345,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 && (iter + 1) % pbt_every == 0
                 && iter + 1 < args.iterations
             {
-                let ccs_raw = (1.0 - (rep.wm_loss as f64).min(0.5) * 0.6).clamp(0.5, 1.0);
+                let ccs_raw = last_measured_ccs.clamp(0.0, 1.0);
                 pbt_minds[active_mind].weights_bf16 = brain.params.download_bf16(&env)?;
                 pbt_minds[active_mind].elo_wr = eval_metric;
                 pbt_minds[active_mind].human_score = (eval_human_score * 20.0).round() / 20.0;
@@ -1446,7 +1521,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 last_elo_est,
                 rep.rollout_events_per_sec,
                 rep.vram_mib,
-                0.51,
+                0.0, // T3 not run inline during RL (no fabricated AUROC)
                 &sha_now,
                 &ui_boss_wrs,
             );

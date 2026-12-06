@@ -4,7 +4,7 @@
 // =========================================================================
 #define MAX_CARS 6
 #define NUM_PADS 34
-#define RING_CAP 32
+#define RING_CAP 64
 #define PARITY_DT 0.008333333333333333f
 #define GRAVITY_Z -650.0f
 #define TAU_F 6.2831853071795864769f
@@ -16,7 +16,7 @@
 #define CORNER_BEVEL 1152.0f
 #define FLOOR_COVE_R 256.0f
 #define CEIL_COVE_R 256.0f
-#define GOAL_HALF_W 893.0f
+#define GOAL_HALF_W 892.755f
 #define GOAL_H 642.775f
 #define GOAL_DEPTH 880.0f
 #define GOAL_POST_R 22.0f
@@ -24,7 +24,7 @@
 #define BALL_R 91.25f
 #define BALL_MAX_SPD 6000.0f
 #define BALL_MAX_ANG 6.0f
-#define BALL_DRAG 0.0305f
+#define BALL_DRAG 0.030459207f
 #define BALL_REST 0.60f
 #define BALL_MU 0.21f
 #define CAR_MAX_SPD 2300.0f
@@ -188,31 +188,52 @@ __device__ __forceinline__ float sm64_normal(unsigned long long& state) {
 // Exact C1 Soccar Arena SDF, Sphere Collision & Raycast (matching arena.rs)
 // =========================================================================
 __device__ __forceinline__ bool in_goal_opening_xy(V3 p) {
-    return (fabsf(p.x) < GOAL_HALF_W - 2.0f) && (p.z < GOAL_H - 2.0f);
+    return (fabsf(p.x) < GOAL_HALF_W) && (p.z < GOAL_H);
 }
 
 __device__ __forceinline__ void perimeter_wall_clearance_xy(V3 p, float& d_wall, V3& n_wall, bool& faces_back) {
-    float dx_p = FIELD_HALF_W - p.x;
-    float dx_n = p.x + FIELD_HALF_W;
-    float dy_p = FIELD_HALF_L - p.y;
-    float dy_n = p.y + FIELD_HALF_L;
+    float sx = (p.x >= 0.0f) ? 1.0f : -1.0f;
+    float sy = (p.y >= 0.0f) ? 1.0f : -1.0f;
+    float ax = fabsf(p.x);
+    float ay = fabsf(p.y);
+    float rf = FLOOR_COVE_R;
+    float t = rf * 0.41421356237f;
+    float c1x = FIELD_HALF_W - rf;
+    float c1y = FIELD_HALF_L - CORNER_BEVEL - t;
+    float c2x = FIELD_HALF_W - CORNER_BEVEL - t;
+    float c2y = FIELD_HALF_L - rf;
 
-    d_wall = dx_p; n_wall = v3(-1.0f, 0.0f, 0.0f); faces_back = false;
-    if (dx_n < d_wall) { d_wall = dx_n; n_wall = v3(1.0f, 0.0f, 0.0f); faces_back = false; }
-    if (dy_p < d_wall) { d_wall = dy_p; n_wall = v3(0.0f, -1.0f, 0.0f); faces_back = true; }
-    if (dy_n < d_wall) { d_wall = dy_n; n_wall = v3(0.0f, 1.0f, 0.0f); faces_back = true; }
-
-    float corner_c = (FIELD_HALF_W + FIELD_HALF_L) - CORNER_BEVEL;
-    float inv_s2 = 0.70710678f;
-    float sx[4] = { 1.0f, -1.0f, 1.0f, -1.0f };
-    float sy[4] = { 1.0f,  1.0f,-1.0f, -1.0f };
-    for (int i = 0; i < 4; ++i) {
-        float d = (corner_c - (sx[i] * p.x + sy[i] * p.y)) * inv_s2;
-        if (d < d_wall) {
-            d_wall = d;
-            n_wall = v3(-sx[i] * inv_s2, -sy[i] * inv_s2, 0.0f);
-            faces_back = false;
-        }
+    if (ax > c1x && ay > c1y && (ay - c1y) < (ax - c1x)) {
+        float dx = ax - c1x, dy = ay - c1y;
+        float r = fmaxf(sqrtf(dx * dx + dy * dy), 1e-5f);
+        d_wall = rf - r;
+        n_wall = v3(-sx * (dx / r), -sy * (dy / r), 0.0f);
+        faces_back = false;
+        return;
+    }
+    if (ax > c2x && ay > c2y && (ax - c2x) < (ay - c2y)) {
+        float dx = ax - c2x, dy = ay - c2y;
+        float r = fmaxf(sqrtf(dx * dx + dy * dy), 1e-5f);
+        d_wall = rf - r;
+        n_wall = v3(-sx * (dx / r), -sy * (dy / r), 0.0f);
+        faces_back = false;
+        return;
+    }
+    float d_side = FIELD_HALF_W - ax;
+    float d_back = FIELD_HALF_L - ay;
+    float d_corner = ((FIELD_HALF_W + FIELD_HALF_L - CORNER_BEVEL) - (ax + ay)) * 0.70710678118f;
+    if (d_corner <= d_side && d_corner <= d_back) {
+        d_wall = d_corner;
+        n_wall = v3(-sx * 0.70710678118f, -sy * 0.70710678118f, 0.0f);
+        faces_back = false;
+    } else if (d_side <= d_back) {
+        d_wall = d_side;
+        n_wall = v3(-sx, 0.0f, 0.0f);
+        faces_back = false;
+    } else {
+        d_wall = d_back;
+        n_wall = v3(0.0f, -sy, 0.0f);
+        faces_back = true;
     }
 }
 
@@ -465,7 +486,7 @@ __device__ void resolve_ball_bounce_preview(V3& p, V3& v, V3& w) {
             V3 v_tan = vsub(v, v_norm);
             V3 svel = vadd(v_tan, vcross(w, vmul(hits[i].n, -BALL_R)));
             float sspd = vlen(svel);
-            float eff_r = (impact < 35.0f) ? 0.0f : BALL_REST;
+            float eff_r = (impact < 20.0f) ? 0.0f : BALL_REST;
             float j_n = (1.0f + eff_r) * impact;
             if (sspd > 1e-4f) {
                 float j_tm = fminf((2.0f / 7.0f) * sspd, BALL_MU * j_n);
@@ -921,6 +942,7 @@ extern "C" __global__ void vm_init_cars(
 // =========================================================================
 extern "C" __global__ void vm_push_ring_and_handle_resets(
     int n_arenas,
+    int only_on_reset,
     const float* __restrict__ arena_time,
     const unsigned int* __restrict__ kickoff_idx,
     const float* __restrict__ ball_pos,
@@ -934,14 +956,22 @@ extern "C" __global__ void vm_push_ring_and_handle_resets(
     float* __restrict__ ring_ball,
     float* __restrict__ ring_cars,
     float* __restrict__ cam_state,
-    float* __restrict__ own_glide
+    float* __restrict__ own_glide,
+    float* __restrict__ seen_ball,
+    float* __restrict__ seen_cars,
+    float* __restrict__ seen_pads,
+    float* __restrict__ motor_axes,
+    float* __restrict__ motor_btns,
+    float* __restrict__ motor_meta
 ) {
     int a = blockIdx.x * blockDim.x + threadIdx.x;
     if (a >= n_arenas) return;
 
-    float now = arena_time[a];
     unsigned int kidx = kickoff_idx[a];
     bool reset = (kidx != last_kickoff_seen[a]);
+    if (only_on_reset != 0 && !reset) return;
+
+    float now = arena_time[a];
     int head = ring_head[a];
     int len = ring_len[a];
     float* rt = ring_time + a * RING_CAP;
@@ -953,11 +983,54 @@ extern "C" __global__ void vm_push_ring_and_handle_resets(
         head = 0;
         len = 1;
         if (reset) {
-            // Re-snap cameras & own_glide on kickoff/curriculum teleport
+            // Re-snap cameras (BallCam), reset own_glide, clear seen caches & motor queues
+            // on kickoff/curriculum teleport so zero prior-episode state leaks across boundaries.
             for (int s = 0; s < MAX_CARS; ++s) {
                 int cidx = a * MAX_CARS + s;
-                cam_state[cidx * CAM_STRIDE + 13] = 0.0f; // trigger immediate snap
-                own_glide[cidx * GLIDE_STRIDE + 8] = 0.0f;
+                float* cs = cam_state + cidx * CAM_STRIDE;
+                cs[6] = 1.0f;   // ball_cam_blend = BallCam
+                cs[7] = 0.0f;   // swivel_yaw_rad = 0
+                cs[8] = 1.0f;   // mode = BallCam (1.0 == BallCam, 0.0 == CarCam)
+                cs[9] = 0.0f;   // look_back = 0
+                cs[10] = -1.0f; // last_toggle_time reset
+                cs[11] = 0.0f;  // prev_toggle_input = 0
+                cs[12] = 0.0f;  // in_saccade = 0
+                cs[13] = 0.0f;  // initialized = 0 -> trigger immediate snap on next obs
+
+                float* og = own_glide + cidx * GLIDE_STRIDE;
+                og[0] = car_pos[cidx*3+0]; og[1] = car_pos[cidx*3+1]; og[2] = car_pos[cidx*3+2];
+                og[3] = car_pos[cidx*3+0]; og[4] = car_pos[cidx*3+1]; og[5] = car_pos[cidx*3+2];
+                og[6] = now; og[7] = 0.030f; og[8] = 0.0f;
+
+                float* sb = seen_ball + cidx * SBALL_STRIDE;
+                for (int k = 0; k < SBALL_STRIDE; ++k) sb[k] = 0.0f;
+                sb[9] = -1.0f;  // clear last_touch_car
+                sb[10] = -1.0f; // clear last_touch_team
+                sb[13] = now;   // zero obs_age at reset boundary
+
+                float* sc_b = seen_cars + cidx * MAX_CARS * SCAR_STRIDE;
+                for (int os = 0; os < MAX_CARS; ++os) {
+                    float* d = sc_b + os * SCAR_STRIDE;
+                    for (int k = 0; k < SCAR_STRIDE; ++k) d[k] = 0.0f;
+                    d[24] = now; // obs_age measured from reset; d[25]=0 -> masked placeholder until seen
+                }
+
+                float* sp_b = seen_pads + cidx * NUM_PADS * SPAD_STRIDE;
+                for (int p = 0; p < NUM_PADS; ++p) {
+                    float* d = sp_b + p * SPAD_STRIDE;
+                    for (int k = 0; k < SPAD_STRIDE; ++k) d[k] = 0.0f;
+                    d[4] = now; // obs_age measured from reset; respawn=0 <= now -> active
+                }
+
+                float* ma = motor_axes + cidx * 5 * MAXIS_STRIDE;
+                for (int k = 0; k < 5 * MAXIS_STRIDE; ++k) ma[k] = 0.0f;
+
+                float* mb = motor_btns + cidx * 3 * MBTN_STRIDE;
+                for (int k = 0; k < 3 * MBTN_STRIDE; ++k) mb[k] = 0.0f;
+
+                float* mm = motor_meta + cidx * MMETA_STRIDE;
+                for (int k = 0; k < 12; ++k) mm[k] = 0.0f;
+                mm[13] = 0.0f; mm[14] = 0.0f; mm[15] = 0.0f; // preserve mm[12] cumulative flick_count
             }
         }
     } else if (fabsf(now - rt[head]) >= 1e-4f) {
@@ -1185,7 +1258,7 @@ struct CanonCarRec {
     V3 pos, vel, ang;
     M3 rot;
     float boost, demo_timer, steadiness, obs_age;
-    bool on_ground, is_supersonic, has_flip_reset, is_demolished, in_fov;
+    bool on_ground, is_supersonic, has_flip_reset, is_demolished, in_fov, has_been_seen;
 };
 
 struct CanonPadRec {
@@ -1221,6 +1294,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
     int n_agents,
     const int* __restrict__ agent_car_indices, // [n_agents] -> cidx = a * 6 + slot
     int use_elite_vision,
+    int read_only,                             // 1 = peek V(s_T) without mutating vision/RNG state
     float dt_event_secs,
     int event_bucket,
     // Arena live state
@@ -1338,40 +1412,55 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
     float* sp_base = seen_pads + cidx * NUM_PADS * SPAD_STRIDE;
     float* vt = vis_telemetry + cidx * 4;
 
+    V3 cur_eye = v3(0.0f, 0.0f, 0.0f);
+    Mat4Col vp;
+    for (int k = 0; k < 16; ++k) vp.m[k] = 0.0f;
+    float d_vis = 0.0f;
+    int rhead = 0;
+    int rlen = 0;
+    const float* r_t = ring_time + a * RING_CAP;
+    const float* r_b = ring_ball + a * RING_CAP * 6;
+    const float* r_c = ring_cars + a * RING_CAP * MAX_CARS * 6;
+
     if (use_elite_vision != 0) {
         unsigned long long rng = agent_rng[cidx];
+        float lcs[CAM_STRIDE];
+        for (int k = 0; k < CAM_STRIDE; ++k) lcs[k] = cs[k];
+
         // 1. Update Active Camera (180 ms toggle cooldown, swivel, look_back, wall anti-clip)
-        bool prev_tog = (cs[11] > 0.5f);
-        cs[11] = av_toggle ? 1.0f : 0.0f;
+        bool prev_tog = (lcs[11] > 0.5f);
+        lcs[11] = av_toggle ? 1.0f : 0.0f;
         if (av_toggle && !prev_tog) {
-            if (cs[10] < 0.0f || (now - cs[10]) >= 0.180f - 1e-5f) {
-                cs[8] = (cs[8] > 0.5f) ? 0.0f : 1.0f;
-                cs[10] = now;
-                vt[2] += 1.0f; // toggle_count
+            if (lcs[10] < 0.0f || (now - lcs[10]) >= 0.180f - 1e-5f) {
+                lcs[8] = (lcs[8] > 0.5f) ? 0.0f : 1.0f;
+                lcs[10] = now;
+                if (read_only == 0) vt[2] += 1.0f; // toggle_count
             }
         }
-        vt[0] += dt_event_secs;
-        if (cs[8] < 0.5f) vt[1] += dt_event_secs;
-        if (av_lookback || fabsf(av_swivel) > 0.35f) vt[3] += 1.0f;
+        if (read_only == 0) {
+            vt[0] += dt_event_secs;
+            if (lcs[8] < 0.5f) vt[1] += dt_event_secs;
+            if (av_lookback || fabsf(av_swivel) > 0.35f) vt[3] += 1.0f;
+        }
 
-        cs[9] = av_lookback ? 1.0f : 0.0f;
-        float tgt_blend = (cs[8] > 0.5f) ? 1.0f : 0.0f;
+        lcs[9] = av_lookback ? 1.0f : 0.0f;
+        float tgt_blend = (lcs[8] > 0.5f) ? 1.0f : 0.0f;
         float b_rate = clampf(1.5f * 6.5f * dt_event_secs, 0.0f, 1.0f);
-        cs[6] = cs[6] + (tgt_blend - cs[6]) * b_rate;
-        bool in_saccade = fabsf(cs[6] - tgt_blend) > 0.05f;
-        cs[12] = in_saccade ? 1.0f : 0.0f;
+        lcs[6] = lcs[6] + (tgt_blend - lcs[6]) * b_rate;
+        bool in_saccade = fabsf(lcs[6] - tgt_blend) > 0.05f;
+        lcs[12] = in_saccade ? 1.0f : 0.0f;
 
         float des_swiv = av_swivel * 1.45f;
         float s_rate = clampf(5.0f * 2.5f * dt_event_secs, 0.0f, 1.0f);
-        cs[7] = cs[7] + (des_swiv - cs[7]) * s_rate;
+        lcs[7] = lcs[7] + (des_swiv - lcs[7]) * s_rate;
 
         // CarCam pose
         V3 hvel = v3(ego_live_vel.x, ego_live_vel.y, 0.0f);
         V3 cc_dir = (vlen(hvel) > 140.0f)
             ? vnorm_or(hvel, ego_live_rot.c0)
             : vnorm_or(v3(ego_live_rot.c0.x, ego_live_rot.c0.y, 0.0f), v3(0, 1, 0));
-        if (fabsf(cs[7]) > 1e-3f) {
-            float sn, co; sincosf(cs[7], &sn, &co);
+        if (fabsf(lcs[7]) > 1e-3f) {
+            float sn, co; sincosf(lcs[7], &sn, &co);
             cc_dir = vnorm_or(v3(cc_dir.x * co - cc_dir.y * sn, cc_dir.x * sn + cc_dir.y * co, 0.0f), cc_dir);
         }
         float spd = vlen(ego_live_vel);
@@ -1385,20 +1474,20 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         V3 bc_dir = (hypotf(to_b.x, to_b.y) > 45.0f)
             ? vnorm_or(v3(to_b.x, to_b.y, 0.0f), ego_live_rot.c0)
             : vnorm_or(v3(ego_live_rot.c0.x, ego_live_rot.c0.y, 0.0f), v3(0, 1, 0));
-        if (fabsf(cs[7]) > 1e-3f) {
-            float sn, co; sincosf(cs[7], &sn, &co);
+        if (fabsf(lcs[7]) > 1e-3f) {
+            float sn, co; sincosf(lcs[7], &sn, &co);
             bc_dir = vnorm_or(v3(bc_dir.x * co - bc_dir.y * sn, bc_dir.x * sn + bc_dir.y * co, 0.0f), bc_dir);
         }
         float bc_dist = 270.0f + (spd / 2300.0f) * 0.55f * 45.0f;
         float b_elev = clampf((live_bp.z - ego_live_pos.z) / 1400.0f, 0.0f, 1.0f);
         float bc_h = fmaxf(100.0f + (42.0f - 100.0f) * b_elev, 30.0f);
         V3 ball_eye = vadd(vsub(ego_live_pos, vmul(bc_dir, bc_dist)), v3(0, 0, bc_h));
-        V3 ball_tgt = (fabsf(cs[7]) > 1e-3f)
+        V3 ball_tgt = (fabsf(lcs[7]) > 1e-3f)
             ? vadd(ego_live_pos, vadd(vmul(bc_dir, 240.0f), v3(0, 0, bc_h + 240.0f * tan_ang)))
             : vlerp(live_bp, vadd(ego_live_pos, v3(0, 0, 60.0f)), 0.14f);
 
-        V3 des_eye = vlerp(car_eye, ball_eye, cs[6]);
-        V3 des_tgt = vlerp(car_tgt, ball_tgt, cs[6]);
+        V3 des_eye = vlerp(car_eye, ball_eye, lcs[6]);
+        V3 des_tgt = vlerp(car_tgt, ball_tgt, lcs[6]);
         if (av_lookback) {
             V3 eo = vsub(des_eye, ego_live_pos);
             des_eye = vsub(ego_live_pos, v3(eo.x, eo.y, -eo.z));
@@ -1424,57 +1513,59 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
                 );
             }
         }
-        float fa = (cs[13] < 0.5f) ? 1.0f : clampf(1.0f - expf(-(8.0f + 0.45f * 28.0f) * dt_event_secs), 0.05f, 1.0f);
-        cs[13] = 1.0f;
-        V3 cur_eye = vlerp(v3(cs[0], cs[1], cs[2]), clamped_eye, fa);
-        V3 cur_tgt = vlerp(v3(cs[3], cs[4], cs[5]), des_tgt, clampf(fa * 1.3f, 0.1f, 1.0f));
-        cs[0]=cur_eye.x; cs[1]=cur_eye.y; cs[2]=cur_eye.z;
-        cs[3]=cur_tgt.x; cs[4]=cur_tgt.y; cs[5]=cur_tgt.z;
+        bool snap_cam = (lcs[13] < 0.5f);
+        float fa = snap_cam ? 1.0f : clampf(1.0f - expf(-(8.0f + 0.45f * 28.0f) * dt_event_secs), 0.05f, 1.0f);
+        float fa_t = snap_cam ? 1.0f : clampf(fa * 1.3f, 0.1f, 1.0f);
+        lcs[13] = 1.0f;
+        cur_eye = snap_cam ? clamped_eye : vlerp(v3(lcs[0], lcs[1], lcs[2]), clamped_eye, fa);
+        V3 cur_tgt = snap_cam ? des_tgt : vlerp(v3(lcs[3], lcs[4], lcs[5]), des_tgt, fa_t);
+        lcs[0]=cur_eye.x; lcs[1]=cur_eye.y; lcs[2]=cur_eye.z;
+        lcs[3]=cur_tgt.x; lcs[4]=cur_tgt.y; lcs[5]=cur_tgt.z;
 
         // 2. Step OU Attention Delay d_vis in [0.085, 0.240]
         if (dt_event_secs > 0.0f) {
             float al = expf(-dt_event_secs / 0.8f);
             float sg = sqrtf(fmaxf(0.0f, 1.0f - al * al));
-            cs[14] = clampf(cs[14] * al + sg * sm64_normal(rng), -2.5f, 2.5f);
+            lcs[14] = clampf(lcs[14] * al + sg * sm64_normal(rng), -2.5f, 2.5f);
         }
-        float d_vis = clampf(0.115f * expf(0.15f * cs[14]), 0.085f, 0.240f);
-        cs[15] = d_vis;
-        agent_rng[cidx] = rng;
+        d_vis = clampf(0.115f * expf(0.15f * lcs[14]), 0.085f, 0.240f);
+        lcs[15] = d_vis;
+        if (read_only == 0) {
+            for (int k = 0; k < CAM_STRIDE; ++k) cs[k] = lcs[k];
+            agent_rng[cidx] = rng;
+        }
 
-        // 3. Channel A OwnEyeGlide (30 ms Hermite smoothstep)
-        V3 og_old = v3(og[0], og[1], og[2]);
-        V3 og_new = v3(og[3], og[4], og[5]);
-        if (og[8] < 0.5f || now < og[6] || vlen(vsub(ego_live_pos, og_new)) > 600.0f) {
-            og[0]=ego_live_pos.x; og[1]=ego_live_pos.y; og[2]=ego_live_pos.z;
-            og[3]=ego_live_pos.x; og[4]=ego_live_pos.y; og[5]=ego_live_pos.z;
-            og[6]=now; og[7]=0.030f; og[8]=1.0f;
+        // 3. Channel A OwnEyeGlide (30 ms proprioceptive glide; arrives without stale lag when dt >= 30 ms,
+        //    1:1 identical to thrive-vision OwnEyeGlide::step_and_drawn_own)
+        float log_st[GLIDE_STRIDE];
+        for (int k = 0; k < GLIDE_STRIDE; ++k) log_st[k] = og[k];
+        V3 og_old = v3(log_st[0], log_st[1], log_st[2]);
+        V3 og_new = v3(log_st[3], log_st[4], log_st[5]);
+        if (log_st[8] < 0.5f || now < log_st[6] || vlen(vsub(ego_live_pos, og_new)) > 600.0f) {
+            log_st[0]=ego_live_pos.x; log_st[1]=ego_live_pos.y; log_st[2]=ego_live_pos.z;
+            log_st[3]=ego_live_pos.x; log_st[4]=ego_live_pos.y; log_st[5]=ego_live_pos.z;
+            log_st[6]=now; log_st[7]=0.030f; log_st[8]=1.0f;
             raw_ego_pos = ego_live_pos;
         } else {
-            float fp = fmaxf(fminf(og[7], 0.030f), 0.010f);
-            float u = clampf((now - og[6]) / fp, 0.0f, 1.0f);
-            float s = u * u * (3.0f - 2.0f * u);
-            V3 drawn = vlerp(og_old, og_new, s);
-            if (vlen_sq(vsub(ego_live_pos, og_new)) >= 1e-6f) {
-                og[7] = clampf(now - og[6], 0.010f, 0.030f);
-                og[0]=drawn.x; og[1]=drawn.y; og[2]=drawn.z;
-                og[3]=ego_live_pos.x; og[4]=ego_live_pos.y; og[5]=ego_live_pos.z;
-                og[6]=now;
-            }
-            float fp2 = fmaxf(fminf(og[7], 0.030f), 0.010f);
-            float u2 = clampf((now - og[6]) / fp2, 0.0f, 1.0f);
-            float s2 = u2 * u2 * (3.0f - 2.0f * u2);
-            raw_ego_pos = vlerp(v3(og[0], og[1], og[2]), v3(og[3], og[4], og[5]), s2);
+            const float fp = 0.030f;
+            float dt_g = fmaxf(now - log_st[6], 0.0f);
+            float alpha = clampf(dt_g / fp, 0.0f, 1.0f);
+            V3 drawn = vlerp(og_old, ego_live_pos, alpha);
+            log_st[0]=drawn.x; log_st[1]=drawn.y; log_st[2]=drawn.z;
+            log_st[3]=ego_live_pos.x; log_st[4]=ego_live_pos.y; log_st[5]=ego_live_pos.z;
+            log_st[6]=now; log_st[7]=fp; log_st[8]=1.0f;
+            raw_ego_pos = drawn;
+        }
+        if (read_only == 0) {
+            for (int k = 0; k < GLIDE_STRIDE; ++k) og[k] = log_st[k];
         }
 
-        // 4. Build 110 deg View-Projection & Update ObjectPermanenceCache
-        Mat4Col vp;
+        // 4. Build 110 deg View-Projection & Update Ball ObjectPermanenceCache
+        //    (4b cars & 4c pads run inline below so read_only peeks use zero extra local memory)
         build_camera_vp(cur_eye, cur_tgt, 110.0f, 16.0f / 9.0f, vp);
 
-        int rhead = ring_head[a];
-        int rlen = ring_len[a];
-        const float* r_t = ring_time + a * RING_CAP;
-        const float* r_b = ring_ball + a * RING_CAP * 6;
-        const float* r_c = ring_cars + a * RING_CAP * MAX_CARS * 6;
+        rhead = ring_head[a];
+        rlen = ring_len[a];
 
         // 4a. Ball FOV + Channel A cerebellar anticipation
         bool b_vis = is_visible_with_vp(cur_eye, vp, live_bp, BALL_R + 8.0f);
@@ -1490,11 +1581,13 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
             raw_bw = live_bw;
             ball_in_fov = true; ball_age = 0.0f;
             ball_lt_car = live_lt_car; ball_lt_team = live_lt_team;
-            sb[0]=raw_bp.x; sb[1]=raw_bp.y; sb[2]=raw_bp.z;
-            sb[3]=raw_bv.x; sb[4]=raw_bv.y; sb[5]=raw_bv.z;
-            sb[6]=raw_bw.x; sb[7]=raw_bw.y; sb[8]=raw_bw.z;
-            sb[9]=(float)live_lt_car; sb[10]=(float)live_lt_team;
-            sb[11]=1.0f; sb[12]=0.0f; sb[13]=now;
+            if (read_only == 0) {
+                sb[0]=raw_bp.x; sb[1]=raw_bp.y; sb[2]=raw_bp.z;
+                sb[3]=raw_bv.x; sb[4]=raw_bv.y; sb[5]=raw_bv.z;
+                sb[6]=raw_bw.x; sb[7]=raw_bw.y; sb[8]=raw_bw.z;
+                sb[9]=(float)live_lt_car; sb[10]=(float)live_lt_team;
+                sb[11]=1.0f; sb[12]=0.0f; sb[13]=now;
+            }
         } else {
             raw_bp = v3(sb[0], sb[1], sb[2]);
             raw_bv = v3(sb[3], sb[4], sb[5]);
@@ -1502,66 +1595,14 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
             ball_lt_car = (int)sb[9]; ball_lt_team = (int)sb[10];
             ball_in_fov = false;
             ball_age = fmaxf(now - sb[13], 0.0f);
-            sb[11] = 0.0f; sb[12] = ball_age;
-        }
-
-        // 4b. Other Cars FOV + Channel B delayed perception & reversal-aware steadiness
-        for (int s = 0; s < MAX_CARS; ++s) {
-            if (s == ego_slot) continue;
-            int oc = a * MAX_CARS + s;
-            unsigned int ofl = car_flags[oc];
-            if (!(ofl & CF_ACTIVE)) continue;
-            float* d = sc_base + s * SCAR_STRIDE;
-            V3 op = v3(car_pos[oc*3+0], car_pos[oc*3+1], car_pos[oc*3+2]);
-            M3 orot = load_rot(car_rot + oc * 9);
-            V3 probe = vadd(op, vmul(orot.c2, 24.0f));
-            bool vis = is_visible_with_vp(cur_eye, vp, probe, 55.0f);
-            float steady = ring_car_steadiness(r_t, r_c, s, rhead, rlen, now, d_vis);
-            if (vis) {
-                V3 dp = op, dv = v3(car_vel[oc*3+0], car_vel[oc*3+1], car_vel[oc*3+2]);
-                if (ring_estimate_car(r_t, r_c, s, rhead, rlen, now, d_vis, dp, dv)) {
-                    dp = vadd(dp, vmul(dv, d_vis * steady));
-                }
-                d[0]=dp.x; d[1]=dp.y; d[2]=dp.z;
-                d[3]=dv.x; d[4]=dv.y; d[5]=dv.z;
-                for (int k = 0; k < 9; ++k) d[6+k] = car_rot[oc*9+k];
-                d[15]=car_ang[oc*3+0]; d[16]=car_ang[oc*3+1]; d[17]=car_ang[oc*3+2];
-                d[18]=car_scalars[oc*CS_STRIDE + CS_BOOST];
-                d[19]=(float)ofl;
-                d[20]=car_scalars[oc*CS_STRIDE + CS_RESPAWN_AT];
-                d[21]=steady;
-                d[22]=1.0f;
-                d[23]=0.0f;
-                d[24]=now;
-                d[25]=1.0f;
-            } else {
-                d[21] = steady;
-                d[22] = 0.0f;
-                d[23] = fmaxf(now - d[24], 0.0f);
+            if (read_only == 0) {
+                sb[11] = 0.0f; sb[12] = ball_age;
             }
         }
 
-        // 4c. Boost Pads FOV + Object Permanence
-        for (int p = 0; p < NUM_PADS; ++p) {
-            float* d = sp_base + p * SPAD_STRIDE;
-            V3 pp = v3(PAD_X[p], PAD_Y[p], PAD_Z[p]);
-            bool vis = is_visible_with_vp(cur_eye, vp, pp, 48.0f);
-            if (vis) {
-                float resp = pad_respawn_at[a * NUM_PADS + p];
-                d[0] = (resp <= now) ? 1.0f : 0.0f;
-                d[1] = resp;
-                d[2] = 1.0f;
-                d[3] = 0.0f;
-                d[4] = now;
-            } else {
-                d[2] = 0.0f;
-                d[3] = fmaxf(now - d[4], 0.0f);
-            }
-        }
-
-        cam_triplet[0] = cs[6];
-        cam_triplet[1] = cs[7];
-        cam_triplet[2] = cs[9];
+        cam_triplet[0] = lcs[6];
+        cam_triplet[1] = lcs[7];
+        cam_triplet[2] = lcs[9];
     } else {
         // Omniscient machine / CPU parity mode
         cam_triplet[0] = cs[6];
@@ -1602,7 +1643,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         t[16] = czero(bn);
         t[17] = czero(sqrtf(bn));
         bool on_g = (ego_fl & CF_ON_GROUND) != 0u;
-        bool has_c = on_g || (ego_sc[CS_WHEELS_AVG] > 0.0f);
+        bool has_c = on_g || (((ego_fl >> 16) & 7u) > 0u);
         t[18] = on_g ? 1.0f : 0.0f;
         t[19] = czero(ego_sc[CS_WHEELS_AVG]);
         t[20] = (ego_fl & CF_IS_SUPERSONIC) ? 1.0f : 0.0f;
@@ -1744,21 +1785,94 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         rec.slot = s;
         rec.is_ally = is_ally;
         if (use_elite_vision != 0) {
-            const float* d = sc_base + s * SCAR_STRIDE;
-            rec.pos = sym_vec(v3(d[0], d[1], d[2]), inv_t, mir_x);
-            rec.vel = sym_vec(v3(d[3], d[4], d[5]), inv_t, mir_x);
-            rec.rot = sym_rot(load_rot(d + 6), inv_t, mir_x);
-            rec.ang = sym_ang(v3(d[15], d[16], d[17]), inv_t, mir_x);
-            rec.boost = d[18];
-            unsigned int sfl = (unsigned int)d[19];
+            // 4b. Other Cars FOV + Channel B delayed perception & reversal-aware steadiness
+            float* d = sc_base + s * SCAR_STRIDE;
+            V3 op = v3(car_pos[oc*3+0], car_pos[oc*3+1], car_pos[oc*3+2]);
+            M3 orot = load_rot(car_rot + oc * 9);
+            V3 probe = vadd(op, vmul(orot.c2, 24.0f));
+            bool vis = is_visible_with_vp(cur_eye, vp, probe, 55.0f);
+            float steady = ring_car_steadiness(r_t, r_c, s, rhead, rlen, now, d_vis);
+
+            V3 sp_w, sv_w, sa_w;
+            M3 srot_w;
+            float sboost, sresp, sage;
+            unsigned int sfl;
+            bool seen_flag;
+            if (vis) {
+                V3 dp = op, dv = v3(car_vel[oc*3+0], car_vel[oc*3+1], car_vel[oc*3+2]);
+                if (ring_estimate_car(r_t, r_c, s, rhead, rlen, now, d_vis, dp, dv)) {
+                    dp = vadd(dp, vmul(dv, d_vis * steady));
+                }
+                sp_w = dp;
+                sv_w = dv;
+                srot_w = orot;
+                sa_w = v3(car_ang[oc*3+0], car_ang[oc*3+1], car_ang[oc*3+2]);
+                sboost = car_scalars[oc*CS_STRIDE + CS_BOOST];
+                sfl = ofl;
+                sresp = car_scalars[oc*CS_STRIDE + CS_RESPAWN_AT];
+                sage = 0.0f;
+                seen_flag = true;
+                if (read_only == 0) {
+                    d[0]=dp.x; d[1]=dp.y; d[2]=dp.z;
+                    d[3]=dv.x; d[4]=dv.y; d[5]=dv.z;
+                    for (int k = 0; k < 9; ++k) d[6+k] = car_rot[oc*9+k];
+                    d[15]=sa_w.x; d[16]=sa_w.y; d[17]=sa_w.z;
+                    d[18]=sboost;
+                    d[19]=(float)ofl;
+                    d[20]=sresp;
+                    d[21]=steady;
+                    d[22]=1.0f;
+                    d[23]=0.0f;
+                    d[24]=now;
+                    d[25]=1.0f;
+                }
+            } else if (d[25] >= 0.5f) {
+                sp_w = v3(d[0], d[1], d[2]);
+                sv_w = v3(d[3], d[4], d[5]);
+                srot_w = load_rot(d + 6);
+                sa_w = v3(d[15], d[16], d[17]);
+                sboost = d[18];
+                sfl = (unsigned int)d[19];
+                sresp = d[20];
+                sage = fmaxf(now - d[24], 0.0f);
+                seen_flag = true;
+                if (read_only == 0) {
+                    d[21] = steady;
+                    d[22] = 0.0f;
+                    d[23] = sage;
+                }
+            } else {
+                // Never seen since kickoff/curriculum reset: masked placeholder matching frustum.rs:323-340
+                float o_sign = (s < 3) ? -1.0f : 1.0f;
+                sp_w = v3(0.0f, o_sign * 3000.0f, 18.0f);
+                sv_w = v3(0.0f, 0.0f, 0.0f);
+                srot_w = m3_from_cols(v3(1.0f, 0.0f, 0.0f), v3(0.0f, 1.0f, 0.0f), v3(0.0f, 0.0f, 1.0f));
+                sa_w = v3(0.0f, 0.0f, 0.0f);
+                sboost = 100.0f / 3.0f;
+                sfl = CF_ON_GROUND | CF_ACTIVE;
+                sresp = 0.0f;
+                sage = fmaxf(now - d[24], 0.0f);
+                seen_flag = false;
+                if (read_only == 0) {
+                    d[21] = steady;
+                    d[22] = 0.0f;
+                    d[23] = sage;
+                }
+            }
+            rec.pos = sym_vec(sp_w, inv_t, mir_x);
+            rec.vel = sym_vec(sv_w, inv_t, mir_x);
+            rec.rot = sym_rot(srot_w, inv_t, mir_x);
+            rec.ang = sym_ang(sa_w, inv_t, mir_x);
+            rec.boost = sboost;
             rec.on_ground = (sfl & CF_ON_GROUND) != 0u;
             rec.is_supersonic = (sfl & CF_IS_SUPERSONIC) != 0u;
             rec.has_flip_reset = (sfl & CF_HAS_FLIP_RESET) != 0u;
             rec.is_demolished = (sfl & CF_IS_DEMOLISHED) != 0u;
-            rec.demo_timer = rec.is_demolished ? fmaxf(d[20] - now, 0.0f) : 0.0f;
-            rec.steadiness = d[21];
-            rec.in_fov = (d[22] > 0.5f);
-            rec.obs_age = d[23];
+            rec.demo_timer = rec.is_demolished ? fmaxf(sresp - now, 0.0f) : 0.0f;
+            rec.steadiness = steady;
+            rec.in_fov = vis;
+            rec.obs_age = sage;
+            rec.has_been_seen = seen_flag;
         } else {
             rec.pos = sym_vec(v3(car_pos[oc*3+0], car_pos[oc*3+1], car_pos[oc*3+2]), inv_t, mir_x);
             rec.vel = sym_vec(v3(car_vel[oc*3+0], car_vel[oc*3+1], car_vel[oc*3+2]), inv_t, mir_x);
@@ -1773,30 +1887,37 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
             rec.steadiness = 1.0f;
             rec.in_fov = true;
             rec.obs_age = 0.0f;
+            rec.has_been_seen = true;
         }
         if (is_ally && n_allies < 3) allies[n_allies++] = rec;
         else if (!is_ally && n_opps < 3) opps[n_opps++] = rec;
     }
 
-    // Sort allies (bubble sort <= 2 elements)
+    // Sort allies (strict weak ordering matching tokenizer.rs: d_ball, d_ego, x, y)
     for (int i = 0; i < n_allies; ++i) {
         for (int j = i + 1; j < n_allies; ++j) {
             float db_i = vlen_sq(vsub(allies[i].pos, bpos));
             float db_j = vlen_sq(vsub(allies[j].pos, bpos));
+            float de_i = vlen_sq(vsub(allies[i].pos, ego_pos));
+            float de_j = vlen_sq(vsub(allies[j].pos, ego_pos));
             bool swap = (db_j < db_i)
-                || (db_j == db_i && vlen_sq(vsub(allies[j].pos, ego_pos)) < vlen_sq(vsub(allies[i].pos, ego_pos)))
-                || (db_j == db_i && allies[j].pos.x < allies[i].pos.x);
+                || (db_j == db_i && de_j < de_i)
+                || (db_j == db_i && de_j == de_i && allies[j].pos.x < allies[i].pos.x)
+                || (db_j == db_i && de_j == de_i && allies[j].pos.x == allies[i].pos.x && allies[j].pos.y < allies[i].pos.y);
             if (swap) { CanonCarRec tmp = allies[i]; allies[i] = allies[j]; allies[j] = tmp; }
         }
     }
-    // Sort opps by threat score
+    // Sort opps by threat score (strict weak ordering matching tokenizer.rs: threat, d_ego, x, y)
     for (int i = 0; i < n_opps; ++i) {
         for (int j = i + 1; j < n_opps; ++j) {
             float ti = vlen(vsub(opps[i].pos, bpos)) + 0.25f * vlen(vsub(opps[i].pos, own_goal));
             float tj = vlen(vsub(opps[j].pos, bpos)) + 0.25f * vlen(vsub(opps[j].pos, own_goal));
+            float de_i = vlen_sq(vsub(opps[i].pos, ego_pos));
+            float de_j = vlen_sq(vsub(opps[j].pos, ego_pos));
             bool swap = (tj < ti)
-                || (tj == ti && vlen_sq(vsub(opps[j].pos, ego_pos)) < vlen_sq(vsub(opps[i].pos, ego_pos)))
-                || (tj == ti && opps[j].pos.x < opps[i].pos.x);
+                || (tj == ti && de_j < de_i)
+                || (tj == ti && de_j == de_i && opps[j].pos.x < opps[i].pos.x)
+                || (tj == ti && de_j == de_i && opps[j].pos.x == opps[i].pos.x && opps[j].pos.y < opps[i].pos.y);
             if (swap) { CanonCarRec tmp = opps[i]; opps[i] = opps[j]; opps[j] = tmp; }
         }
     }
@@ -1848,12 +1969,36 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         cpads[ci].pos = v3(PAD_X[ci], PAD_Y[ci], PAD_Z[ci]);
         cpads[ci].is_big = (PAD_BIG[ci] != 0);
         if (use_elite_vision != 0) {
-            const float* d = sp_base + raw_idx * SPAD_STRIDE;
-            bool act = (d[0] > 0.5f) || (now >= d[1]);
+            // 4c. Boost Pads FOV + Object Permanence (bijection over raw_idx in 0..34)
+            float* d = sp_base + raw_idx * SPAD_STRIDE;
+            V3 pp = v3(PAD_X[raw_idx], PAD_Y[raw_idx], PAD_Z[raw_idx]);
+            bool vis = is_visible_with_vp(cur_eye, vp, pp, 48.0f);
+            float p_act_f, p_resp, p_age;
+            if (vis) {
+                p_resp = pad_respawn_at[a * NUM_PADS + raw_idx];
+                p_act_f = (p_resp <= now) ? 1.0f : 0.0f;
+                p_age = 0.0f;
+                if (read_only == 0) {
+                    d[0] = p_act_f;
+                    d[1] = p_resp;
+                    d[2] = 1.0f;
+                    d[3] = 0.0f;
+                    d[4] = now;
+                }
+            } else {
+                p_act_f = d[0];
+                p_resp = d[1];
+                p_age = fmaxf(now - d[4], 0.0f);
+                if (read_only == 0) {
+                    d[2] = 0.0f;
+                    d[3] = p_age;
+                }
+            }
+            bool act = (p_act_f > 0.5f) || (now >= p_resp);
             cpads[ci].is_active = act;
-            cpads[ci].cooldown = (d[0] > 0.5f) ? 0.0f : fmaxf(d[1] - now, 0.0f);
-            cpads[ci].in_fov = (d[2] > 0.5f);
-            cpads[ci].obs_age = d[3];
+            cpads[ci].cooldown = (p_act_f > 0.5f) ? 0.0f : fmaxf(p_resp - now, 0.0f);
+            cpads[ci].in_fov = vis;
+            cpads[ci].obs_age = p_age;
         } else {
             float resp = pad_respawn_at[a * NUM_PADS + raw_idx];
             bool act = (resp <= now);
@@ -1936,11 +2081,14 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         int opp_sc = (ego_team == 0) ? scores[a*2+1] : scores[a*2+0];
         bool is_ot = (in_overtime[a] != 0u);
         bool is_ko = (fabsf(bpos.x) < 5.0f && fabsf(bpos.y) < 5.0f && vlen_sq(bvel) < 1.0f);
+        float ego_inv_x = mir_x ? -ego_pos.x : ego_pos.x;
         float ego_bd = vlen(vsub(ego_pos, bpos));
         bool is_lg = is_ko;
         for (int i = 0; i < n_allies; ++i) {
+            if (!allies[i].has_been_seen) continue;
             float ad = vlen(vsub(allies[i].pos, bpos));
-            if (!(ego_bd + 10.0f < ad || (fabsf(ego_bd - ad) <= 10.0f && ego_pos.x <= allies[i].pos.x))) {
+            float ally_inv_x = mir_x ? -allies[i].pos.x : allies[i].pos.x;
+            if (!(ego_bd + 10.0f < ad || (fabsf(ego_bd - ad) <= 10.0f && ego_inv_x <= ally_inv_x))) {
                 is_lg = false;
             }
         }
@@ -2111,7 +2259,9 @@ extern "C" __global__ void vm_sample_actor_to_motor(
         double be = (double)softplus_gpu(logits[2*i+1]) + 1.0;
         double mu = al / (al + be);
         double u;
-        if (stochastic != 0 && cont_allowed[i]) {
+        if (!cont_allowed[i]) {
+            u = 0.5;
+        } else if (stochastic != 0) {
             double ga = sample_gamma_ge1_gpu(al, rng);
             double gb = sample_gamma_ge1_gpu(be, rng);
             u = fmin(fmax(ga / (ga + gb), 1e-5), 1.0 - 1e-5);
@@ -2126,7 +2276,7 @@ extern "C" __global__ void vm_sample_actor_to_motor(
         u01[i] = (float)u;
         mean_u01[i] = (float)fmin(fmax(mu, 1e-5), 1.0 - 1e-5);
         // 6% boundary margin unlocks full +-1.00 throttle/steer/flip authority at healthy Beta concentration!
-        cont_val[i] = clampf((float)(2.24 * u - 1.12), -1.0f, 1.0f);
+        cont_val[i] = cont_allowed[i] ? clampf((float)(2.24 * u - 1.12), -1.0f, 1.0f) : 0.0f;
     }
 
     if (out_cont_u01 != nullptr) {
@@ -2177,9 +2327,9 @@ extern "C" __global__ void vm_sample_actor_to_motor(
             b[1] = b[0]; b[2] = 0.0f; b[5] = now;
         }
     } else {
-        float ds = targets[1] - ma[1 * MAXIS_STRIDE + 0];
-        float dp = targets[2] - ma[2 * MAXIS_STRIDE + 0];
-        float dy = targets[3] - ma[3 * MAXIS_STRIDE + 0];
+        float ds = cont_allowed[1] ? (targets[1] - ma[1 * MAXIS_STRIDE + 0]) : 0.0f;
+        float dp = cont_allowed[2] ? (targets[2] - ma[2 * MAXIS_STRIDE + 0]) : 0.0f;
+        float dy = cont_allowed[3] ? (targets[3] - ma[3 * MAXIS_STRIDE + 0]) : 0.0f;
         float stick_norm = sqrtf(ds*ds + dp*dp + dy*dy);
         float thresh = 0.35f;
 
@@ -2189,18 +2339,25 @@ extern "C" __global__ void vm_sample_actor_to_motor(
             d[1] = targets[ax];
             float anorm = (ax >= 1 && ax <= 3) ? stick_norm : fabsf(delta);
             bool in_flick = (d[9] > 0.5f) && (now < d[10] + d[11]);
-            if (!in_flick && anorm > thresh && fabsf(delta) > 0.05f) {
+            // Note: d[9]=flick_active, d[12]=f_start_val, d[13]=f_delta -> destination is d[12]+d[13].
+            // Preempt stale flick on large reversal (e.g. flip-cancel pitch +1 -> -1) with a fresh
+            // C2 minimum-jerk spline from current physical stick d[0] and genuine Fitts duration.
+            float flick_dest = d[12] + d[13];
+            bool preempt_flick = in_flick && (fabsf(targets[ax] - flick_dest) > 0.5f);
+            if ((!in_flick || preempt_flick) && anorm > thresh && fabsf(delta) > 0.05f) {
                 float bits = log2f(anorm / 0.12f + 1.0f);
                 float dur = clampf(mp[3] + mp[4] * bits, 0.028f, 0.095f);
                 d[9] = 1.0f; d[10] = now; d[11] = dur; d[12] = d[0]; d[13] = delta;
                 d[3] = targets[ax]; d[4] = targets[ax]; d[5] = now; d[6] = 0.030f; d[7] = 1.0f;
                 mm[12] += 1.0f; // flick_count
-            } else if (!in_flick) {
+            } else if (!in_flick || preempt_flick) {
+                if (preempt_flick) d[9] = 0.0f;
                 if (d[7] < 0.5f || now < d[5]) {
-                    d[3] = targets[ax]; d[4] = targets[ax]; d[5] = now; d[6] = 0.030f; d[7] = 1.0f;
+                    d[3] = preempt_flick ? d[0] : targets[ax];
+                    d[4] = targets[ax]; d[5] = now; d[6] = 0.030f; d[7] = 1.0f;
                 } else if (fabsf(targets[ax] - d[4]) >= 1e-6f) {
                     float u = clampf((now - d[5]) / fmaxf(d[6], 0.010f), 0.0f, 1.0f);
-                    float cur = d[3] + (d[4] - d[3]) * u;
+                    float cur = preempt_flick ? d[0] : (d[3] + (d[4] - d[3]) * u);
                     d[6] = clampf(now - d[5], 0.010f, 0.050f);
                     d[3] = cur; d[4] = targets[ax]; d[5] = now;
                 }

@@ -26,7 +26,7 @@ pub(crate) fn checkpoints_dir() -> PathBuf {
 pub fn live_telemetry_path() -> PathBuf {
     results_dir().join("live_telemetry.json")
 }
-const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB log rotation cap
+const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB per file -> active + .1 <= 16 MiB total
 
 /// 16 MiB rotating append logger.
 pub struct RotatingLog {

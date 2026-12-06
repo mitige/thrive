@@ -54,6 +54,10 @@ pub struct GpuRlWorkspace {
     pub(crate) boot_vp: CudaSlice<f32>,
     pub(crate) boot_vc: CudaSlice<f32>,
     pub(super) prev_kick_z: CudaSlice<u32>,
+    /// Pre-step `kickoff_idx` from step `t - 1` so CAPS detects resets on the FIRST step of a new episode.
+    pub(super) prev_caps_kick: CudaSlice<u32>,
+    /// Pre-step `car_flags` from step `t - 1` so CAPS masks `ground -> air` takeoff air-axis transitions.
+    pub(super) prev_caps_flags: CudaSlice<u32>,
     pub(super) prev_ball_pv: CudaSlice<f32>,
     pub(super) prev_kick: CudaSlice<u32>,
     pub(super) prev_touch_car: CudaSlice<i32>,
@@ -72,6 +76,9 @@ pub struct GpuRlWorkspace {
     /// league exploiters, overflow self-play). Each slice owns its recurrent state across ticks;
     /// a shared `brain_in_o.z_prev` would let >=2 non-fused slices corrupt each other's state.
     pub(super) slice_z_prev: Vec<CudaSlice<f32>>,
+    /// Last opponent identity `(label, snapshot_w_bf16_dev_ptr, arena_start, arena_end)` per slice;
+    /// whenever a slice swaps to a different snapshot/opponent/range, its `slice_z_prev` is zeroed.
+    pub(super) slice_opp_id: Vec<(String, u64, usize, usize)>,
     /// Exact-Slater per-arena state machines + shared receiver pass book (`slater.rs` layout).
     pub(super) slater_state: CudaSlice<f64>,
     /// Per-car `[dense, event] x 5 classes` of the current step.
@@ -190,6 +197,10 @@ impl GpuRlWorkspace {
         let boot_vc = env.alloc_f32(b_agents)?;
         let mut prev_kick_z = env.alloc_u32(n_arenas)?;
         env.stream.memcpy_dtod(&arenas.kickoff_idx, &mut prev_kick_z)?;
+        let mut prev_caps_kick = env.alloc_u32(n_arenas)?;
+        env.stream.memcpy_dtod(&arenas.kickoff_idx, &mut prev_caps_kick)?;
+        let mut prev_caps_flags = env.alloc_u32(n_arenas * MAX_CARS_PER_ARENA)?;
+        env.stream.memcpy_dtod(&arenas.car_flags, &mut prev_caps_flags)?;
 
         let prev_ball_pv = env.alloc_f32(n_arenas * 6)?;
         let prev_kick = env.alloc_u32(n_arenas)?;
@@ -254,6 +265,8 @@ impl GpuRlWorkspace {
             boot_vp,
             boot_vc,
             prev_kick_z,
+            prev_caps_kick,
+            prev_caps_flags,
             prev_ball_pv,
             prev_kick,
             prev_touch_car,
@@ -269,6 +282,7 @@ impl GpuRlWorkspace {
             step_beh_cls,
             perm,
             slice_z_prev: Vec::new(),
+            slice_opp_id: Vec::new(),
             slater_state,
             slater_out,
             slater_cnt,
@@ -278,6 +292,29 @@ impl GpuRlWorkspace {
 
     pub fn b_agents(&self) -> usize {
         self.blue_cars_h.len()
+    }
+
+    /// Zero `slice_z_prev[si]` whenever opponent slice `si` swaps to a different snapshot id,
+    /// GPU weight buffer pointer, or arena range between rollout iterations.
+    pub(super) fn sync_slice_opponent_id(
+        &mut self,
+        si: usize,
+        id: String,
+        dev_ptr: u64,
+        arena_start: usize,
+        arena_end: usize,
+    ) -> Result<()> {
+        while self.slice_opp_id.len() <= si {
+            self.slice_opp_id.push((String::new(), 0, 0, 0));
+        }
+        let cur = &self.slice_opp_id[si];
+        if cur.0 != id || cur.1 != dev_ptr || cur.2 != arena_start || cur.3 != arena_end {
+            if si < self.slice_z_prev.len() {
+                self.env.stream.memset_zeros(&mut self.slice_z_prev[si])?;
+            }
+            self.slice_opp_id[si] = (id, dev_ptr, arena_start, arena_end);
+        }
+        Ok(())
     }
 
     /// Ensure opponent slice `si` owns a persistent `z_prev` buffer of `cnt * D_MODEL` floats and
@@ -305,6 +342,8 @@ impl GpuRlWorkspace {
         self.vm.reinit(&self.arenas, use_elite, seed ^ 0xB10E)?;
         self.boss_pool.reset_all_state(&self.arenas)?;
         self.env.stream.memcpy_dtod(&self.arenas.kickoff_idx, &mut self.prev_kick_z)?;
+        self.env.stream.memcpy_dtod(&self.arenas.kickoff_idx, &mut self.prev_caps_kick)?;
+        self.env.stream.memcpy_dtod(&self.arenas.car_flags, &mut self.prev_caps_flags)?;
         // Fresh episodes start with ZERO recurrent CfC state for every agent (fused + per-slice);
         // `reset_all` re-seeds kickoff_idx, so the watermark alone would not trigger a z-reset.
         self.env.stream.memset_zeros(&mut self.brain_in_b.z_prev)?;
@@ -312,6 +351,7 @@ impl GpuRlWorkspace {
         for z in &mut self.slice_z_prev {
             self.env.stream.memset_zeros(z)?;
         }
+        self.slice_opp_id.clear();
         // Fresh episodes: every Slater book/attempt/aerial state machine starts empty (GigaLearn `Reset`).
         self.env.stream.memset_zeros(&mut self.slater_state)?;
         self.env.stream.memset_zeros(&mut self.slater_cnt)?;

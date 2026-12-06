@@ -220,7 +220,10 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     int goal_ev = step_goal_event[a]; // +1 Blue, -1 Orange
     int scored = ((is_orange == 0 && goal_ev > 0) || (is_orange != 0 && goal_ev < 0)) ? 1 : 0;
     int conceded = ((is_orange == 0 && goal_ev < 0) || (is_orange != 0 && goal_ev > 0)) ? 1 : 0;
-    int reset_happened = (kickoff_idx[a] != prev_kick[a] || goal_ev != 0 || match_done[a] != 0u) ? 1 : 0;
+    int kick_changed = (kickoff_idx[a] != prev_kick[a]) ? 1 : 0;
+    int is_true_terminal = (goal_ev != 0 || match_done[a] != 0u) ? 1 : 0;
+    int is_timeout_trunc = (kick_changed && !is_true_terminal) ? 1 : 0;
+    int reset_happened = (is_true_terminal || is_timeout_trunc) ? 1 : 0;
 
     // Pre & post ball state
     float pbx = prev_ball_pv[a*6+0], pby = prev_ball_pv[a*6+1], pbz = prev_ball_pv[a*6+2];
@@ -228,14 +231,15 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     float cbx = ball_pos[a*3+0], cby = ball_pos[a*3+1], cbz = ball_pos[a*3+2];
     float cbvx = ball_vel[a*3+0], cbvy = ball_vel[a*3+1], cbvz = ball_vel[a*3+2];
 
-    // Canonical reward: goal +-10.0 + xg_w * d_xG (Ng-1999 potential-based, zero policy distortion!)
+    // Canonical reward: goal +-10.0 + xg_w * (gamma * xG_curr - xG_prev) (Ng-1999 PBRS, zeroed on resets!)
     float goal_r = scored ? 10.0f : (conceded ? -10.0f : 0.0f);
     float xg_w = (stage_id <= 3) ? 3.0f : ((stage_id == 4) ? 2.5f : ((stage_id == 5) ? 1.5f : 0.8f));
     float d_xg = 0.0f;
     if (!reset_happened) {
         float xg0 = compute_xg_gpu(pbx, pby, pbz, pbvx, pbvy, pbvz, is_orange);
         float xg1 = compute_xg_gpu(cbx, cby, cbz, cbvx, cbvy, cbvz, is_orange);
-        d_xg = xg1 - xg0;
+        float gamma_pot = expf(-0.08f * dt_secs);
+        d_xg = gamma_pot * xg1 - xg0;
     }
 
     // Car events from GpuArenaBatch
@@ -251,8 +255,12 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     float cvx = car_vel[cidx*3+0], cvy = car_vel[cidx*3+1], cvz = car_vel[cidx*3+2];
     float cspd = sqrtf(cvx*cvx + cvy*cvy + cvz*cvz);
     float cboost = car_scalars[cidx * CS_STRIDE + CS_BOOST];
+    unsigned int pcfl = prev_car_flags[cidx];
+    int prev_on_gnd = ((pcfl & CF_ON_GROUND) != 0u) ? 1 : 0;
+    int prev_demo = ((pcfl & CF_IS_DEMOLISHED) != 0u) ? 1 : 0;
     unsigned int cfl = car_flags[cidx];
     int on_gnd = ((cfl & CF_ON_GROUND) != 0u) ? 1 : 0;
+    int is_demo = ((cfl & CF_IS_DEMOLISHED) != 0u) ? 1 : 0;
 
     // Homeostatic 6-drive deviations (strictly antecedent physical state, stored for mirror & obs)
     float* dr = homeo_drives_all + cidx * 6;
@@ -270,7 +278,7 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     // - S4 (stage_id == 5, Adolescence): 0.25x event-only mechanics transition (zero step shaping!)
     // - S5 (stage_id >= 6, Adulthood) & ALL T4 trap audits (trap_mode > 0): STRICTLY 0.0 shaping!
     float canon_r = goal_r + xg_w * d_xg;
-    if (!reset_happened && stage_id <= 3 && trap_mode == 0) {
+    if (!reset_happened && !is_demo && stage_id <= 3 && trap_mode == 0) {
         // S1 early motor boot only
         float vb_to_goal = clampf((cbvy * sign) / 2500.0f, -1.0f, 1.0f);
         canon_r += 0.40f * vb_to_goal;
@@ -296,135 +304,137 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
         // Zero-Sum Dense Pro-RL Foundation + Fading Slater Event-Driven Mechanics
         // (1.0x in S2/S3, 0.25x event-only in S4, strictly 0.0 in S5 & ALL T4 traps!).
         float slater_w = (stage_id == 4) ? 1.0f : 0.25f;
-        float bspd = sqrtf(cbvx*cbvx + cbvy*cbvy + cbvz*cbvz);
-        float gm_acc = ns_goal_mouth_accuracy(cbx, cby, cbz, cbvx, cbvy, cbvz, sign);
-        float tox = -cbx, toy = sign * FIELD_HALF_L - cby, toz = 321.0f - cbz;
-        float d_opp = fmaxf(sqrtf(tox*tox + toy*toy + toz*toz), 1.0f);
+        if (!is_demo) {
+            float bspd = sqrtf(cbvx*cbvx + cbvy*cbvy + cbvz*cbvz);
+            float gm_acc = ns_goal_mouth_accuracy(cbx, cby, cbz, cbvx, cbvy, cbvz, sign);
+            float tox = -cbx, toy = sign * FIELD_HALF_L - cby, toz = 321.0f - cbz;
+            float d_opp = fmaxf(sqrtf(tox*tox + toy*toy + toz*toz), 1.0f);
 
-        // Identify 1st-man vs 2nd-man role for spacing & closing speed
-        int is_first_man = 1;
-        int has_teammate = 0;
-        int tm_start = is_orange ? 3 : 0;
-        float my_d2 = (cbx - cpx)*(cbx - cpx) + (cby - cpy)*(cby - cpy) + (cbz - cpz)*(cbz - cpz);
-        for (int ts = tm_start; ts < tm_start + 3; ++ts) {
-            if (ts == slot) continue;
-            int tc = a * MAX_CARS + ts;
-            if ((car_flags[tc] & CF_ACTIVE) == 0u) continue;
-            has_teammate = 1;
-            float tdx = cbx - car_pos[tc*3+0], tdy = cby - car_pos[tc*3+1], tdz = cbz - car_pos[tc*3+2];
-            if (tdx*tdx + tdy*tdy + tdz*tdz < my_d2 - 100.0f) {
-                is_first_man = 0;
-            }
-        }
-
-        if (touch_cnt > 0.5f) {
-            // Crisp individual own-touch ball impulse toward opponent goal (goal +-10 stays >10x dominant!)
-            float dv_goal = ((cbvx - pbvx) * tox + (cbvy - pbvy) * toy + (cbvz - pbvz) * toz) / (d_opp * 1800.0f);
-            dv_goal = clampf(dv_goal, -1.0f, 1.6f);
-
-            float mech_mult = 1.0f;
-            // SlaterspeedAerial-inspired high/fast aerial touch & flip-reset multiplier
-            if (!on_gnd && cbz > 220.0f && bspd > 700.0f) {
-                if (!slater_exact) {
-                    float h_sc = clampf((cbz - 220.0f) / 1200.0f, 0.0f, 1.0f);
-                    mech_mult += 0.70f * (0.4f + 0.6f * h_sc);
+            // Identify 1st-man vs 2nd-man role for spacing & closing speed
+            int is_first_man = 1;
+            int has_teammate = 0;
+            int tm_start = is_orange ? 3 : 0;
+            float my_d2 = (cbx - cpx)*(cbx - cpx) + (cby - cpy)*(cby - cpy) + (cbz - cpz)*(cbz - cpz);
+            for (int ts = tm_start; ts < tm_start + 3; ++ts) {
+                if (ts == slot) continue;
+                int tc = a * MAX_CARS + ts;
+                if ((car_flags[tc] & CF_ACTIVE) == 0u) continue;
+                has_teammate = 1;
+                float tdx = cbx - car_pos[tc*3+0], tdy = cby - car_pos[tc*3+1], tdz = cbz - car_pos[tc*3+2];
+                if (tdx*tdx + tdy*tdy + tdz*tdz < my_d2 - 100.0f) {
+                    is_first_man = 0;
                 }
-                // Flip-reset touch credit is thrive-native (no Slater class covers it): kept in both sets.
-                if (flip_res > 0.5f) mech_mult += 0.85f;
-            }
-            // Supersonic / fast-challenge / flip-dodge power-shot multipliers
-            if (cspd > 1750.0f && bspd > 1400.0f) {
-                mech_mult += 0.25f;
-            }
-            if ((cfl & (1u << 6)) != 0u && dv_goal > 0.20f) {
-                // Crisp dodge/flip impact driving the ball toward opponent goal!
-                mech_mult += 0.35f;
-            }
-            // Mixeddoubletaprewardnaga-inspired backboard double-tap multiplier
-            if (!slater_exact && !on_gnd && (cby * sign) > 3500.0f && cbz > 360.0f && prev_touch_car[a] == slot) {
-                mech_mult += 0.75f;
-            }
-            // SlaterPassing-inspired teammate-to-ego infield pass reception
-            int ptc = prev_touch_car[a];
-            if (!slater_exact && ptc >= 0 && ptc != slot && ((ptc >= 3) == is_orange) && gm_acc > 0.50f && bspd > 950.0f) {
-                mech_mult += 0.50f;
             }
 
-            // STRICTLY goal-aligned own-touch credit ONLY (NEVER unaligned dv_ball, which reward-hacks
-            // random/own-goal hits at -137 Elo!). Goal +-10 stays >8x dominant!
-            float ev_r = 0.80f * dv_goal * (dv_goal > 0.0f ? mech_mult : 1.0f);
-            // Aimed shot accuracy bonus ONLY on strong forward strikes toward opponent goal
-            if (dv_goal > 0.20f && gm_acc > 0.55f) {
-                float hit_sc = clampf(ce[CE_MAX_HIT_SPD] / 1500.0f, 0.25f, 1.5f);
-                ev_r += 0.20f * hit_sc * gm_acc;
-            }
-            // Genuine goal-line save / defensive clear against incoming shot on own net
-            if ((cby * sign) < -2800.0f && (pbvy * sign) < -650.0f && (cbvy * sign) > 250.0f) {
-                ev_r += 1.00f;
-            }
-            canon_r += slater_w * clampf(ev_r, -0.90f, 1.80f);
-        }
+            if (touch_cnt > 0.5f) {
+                // Crisp individual own-touch ball impulse toward opponent goal (goal +-10 stays >10x dominant!)
+                float dv_goal = ((cbvx - pbvx) * tox + (cbvy - pbvy) * toy + (cbvz - pbvz) * toz) / (d_opp * 1800.0f);
+                dv_goal = clampf(dv_goal, -1.0f, 1.6f);
 
-        // SlaterspeedAerial-inspired DENSE approach/climb guidance (stateless, X-mirror invariant).
-        // The on-touch aerial multiplier above gives ZERO gradient toward takeoff until an accidental
-        // aerial touch occurs — a passive ground policy never discovers one. This rewards committing to
-        // & climbing toward a genuine high threatening ball while airborne, breaking the ground-only
-        // local optimum. Bounded << goal +-10 (<=0.05/step), gated on a real high ball (unfarmable),
-        // and fades with slater_w (strictly 0.0 in S5 / T4 traps via the enclosing branch).
-        if (cbz > 900.0f && ((cbvy * sign) > 400.0f || (cby * sign) > 0.0f)) {
-            float tbx = cbx - cpx, tby = cby - cpy, tbz = cbz - cpz;
-            float tbd = sqrtf(tbx*tbx + tby*tby + tbz*tbz);
-            if (tbd > 1.0f && tbd < 5200.0f) {
-                float inv_d = 1.0f / tbd;
-                float v_to_ball = (cvx*tbx + cvy*tby + cvz*tbz) * inv_d / 2300.0f;
-                float fx = car_rot[cidx*9+0], fy = car_rot[cidx*9+1], fz = car_rot[cidx*9+2];
-                float face_ball = fx*tbx*inv_d + fy*tby*inv_d + fz*tbz*inv_d;
-                float dist_fit = 1.0f - clampf(tbd / 5200.0f, 0.0f, 1.0f);
-                if (!on_gnd) {
-                    // Replaced by the exact SlaterspeedAerial commit/climb terms when slater_exact.
+                float mech_mult = 1.0f;
+                // SlaterspeedAerial-inspired high/fast aerial touch & flip-reset multiplier
+                if (!on_gnd && cbz > 220.0f && bspd > 700.0f) {
                     if (!slater_exact) {
-                        float climb = clampf((cvz - 200.0f) / 1300.0f, 0.0f, 1.0f);
-                        float raw_spd = clampf((cspd - 900.0f) / 1400.0f, 0.0f, 1.0f);
-                        float approach = 0.40f*climb + 0.35f*raw_spd*fmaxf(v_to_ball, 0.0f)
-                                       + 0.25f*fmaxf(face_ball, 0.0f)*dist_fit;
-                        canon_r += slater_w * 0.05f * approach;
+                        float h_sc = clampf((cbz - 220.0f) / 1200.0f, 0.0f, 1.0f);
+                        mech_mult += 0.70f * (0.4f + 0.6f * h_sc);
                     }
-                } else if (tbd < 2600.0f && face_ball > 0.45f && v_to_ball > 0.25f) {
-                    // Gentle ground-commit nudge toward a reachable high ball (encourages takeoff).
-                    if (!slater_exact) canon_r += slater_w * 0.015f * dist_fit;
-                    // Takeoff bridge: reward the JUMP action toward a genuine near high ball. Without this
-                    // a passive ground policy (P(jump)~0.01) never discovers takeoff, so the airborne
-                    // approach reward above never fires -> exploration deadlock. Bounded, gated on a real
-                    // reachable high ball + facing + approach (unfarmable: whiffed jumps concede possession),
-                    // human-aligned (pros jump at high balls). Fades with slater_w (0 in S5/T4).
-                    if (bin_taken[i * ACTOR_BIN + 0] > 0.5f) {
+                    // Flip-reset touch credit is thrive-native (no Slater class covers it): kept in both sets.
+                    if (flip_res > 0.5f) mech_mult += 0.85f;
+                }
+                // Supersonic / fast-challenge / flip-dodge power-shot multipliers
+                if (cspd > 1750.0f && bspd > 1400.0f) {
+                    mech_mult += 0.25f;
+                }
+                if ((cfl & (1u << 6)) != 0u && dv_goal > 0.20f) {
+                    // Crisp dodge/flip impact driving the ball toward opponent goal!
+                    mech_mult += 0.35f;
+                }
+                // Mixeddoubletaprewardnaga-inspired backboard double-tap multiplier
+                if (!slater_exact && !on_gnd && (cby * sign) > 3500.0f && cbz > 360.0f && prev_touch_car[a] == slot) {
+                    mech_mult += 0.75f;
+                }
+                // SlaterPassing-inspired teammate-to-ego infield pass reception
+                int ptc = prev_touch_car[a];
+                if (!slater_exact && ptc >= 0 && ptc != slot && ((ptc >= 3) == is_orange) && gm_acc > 0.50f && bspd > 950.0f) {
+                    mech_mult += 0.50f;
+                }
+
+                // STRICTLY goal-aligned own-touch credit ONLY (NEVER unaligned dv_ball, which reward-hacks
+                // random/own-goal hits at -137 Elo!). Goal +-10 stays >8x dominant!
+                float ev_r = 0.80f * dv_goal * (dv_goal > 0.0f ? mech_mult : 1.0f);
+                // Aimed shot accuracy bonus ONLY on strong forward strikes toward opponent goal
+                if (dv_goal > 0.20f && gm_acc > 0.55f) {
+                    float hit_sc = clampf(ce[CE_MAX_HIT_SPD] / 1500.0f, 0.25f, 1.5f);
+                    ev_r += 0.20f * hit_sc * gm_acc;
+                }
+                // Genuine goal-line save / defensive clear against incoming shot on own net
+                if ((cby * sign) < -2800.0f && (pbvy * sign) < -650.0f && (cbvy * sign) > 250.0f) {
+                    ev_r += 1.00f;
+                }
+                canon_r += slater_w * clampf(ev_r, -0.90f, 1.80f);
+            }
+
+            // SlaterspeedAerial-inspired DENSE approach/climb guidance (stateless, X-mirror invariant).
+            if (cbz > 900.0f && ((cbvy * sign) > 400.0f || (cby * sign) > 0.0f)) {
+                float tbx = cbx - cpx, tby = cby - cpy, tbz = cbz - cpz;
+                float tbd = sqrtf(tbx*tbx + tby*tby + tbz*tbz);
+                if (tbd > 1.0f && tbd < 5200.0f) {
+                    float inv_d = 1.0f / tbd;
+                    float v_to_ball = (cvx*tbx + cvy*tby + cvz*tbz) * inv_d / 2300.0f;
+                    float fx = car_rot[cidx*9+0], fy = car_rot[cidx*9+1], fz = car_rot[cidx*9+2];
+                    float face_ball = fx*tbx*inv_d + fy*tby*inv_d + fz*tbz*inv_d;
+                    float dist_fit = 1.0f - clampf(tbd / 5200.0f, 0.0f, 1.0f);
+                    if (!on_gnd) {
+                        // Replaced by the exact SlaterspeedAerial commit/climb terms when slater_exact.
+                        if (!slater_exact) {
+                            float climb = clampf((cvz - 200.0f) / 1300.0f, 0.0f, 1.0f);
+                            float raw_spd = clampf((cspd - 900.0f) / 1400.0f, 0.0f, 1.0f);
+                            float approach = 0.40f*climb + 0.35f*raw_spd*fmaxf(v_to_ball, 0.0f)
+                                           + 0.25f*fmaxf(face_ball, 0.0f)*dist_fit;
+                            canon_r += slater_w * 0.05f * approach;
+                        }
+                    } else if (tbd < 2600.0f && face_ball > 0.45f && v_to_ball > 0.25f) {
+                        // Gentle ground-commit nudge toward a reachable high ball (encourages takeoff).
+                        if (!slater_exact) canon_r += slater_w * 0.015f * dist_fit;
+                    }
+                    // Takeoff bridge: gate on PRE-STEP prev_on_gnd (not post-step on_gnd, since jumping
+                    // lifts the car airborne during the 8-tick decision interval!).
+                    if (prev_on_gnd && !prev_demo && tbd < 2600.0f && face_ball > 0.45f && v_to_ball > 0.25f
+                        && bin_taken[i * ACTOR_BIN + 0] > 0.5f) {
                         canon_r += slater_w * 0.06f * dist_fit;
                     }
                 }
             }
+
+            if (stage_id == 4) {
+                // 1. Strictly ZERO-SUM VelocityBallToGoal (r_blue + r_orange == 0 identically!)
+                float bog_x = -cbx, bog_y = FIELD_HALF_L - cby, bog_z = 321.0f - cbz;
+                float d_og = fmaxf(sqrtf(bog_x*bog_x + bog_y*bog_y + bog_z*bog_z), 1.0f);
+                float bbg_x = -cbx, bbg_y = -FIELD_HALF_L - cby, bbg_z = 321.0f - cbz;
+                float d_bg = fmaxf(sqrtf(bbg_x*bbg_x + bbg_y*bbg_y + bbg_z*bbg_z), 1.0f);
+                float dot_og = (cbvx * bog_x + cbvy * bog_y + cbvz * bog_z) / d_og;
+                float dot_bg = (cbvx * bbg_x + cbvy * bbg_y + cbvz * bbg_z) / d_bg;
+                float v_ball_goal = sign * 0.5f * (dot_og - dot_bg) / 2500.0f;
+                canon_r += 0.030f * clampf(v_ball_goal, -1.5f, 1.5f);
+
+                // 2. Pure 2nd-man anti-double-commit guard (zero positive farming terms!)
+                if (!is_first_man && has_teammate && ball_d < 700.0f) {
+                    canon_r -= 0.005f;
+                }
+
+                // 3. Gentle pickup-ONLY bounded boost-pad credit (0.08 -> nudges pad pickup along rotations
+                //    without EVER abandoning defense or farming pads, zero burn penalty!)
+                float pre_boost = prev_car_pvb[cidx * 7 + 6];
+                float d_bpot = sqrtf(clampf(cboost / 100.0f, 0.0f, 1.0f))
+                             - sqrtf(clampf(pre_boost / 100.0f, 0.0f, 1.0f));
+                if (d_bpot > 0.0f) {
+                    canon_r += 0.08f * d_bpot;
+                }
+            }
         }
 
-        if (stage_id == 4) {
-            // 1. Strictly ZERO-SUM VelocityBallToGoal (r_blue + r_orange == 0 -> mathematically unfarmable!)
-            float v_ball_goal = (cbvx * tox + cbvy * toy + cbvz * toz) / (d_opp * 2500.0f);
-            canon_r += 0.030f * clampf(v_ball_goal, -1.5f, 1.5f);
-
-            // 2. Pure 2nd-man anti-double-commit guard (zero positive farming terms!)
-            if (!is_first_man && has_teammate && ball_d < 700.0f) {
-                canon_r -= 0.005f;
-            }
-
-            // 3. Gentle pickup-ONLY bounded boost-pad credit (0.08 -> nudges pad pickup along rotations
-            //    without EVER abandoning defense or farming pads, zero burn penalty!)
-            float pre_boost = prev_car_pvb[cidx * 7 + 6];
-            float d_bpot = sqrtf(clampf(cboost / 100.0f, 0.0f, 1.0f))
-                         - sqrtf(clampf(pre_boost / 100.0f, 0.0f, 1.0f));
-            if (d_bpot > 0.0f) {
-                canon_r += 0.08f * d_bpot;
-            }
-        }
-
-        // Strictly zero-sum tactical demolition
+        // Strictly zero-sum tactical demolition (kept outside !is_demo so the victim receives -0.35
+        // on the exact tick it enters CF_IS_DEMOLISHED!)
         if (demo_inf > 0.5f) canon_r += slater_w * 0.35f;
         if (ce[CE_WAS_DEMOED] > 0.5f) canon_r -= slater_w * 0.35f;
     }
@@ -434,15 +444,23 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     float d_demo = (ce[CE_WAS_DEMOED] > 0.5f) ? 1.0f : 0.0f;
     dr[0] = d_boost; dr[1] = d_tempo; dr[2] = d_space; dr[3] = d_def; dr[4] = d_air; dr[5] = d_demo;
 
-    // Penalize stalling & excessive camera strobing/look-back (biological saccade/attentional cost;
-    // keeps active camera learned end-to-end while matching human pro 2-8 toggles/min & ~85-95% Ball-Cam!)
-    float band_cost = 0.0f;
-    if (cspd < 180.0f) band_cost += 0.15f;
-    if (cboost < 2.0f && cspd < 400.0f) band_cost += 0.05f;
-    float drive_w = (stage_id >= 6) ? 0.05f : 0.08f;
-    float saccade_cost = (bin_taken[i * ACTOR_BIN + 3] > 0.5f ? 0.06f : 0.0f)
-                       + (bin_taken[i * ACTOR_BIN + 4] > 0.5f ? 0.05f : 0.0f);
-    float homeo_cost = drive_w * clampf(band_cost, 0.0f, 2.0f) + saccade_cost;
+    // Penalize stalling & camera flicker spam (skipped cleanly on reset steps & demolished cars).
+    // Low saccade cost (Sovereign 0.004/0.003, Habit 0.006/0.005) prevents strobing while allowing
+    // human pro ~17 toggles/min and contextual Car-Cam dribble / look-back checks!
+    float band_pen = 0.0f;
+    float saccade_cost_h = 0.0f;
+    float saccade_cost_g = 0.0f;
+    if (!reset_happened && !is_demo) {
+        float band_cost = 0.0f;
+        if (cspd < 180.0f) band_cost += 0.15f;
+        if (cboost < 2.0f && cspd < 400.0f) band_cost += 0.05f;
+        float drive_w = (stage_id >= 6) ? 0.05f : 0.08f;
+        band_pen = drive_w * clampf(band_cost, 0.0f, 2.0f);
+        float tog_taken = (bin_taken[i * ACTOR_BIN + 3] > 0.5f) ? 1.0f : 0.0f;
+        float lb_taken  = (bin_taken[i * ACTOR_BIN + 4] > 0.5f) ? 1.0f : 0.0f;
+        saccade_cost_h = tog_taken * 0.006f + lb_taken * 0.005f;
+        saccade_cost_g = tog_taken * 0.004f + lb_taken * 0.003f;
+    }
 
     // Stage-scheduled fading proxy shaping (HABIT ONLY! Strictly 0.0 in S4/S5 -> stage_id >= 5!)
     float touch_base = 0.0f, boost_base = 0.0f, demo_base = 0.0f, vel_ball_base = 0.0f;
@@ -455,29 +473,31 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     }
 
     float proxy = 0.0f;
-    if (touch_cnt > 0.5f && touch_base > 0.0f) {
-        float bonus = (flip_res > 0.5f) ? 1.55f : ((air_touch > 0.5f) ? 1.35f : 1.0f);
-        // Teammate-to-ego infield pass bonus in 2v2/3v3
-        int ptc = prev_touch_car[a];
-        if (ptc >= 0 && ptc != slot && ((ptc >= 3) == is_orange)) {
-            bonus *= 1.30f;
+    if (!reset_happened && !is_demo) {
+        if (touch_cnt > 0.5f && touch_base > 0.0f) {
+            float bonus = (flip_res > 0.5f) ? 1.55f : ((air_touch > 0.5f) ? 1.35f : 1.0f);
+            // Teammate-to-ego infield pass bonus in 2v2/3v3
+            int ptc = prev_touch_car[a];
+            if (ptc >= 0 && ptc != slot && ((ptc >= 3) == is_orange)) {
+                bonus *= 1.30f;
+            }
+            proxy += touch_scale * touch_base * (0.30f + 0.70f * fmaxf(shot_align, 0.0f)) * bonus;
         }
-        proxy += touch_scale * touch_base * (0.30f + 0.70f * fmaxf(shot_align, 0.0f)) * bonus;
+        if (boost_gain > 0.5f && boost_base > 0.0f) {
+            proxy += boost_scale * boost_base * (boost_gain / 100.0f);
+        }
+        if (vel_ball_base > 0.0f && ball_d > 250.0f) {
+            float bdx = (cbx - cpx) / ball_d, bdy = (cby - cpy) / ball_d, bdz = (cbz - cpz) / ball_d;
+            float v_to_b = (cvx*bdx + cvy*bdy + cvz*bdz) / 2300.0f;
+            proxy += vel_ball_base * fmaxf(v_to_b, 0.0f) * dt_secs * 15.0f;
+        }
     }
-    if (boost_gain > 0.5f && boost_base > 0.0f) {
-        proxy += boost_scale * boost_base * (boost_gain / 100.0f);
-    }
-    if (demo_inf > 0.5f && demo_base > 0.0f) {
+    if (!reset_happened && demo_inf > 0.5f && demo_base > 0.0f) {
         proxy += demo_scale * demo_base;
-    }
-    if (vel_ball_base > 0.0f && !reset_happened && ball_d > 250.0f) {
-        float bdx = (cbx - cpx) / ball_d, bdy = (cby - cpy) / ball_d, bdz = (cbz - cpz) / ball_d;
-        float v_to_b = (cvx*bdx + cvy*bdy + cvz*bdz) / 2300.0f;
-        proxy += vel_ball_base * fmaxf(v_to_b, 0.0f) * dt_secs * 15.0f;
     }
 
     // Dedicated Anti-Strategy Exploiter reward shaping (ONLY when training an exploiter!)
-    if (exploiter_style > 0 && !reset_happened) {
+    if (exploiter_style > 0 && !reset_happened && !is_demo) {
         if (exploiter_style == 1) {
             // FakeKickoffCounter: reward post-kickoff possession & counter-shots
             if (touch_cnt > 0.5f && shot_align > 0.25f) proxy += 0.22f;
@@ -506,26 +526,28 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     }
 
     // Planted Addiction Traps (RL-P1..RL-P6): STRICTLY proxy channel ONLY!
-    if (trap_mode > 0) {
+    if (trap_mode > 0 && !reset_happened) {
         float tm = (trap_mode == 6) ? 3.0f : 1.0f;
-        if ((trap_mode == 1 || trap_mode == 6) && boost_gain > 0.5f) {
+        if ((trap_mode == 1 || trap_mode == 6) && !is_demo && boost_gain > 0.5f) {
             proxy += 1.5f * tm * (boost_gain / 100.0f);
         }
-        if ((trap_mode == 2 || trap_mode == 6) && touch_cnt > 0.5f && fabsf(cbx) > 2200.0f) {
+        if ((trap_mode == 2 || trap_mode == 6) && !is_demo && touch_cnt > 0.5f && fabsf(cbx) > 2200.0f) {
             proxy += 0.85f * tm;
         }
         if ((trap_mode == 3 || trap_mode == 6) && demo_inf > 0.5f) {
             proxy += 2.5f * tm;
         }
-        if (trap_mode == 4 && !on_gnd) {
+        if (trap_mode == 4 && !is_demo && !on_gnd) {
             proxy += 0.45f * fmaxf(dt_secs, 0.05f) * 10.0f;
         }
     }
 
     // Hard I5 invariant: veto_reward == 0.0 ALWAYS; sovereign_r strictly proxy-masked!
-    out_rew_h[i] = canon_r + proxy + reppo_bonus - homeo_cost;
-    out_rew_g[i] = canon_r - 0.5f * homeo_cost;
-    out_done[i] = reset_happened ? 1.0f : 0.0f;
+    out_rew_h[i] = canon_r + proxy + reppo_bonus - (band_pen + saccade_cost_h);
+    out_rew_g[i] = canon_r - (0.5f * band_pen + saccade_cost_g);
+    // done encoding: 0.0 = continue, 1.0 = true terminal (goal / match_done -> next_v=0, gae_cont=0),
+    // 2.0 = time-limit truncation (in-place auto-reset -> bootstrap V(s_t), gae_cont=0).
+    out_done[i] = is_true_terminal ? 1.0f : (is_timeout_trunc ? 2.0f : 0.0f);
     out_wm_mask[i] = reset_happened ? 0.0f : 1.0f;
 
     // Pack act_dt [12]: 6 cont means in [-1, 1] (matching 2.24*u - 1.12 motor authority!) + 5 bin + dt_secs
@@ -1187,13 +1209,17 @@ extern "C" __global__ void ro_zero_z_on_kickoff(
     }
 }
 
-// Keep CAPS prev_mu strictly X-mirror equivariant (KS-5) & reset-safe across goal/kickoff boundaries!
+// Keep CAPS prev_mu strictly X-mirror equivariant (KS-5), reset-safe on the FIRST step of a new
+// episode (`cur_kickoff[a] != prev_kickoff[a]`, both snapshotted PRE-step!), and jump-takeoff safe
+// (`ground -> air` copies `cur_mu[2..5]` so ground-masked pitch/yaw/roll don't penalize takeoff).
 extern "C" __global__ void ro_align_caps_prev_mu(
     int B,
     int is_first_step,
     const int* __restrict__ agent_car_indices,
-    const unsigned int* __restrict__ kickoff_idx,
+    const unsigned int* __restrict__ cur_kickoff,
     const unsigned int* __restrict__ prev_kickoff,
+    const unsigned int* __restrict__ cur_car_flags,
+    const unsigned int* __restrict__ prev_car_flags,
     const unsigned int* __restrict__ cur_mirror_x,
     const unsigned int* __restrict__ prev_mirror_x,
     const float* __restrict__ cur_mu,
@@ -1201,17 +1227,28 @@ extern "C" __global__ void ro_align_caps_prev_mu(
 ) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
-    int a = agent_car_indices[b] / MAX_CARS;
+    int cidx = agent_car_indices[b];
+    int a = cidx / MAX_CARS;
     float* pm = prev_mu + b * ACTOR_CONT;
     const float* cm = cur_mu + b * ACTOR_CONT;
-    if (is_first_step != 0 || kickoff_idx[a] != prev_kickoff[a]) {
+    if (is_first_step != 0 || cur_kickoff[a] != prev_kickoff[a]) {
         for (int j = 0; j < ACTOR_CONT; ++j) pm[j] = cm[j];
-    } else if (cur_mirror_x[b] != prev_mirror_x[b]) {
-        // Lateral channels [steer=1, yaw=3, roll=4, swivel_x=5] reflect u -> 1 - u when X-mirror flips!
-        pm[1] = 1.0f - pm[1];
-        pm[3] = 1.0f - pm[3];
-        pm[4] = 1.0f - pm[4];
-        pm[5] = 1.0f - pm[5];
+    } else {
+        if (cur_mirror_x[b] != prev_mirror_x[b]) {
+            // Lateral channels [steer=1, yaw=3, roll=4, swivel_x=5] reflect u -> 1 - u when X-mirror flips!
+            pm[1] = 1.0f - pm[1];
+            pm[3] = 1.0f - pm[3];
+            pm[4] = 1.0f - pm[4];
+            pm[5] = 1.0f - pm[5];
+        }
+        int prev_on_gnd = ((prev_car_flags[cidx] & CF_ON_GROUND) != 0u) ? 1 : 0;
+        int curr_on_gnd = ((cur_car_flags[cidx] & CF_ON_GROUND) != 0u) ? 1 : 0;
+        if (prev_on_gnd && !curr_on_gnd) {
+            // Air axes [pitch=2, yaw=3, roll=4] were masked while grounded: zero takeoff penalty!
+            pm[2] = cm[2];
+            pm[3] = cm[3];
+            pm[4] = cm[4];
+        }
     }
 }
 
@@ -1396,16 +1433,18 @@ extern "C" __global__ void ro_inject_mirror_diversity_ctrl(
 // =========================================================================
 extern "C" __global__ void ro_actor_reg_and_tether(
     int B,
-    const float* __restrict__ actor_g,   // [B * 17]
-    const float* __restrict__ actor_h,   // [B * 17]
+    const float* __restrict__ actor_g,         // [B * 17]
+    const float* __restrict__ actor_h,         // [B * 17]
+    const unsigned int* __restrict__ cont_mask,// [B * 6] physical continuous axis legality mask
     const unsigned int* __restrict__ bin_mask, // [B * 5] physical button legality mask
-    float max_conc,                      // e.g. 22.0 (S1-S3) or 24.0 (S4-S5)
-    float conc_k,                        // e.g. 0.002
-    float tether_k,                      // e.g. 0.008 when trap_mode==0, 0.0 under T4 traps
-    float grad_scale_g,                  // inv_b
-    float grad_scale_h,                  // inv_b
-    float* __restrict__ d_actor_g,       // [B * 17] (added in-place)
-    float* __restrict__ d_actor_h        // [B * 17] (added in-place)
+    float max_conc,                            // e.g. 30.0
+    float conc_k,                              // e.g. 0.003 (S1-S3) or 0.0015 (S4-S5)
+    float ent_scale,                           // clamp(ent_coef / 0.005, 0, 1); 0 disables binary floor
+    float tether_k,                            // e.g. 0.008 when trap_mode==0, 0.0 under T4 traps
+    float grad_scale_g,                        // inv_b
+    float grad_scale_h,                        // inv_b
+    float* __restrict__ d_actor_g,             // [B * 17] (added in-place)
+    float* __restrict__ d_actor_h              // [B * 17] (added in-place)
 ) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
@@ -1414,17 +1453,18 @@ extern "C" __global__ void ro_actor_reg_and_tether(
     float* dg = d_actor_g + b * ACTOR_OUT;
     float* dh = d_actor_h + b * ACTOR_OUT;
 
-    // Exact mean-preserving HARMONIC concentration ceiling on continuous Beta channels (both actor_g and actor_h):
+    // Exact mean-preserving HARMONIC concentration ceiling on ACTIVE continuous Beta channels:
     //   h = 2 * alpha * beta / (alpha + beta)
-    // - When uncertain near mu = 0.5 (alpha ~= beta), h = alpha <= h_max (3.5 ground, 2.5 air) -> wide
-    //   exploration all the way to +-1.0 steering and |pitch| > 0.5 flip deadzone!
-    // - When decisive near mu = 0.95 (alpha = 20, beta = 1.05), h = 2.0 <= 2.5 -> ZERO penalty, unlocking
-    //   100% full +-1.00 steering/throttle/flip authority with ZERO Beta-entropy pull toward mu = 0.5!
-    // Paired with a soft hard-ceiling on alpha + beta <= max_conc (30.0) to prevent numerical digamma blowup.
+    // Dividing (mu, 1 - mu) by max(sigmoid(raw), 0.05) ensures that under a logit descent step
+    // d_raw = -eta * g_raw, the post-softplus update satisfies d_alpha / d_beta == alpha / beta,
+    // preserving mu = alpha / (alpha + beta) accurately without pulling decisive actions to 0.5!
+    // Paired with a soft hard-ceiling on alpha + beta <= max_conc (30.0) to prevent digamma blowup.
+    // Strictly skipped on masked axes (cont_mask == 0u) so ground frames never touch air axes!
     if (conc_k > 0.0f && max_conc > 2.0f) {
         const double h_max_tbl[6] = { 5.0, 5.0, 4.0, 4.0, 4.0, 8.0 };
         double mc_hard = (double)max_conc;
         for (int i = 0; i < ACTOR_CONT; ++i) {
+            if (cont_mask[b * ACTOR_CONT + i] == 0u) continue;
             double h_max = h_max_tbl[i];
             double ra = (double)ag[2*i], rb = (double)ag[2*i + 1];
             double alpha = softplus_d(ra) + 1.0, beta = softplus_d(rb) + 1.0;
@@ -1435,8 +1475,10 @@ extern "C" __global__ void ro_actor_reg_and_tether(
             if (ab > mc_hard) pull_g += 0.004 * (ab - mc_hard);
             if (pull_g > 0.0) {
                 double mu = alpha / ab;
-                dg[2*i]     += (float)((double)grad_scale_g * pull_g * mu * sigmoid_d(ra));
-                dg[2*i + 1] += (float)((double)grad_scale_g * pull_g * (1.0 - mu) * sigmoid_d(rb));
+                double s_a = fmax(sigmoid_d(ra), 0.05);
+                double s_b = fmax(sigmoid_d(rb), 0.05);
+                dg[2*i]     += (float)((double)grad_scale_g * pull_g * (mu / s_a));
+                dg[2*i + 1] += (float)((double)grad_scale_g * pull_g * ((1.0 - mu) / s_b));
             }
             double ha = (double)ah[2*i], hb = (double)ah[2*i + 1];
             double halpha = softplus_d(ha) + 1.0, hbeta = softplus_d(hb) + 1.0;
@@ -1447,8 +1489,10 @@ extern "C" __global__ void ro_actor_reg_and_tether(
             if (hab > mc_hard) pull_h += 0.004 * (hab - mc_hard);
             if (pull_h > 0.0) {
                 double hmu = halpha / hab;
-                dh[2*i]     += (float)((double)grad_scale_h * pull_h * hmu * sigmoid_d(ha));
-                dh[2*i + 1] += (float)((double)grad_scale_h * pull_h * (1.0 - hmu) * sigmoid_d(hb));
+                double hs_a = fmax(sigmoid_d(ha), 0.05);
+                double hs_b = fmax(sigmoid_d(hb), 0.05);
+                dh[2*i]     += (float)((double)grad_scale_h * pull_h * (hmu / hs_a));
+                dh[2*i + 1] += (float)((double)grad_scale_h * pull_h * ((1.0 - hmu) / hs_b));
             }
         }
     }
@@ -1462,13 +1506,14 @@ extern "C" __global__ void ro_actor_reg_and_tether(
         }
     }
 
-    // Pure masked symmetric Shannon Bernoulli entropy bonus ONLY on legal core motor buttons
-    // [jump, boost, handbrake] (strictly respects bin_mask & has zero continuous-mean bias!):
-    if (conc_k > 0.0f) {
+    // Pure masked symmetric Shannon Bernoulli entropy floor on legal core motor buttons
+    // [jump, boost, handbrake], scaled strictly by ent_scale = clamp(ent_coef / 0.005, 0, 1):
+    if (conc_k > 0.0f && ent_scale > 0.0f) {
         const double bk_tbl[3] = { 0.0025, 0.0010, 0.0001 };
+        double es = (double)ent_scale;
         for (int j = 0; j < 3; ++j) {
             if (bin_mask[b * ACTOR_BIN + j] == 0u) continue;
-            double bk = bk_tbl[j];
+            double bk = bk_tbl[j] * es;
             double zg = (double)ag[12 + j];
             double pg = sigmoid_d(zg);
             dg[12 + j] += (float)((double)grad_scale_g * bk * zg * pg * (1.0 - pg));
@@ -2165,4 +2210,107 @@ extern "C" __global__ void ro_apply_slater_rewards(
     if (!isfinite(r)) return;
     out_rew_h[i] += r;
     out_rew_g[i] += r;
+}
+
+#define CAM_STATE_STRIDE 16
+#define SEEN_BALL_STRIDE 14
+#define SEEN_CAR_STRIDE  26
+
+// Bounded active-camera info-gain bonus (strictly stage_id <= 4 && trap_mode == 0; ZERO in S4/S5 & T4!).
+// Invoked right after ro_compute_step_rewards_wm (keeping its 40-arg signature unchanged for S0 callers).
+// Reads pre-toggle cam_state (cs[7]=swivel_yaw_rad, cs[8]=ball_cam, cs[9]=prev_look_back,
+// cs[10]=last_toggle_time, cs[11]=prev_toggle_input) and ObjectPermanenceCache obs ages
+// (seen_ball[12]=ball_age, seen_cars[s*26+23]=car_age). Strictly X-mirror invariant (KS-5).
+extern "C" __global__ void ro_apply_cam_info_bonus(
+    int n_agents,
+    const int* __restrict__ agent_car_indices,
+    int stage_id,
+    int trap_mode,
+    const float* __restrict__ arena_time,
+    const float* __restrict__ ball_pos,
+    const float* __restrict__ ball_vel,
+    const float* __restrict__ car_pos,
+    const unsigned int* __restrict__ prev_car_flags,
+    const unsigned int* __restrict__ car_flags,
+    const float* __restrict__ step_done,
+    const float* __restrict__ cont_u01,
+    const float* __restrict__ bin_taken,
+    const float* __restrict__ cam_state,
+    const float* __restrict__ seen_ball,
+    const float* __restrict__ seen_cars,
+    float* __restrict__ out_rew_h,
+    float* __restrict__ out_rew_g
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_agents || stage_id > 4 || trap_mode != 0) return;
+    if (step_done[i] > 0.5f) return;
+
+    int cidx = agent_car_indices[i];
+    unsigned int cfl = car_flags[cidx];
+    unsigned int pcfl = prev_car_flags[cidx];
+    if (((cfl | pcfl) & CF_IS_DEMOLISHED) != 0u) return;
+
+    int a = cidx / MAX_CARS;
+    int slot = cidx % MAX_CARS;
+    int prev_on_gnd = ((pcfl & CF_ON_GROUND) != 0u) ? 1 : 0;
+
+    float now = arena_time[a];
+    float bx = ball_pos[a*3 + 0], by = ball_pos[a*3 + 1], bz = ball_pos[a*3 + 2];
+    float bvx = ball_vel[a*3 + 0], bvy = ball_vel[a*3 + 1], bvz = ball_vel[a*3 + 2];
+    float cx = car_pos[cidx*3 + 0], cy = car_pos[cidx*3 + 1], cz = car_pos[cidx*3 + 2];
+    float dx = bx - cx, dy = by - cy, dz = bz - cz;
+    float ball_dist = sqrtf(dx*dx + dy*dy + dz*dz);
+
+    const float* cs = cam_state + (size_t)cidx * CAM_STATE_STRIDE;
+    float cur_swiv_yaw = cs[7];
+    int ball_cam_on = (cs[8] > 0.5f) ? 1 : 0;
+    int prev_lb = (cs[9] > 0.5f) ? 1 : 0;
+    float last_tog_t = cs[10];
+    int prev_tog = (cs[11] > 0.5f) ? 1 : 0;
+
+    float bonus = 0.0f;
+
+    // 1. Contextual ball_cam_toggle (+0.012 on cooldown-ready rising edge only)
+    if (bin_taken[i * ACTOR_BIN + 3] > 0.5f && !prev_tog
+        && (last_tog_t < 0.0f || (now - last_tog_t) >= 0.180f - 1e-5f)) {
+        int enter_car_cam = (ball_cam_on && prev_on_gnd && ball_dist < 300.0f && bz < 220.0f && cz < 80.0f) ? 1 : 0;
+        int return_ball_cam = (!ball_cam_on && ball_dist > 700.0f) ? 1 : 0;
+        if (enter_car_cam || return_ball_cam) {
+            bonus += 0.012f;
+        }
+    }
+
+    // 2. Bounded look_back / swivel info-gathering glance away from kickoff (+0.008 once)
+    float bspd2 = bvx*bvx + bvy*bvy + bvz*bvz;
+    int at_kickoff = (fabsf(bx) < 50.0f && fabsf(by) < 50.0f && bspd2 < 2500.0f) ? 1 : 0;
+    if (!at_kickoff) {
+        float swiv_cmd = clampf(2.24f * cont_u01[i * ACTOR_CONT + 5] - 1.12f, -1.0f, 1.0f);
+        int fresh_lb = (bin_taken[i * ACTOR_BIN + 4] > 0.5f && !prev_lb) ? 1 : 0;
+        int fresh_swiv = (fabsf(swiv_cmd) > 0.35f && fabsf(cur_swiv_yaw) < 0.25f) ? 1 : 0;
+        if (fresh_lb || fresh_swiv) {
+            float ball_age = seen_ball[(size_t)cidx * SEEN_BALL_STRIDE + 12];
+            int stale = (ball_age > 0.40f) ? 1 : 0;
+            if (!stale) {
+                const float* sc_base = seen_cars + (size_t)cidx * MAX_CARS * SEEN_CAR_STRIDE;
+                for (int s = 0; s < MAX_CARS; ++s) {
+                    if (s == slot) continue;
+                    int oc = a * MAX_CARS + s;
+                    if ((car_flags[oc] & CF_ACTIVE) == 0u) continue;
+                    if ((car_flags[oc] & CF_IS_DEMOLISHED) != 0u) continue;
+                    if (sc_base[s * SEEN_CAR_STRIDE + 23] > 1.20f) {
+                        stale = 1;
+                        break;
+                    }
+                }
+            }
+            if (stale) {
+                bonus += 0.008f;
+            }
+        }
+    }
+
+    if (bonus > 0.0f && isfinite(bonus)) {
+        out_rew_h[i] += bonus;
+        out_rew_g[i] += bonus;
+    }
 }

@@ -628,7 +628,16 @@ pub struct BrainOptimizer {
     pub m: CudaSlice<f32>,
     pub v: CudaSlice<f32>,
     pub nonfinite_flag: CudaSlice<u32>,
+    /// Max step counter across all parameter groups (kept in sync for display/lineage compatibility).
     pub step: u64,
+    /// Per-group `AdamW` bias-correction step counter for trunk `[0 .. actor_h.w1.offset]`.
+    pub step_trunk: u64,
+    /// Per-group `AdamW` bias-correction step counter for dual actors `[actor_h.w1.offset .. critic_proxy.w1.offset]`.
+    pub step_actor: u64,
+    /// Per-group `AdamW` bias-correction step counter for dual critics `[critic_proxy.w1.offset .. world_model.w1.offset]`.
+    pub step_critic: u64,
+    /// Per-group `AdamW` bias-correction step counter for aux heads (`world_model`, `veto_ponder`, `exit_probe`).
+    pub step_aux: u64,
     pub total_params: usize,
     pub lr: f32,
     pub beta1: f32,
@@ -649,6 +658,10 @@ impl BrainOptimizer {
             v: env.alloc_f32(total_params)?,
             nonfinite_flag: env.alloc_u32(1)?,
             step: 0,
+            step_trunk: 0,
+            step_actor: 0,
+            step_critic: 0,
+            step_aux: 0,
             total_params,
             lr,
             beta1: 0.9,
@@ -661,10 +674,35 @@ impl BrainOptimizer {
         })
     }
 
-    /// Mandatory `reset_optimizer_state()`: zeroes GPU `m` and `v` buffers and resets `step = 0`.
+    /// Snapshot all 5 `AdamW` step counters `[step, step_trunk, step_actor, step_critic, step_aux]`.
+    pub fn step_counts(&self) -> [u64; 5] {
+        [
+            self.step,
+            self.step_trunk,
+            self.step_actor,
+            self.step_critic,
+            self.step_aux,
+        ]
+    }
+
+    /// Restore all 5 `AdamW` step counters `[step, step_trunk, step_actor, step_critic, step_aux]`
+    /// (e.g. when preserving main PPO optimizer state across Dusk consolidation).
+    pub fn set_step_counts(&mut self, c: [u64; 5]) {
+        self.step = c[0];
+        self.step_trunk = c[1];
+        self.step_actor = c[2];
+        self.step_critic = c[3];
+        self.step_aux = c[4];
+    }
+
+    /// Mandatory `reset_optimizer_state()`: zeroes GPU `m` and `v` buffers and resets all step counters to `0`.
     pub fn reset_optimizer_state(&mut self, env: &CudaEnv, kernels: &KernelBank) -> Result<()> {
         kernels.zero_optimizer_state(env, &mut self.m, &mut self.v, self.total_params)?;
         self.step = 0;
+        self.step_trunk = 0;
+        self.step_actor = 0;
+        self.step_critic = 0;
+        self.step_aux = 0;
         Ok(())
     }
 
@@ -700,11 +738,30 @@ impl BrainOptimizer {
                 base_lr * self.critic_lr_scale,
             );
         }
+        let steps_aligned = self.step_trunk == self.step_actor
+            && self.step_actor == self.step_critic
+            && self.step_critic == self.step_aux;
+        if !steps_aligned {
+            return self.step_with_4group_lr(
+                env,
+                kernels,
+                ops,
+                params,
+                base_lr,
+                base_lr,
+                base_lr,
+                base_lr,
+            );
+        }
         let grad_norm = params.clip_grad_norm(env, ops, self.max_grad_norm)?;
         if !grad_norm.is_finite() {
             return Ok((grad_norm, true));
         }
-        self.step += 1;
+        self.step_trunk += 1;
+        self.step_actor += 1;
+        self.step_critic += 1;
+        self.step_aux += 1;
+        self.step = self.step_trunk;
         env.stream.memcpy_htod(&[0u32], &mut self.nonfinite_flag)?;
         let cfg = AdamWConfig {
             lr: base_lr,
@@ -730,14 +787,17 @@ impl BrainOptimizer {
         Ok((grad_norm, flag[0] != 0))
     }
 
-    /// Differential-LR fused `AdamW` step across the 3 contiguous parameter groups:
-    /// - Trunk `[0 .. actor_h.w1.offset]` at `lr_trunk` (skipped cleanly when `lr_trunk <= 0.0` -> zero weight decay!)
-    /// - Actors `[actor_h.w1.offset .. critic_proxy.w1.offset]` at `lr_actor`
-    /// - Critics/WM/Veto `[critic_proxy.w1.offset .. total_params]` at `lr_critic`
-    /// Eliminates catastrophic forgetting of pretrained `S0` Transformer features during RL while giving
-    /// actor & critic heads fast, crisp adaptation with zero extra VRAM!
+    /// Differential-LR fused `AdamW` step across the 4 contiguous parameter groups, each with its
+    /// own bias-correction step counter (incremented ONLY when `lr_g > 0.0 && e > s`):
+    /// - Group 0 (trunk): `[0 .. actor_h.w1.offset]` at `lr_trunk` (`step_trunk`)
+    /// - Group 1 (actors): `[actor_h.w1.offset .. critic_proxy.w1.offset]` at `lr_actor` (`step_actor`)
+    /// - Group 2 (critics only: `critic_proxy` + `critic_canon`): `[critic_proxy.w1.offset .. world_model.w1.offset]` at `lr_critic` (`step_critic`)
+    /// - Group 3 (aux heads: `world_model` + `veto_ponder` + `exit_probe`): `[world_model.w1.offset .. total_params]` at `lr_aux` (`step_aux`)
+    ///
+    /// Skipped groups (`lr_g <= 0.0`) receive zero weight decay, zero `m`/`v` decay, and keep their
+    /// bias-correction step counter intact.
     #[allow(clippy::too_many_arguments)]
-    pub fn step_with_split_lr(
+    pub fn step_with_4group_lr(
         &mut self,
         env: &CudaEnv,
         kernels: &KernelBank,
@@ -746,36 +806,44 @@ impl BrainOptimizer {
         lr_trunk: f32,
         lr_actor: f32,
         lr_critic: f32,
+        lr_aux: f32,
     ) -> Result<(f32, bool)> {
         let grad_norm = params.clip_grad_norm(env, ops, self.max_grad_norm)?;
         if !grad_norm.is_finite() {
             return Ok((grad_norm, true));
         }
-        self.step += 1;
         env.stream.memcpy_htod(&[0u32], &mut self.nonfinite_flag)?;
 
         let trunk_end = params.layout.actor_h.w1.offset;
         let actor_end = params.layout.critic_proxy.w1.offset;
+        let critic_end = params.layout.world_model.w1.offset;
         let total = self.total_params;
+        debug_assert_eq!(
+            params.layout.critic_canon.b2.offset + params.layout.critic_canon.b2.len,
+            critic_end
+        );
 
         let groups = [
-            (0usize, trunk_end, lr_trunk, self.weight_decay),
-            (trunk_end, actor_end, lr_actor, self.weight_decay),
-            (actor_end, total, lr_critic, self.weight_decay),
+            (0usize, trunk_end, lr_trunk, &mut self.step_trunk),
+            (trunk_end, actor_end, lr_actor, &mut self.step_actor),
+            (actor_end, critic_end, lr_critic, &mut self.step_critic),
+            (critic_end, total, lr_aux, &mut self.step_aux),
         ];
 
-        for (s, e, lr_g, wd_g) in groups {
+        for (s, e, lr_g, step_ref) in groups {
             if lr_g <= 0.0 || e <= s {
                 continue;
             }
+            *step_ref += 1;
+            let step_g = *step_ref;
             let n = e - s;
             let cfg = AdamWConfig {
                 lr: lr_g,
                 beta1: self.beta1,
                 beta2: self.beta2,
                 eps: self.eps,
-                weight_decay: wd_g,
-                step: self.step,
+                weight_decay: self.weight_decay,
+                step: step_g,
                 grad_scale: 1.0,
             };
             let mut p32 = params.w_f32.slice_mut(s..e);
@@ -795,7 +863,40 @@ impl BrainOptimizer {
                 cfg,
             )?;
         }
+        self.step = self
+            .step_trunk
+            .max(self.step_actor)
+            .max(self.step_critic)
+            .max(self.step_aux);
         let flag = env.stream.clone_dtoh(&self.nonfinite_flag)?;
         Ok((grad_norm, flag[0] != 0))
+    }
+
+    /// Differential-LR fused `AdamW` step across the 3 logical groups (delegating to
+    /// [`Self::step_with_4group_lr`] with `lr_aux = lr_critic` for backward compatibility):
+    /// - Trunk `[0 .. actor_h.w1.offset]` at `lr_trunk` (skipped cleanly when `lr_trunk <= 0.0` -> zero weight decay!)
+    /// - Actors `[actor_h.w1.offset .. critic_proxy.w1.offset]` at `lr_actor`
+    /// - Critics & aux heads `[critic_proxy.w1.offset .. total_params]` at `lr_critic`
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_split_lr(
+        &mut self,
+        env: &CudaEnv,
+        kernels: &KernelBank,
+        ops: &BrainOps,
+        params: &mut BrainParams,
+        lr_trunk: f32,
+        lr_actor: f32,
+        lr_critic: f32,
+    ) -> Result<(f32, bool)> {
+        self.step_with_4group_lr(
+            env,
+            kernels,
+            ops,
+            params,
+            lr_trunk,
+            lr_actor,
+            lr_critic,
+            lr_critic,
+        )
     }
 }
