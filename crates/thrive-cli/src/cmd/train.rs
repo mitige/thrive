@@ -66,6 +66,9 @@ pub struct GpuTrainArgs {
     pub reward_set: RewardSet,
     /// Ceiling of the adaptive KL trust-region LR multiplier (floor 0.45, or this value if lower).
     pub kl_lr_max: f32,
+    /// S2/S3 share of arenas in symmetric both-teams self-play (rest: 50% historical snapshots,
+    /// 23.3% PFSP boss 1, 26.7% PFSP boss 2 — the original 70/15/7/8 proportions at 0.70).
+    pub sp_frac: f32,
 }
 
 /// Typed `gpu-train` hyperparameter file, loaded with `--config <file.json>`.
@@ -104,6 +107,7 @@ pub struct GpuTrainConfig {
     pub seed: Option<u64>,
     pub reward_set: Option<RewardSet>,
     pub kl_lr_max: Option<f32>,
+    pub sp_frac: Option<f32>,
 }
 
 impl GpuTrainConfig {
@@ -139,7 +143,7 @@ impl GpuTrainConfig {
             ordinal, iterations, n_arenas, rollout_steps, ppo_epochs, minibatch_size, lr,
             ent_coef, caps_t_coef, bc_prior_start, ks_teacher_start, critic_warmup_iters, k_rollout, k_train,
             es_every, es_perturb, dusk_every, eval_every, eval_games, eval_secs,
-            train_exploiters, pbt_pop, seed, reward_set, kl_lr_max,
+            train_exploiters, pbt_pop, seed, reward_set, kl_lr_max, sp_frac,
         );
         applied
     }
@@ -168,6 +172,17 @@ fn pareto_dominates(a: &PbtMind, b: &PbtMind) -> bool {
         || a.human_score > b.human_score
         || a.sovereign_ccs > b.sovereign_ccs;
     ge && gt
+}
+
+/// S2/S3 arena boundaries `[0, sp) self-play, [sp, hist) historical, [hist, boss) boss 1, [boss, n) boss 2`.
+fn sp_mix_bounds(n_arenas: usize, sp_frac: f32) -> (usize, usize, usize) {
+    // Work in integer per-mille so the default 0.70 reproduces `n*70/100` etc. exactly.
+    let sp_pm = (f64::from(sp_frac.clamp(0.0, 0.95)) * 1000.0).round() as usize; // per-mille
+    let rest = 1000 - sp_pm;
+    let sp_end = n_arenas * sp_pm / 1000;
+    let hist_end = (n_arenas * (sp_pm * 2 + rest) / 2000).max(sp_end);
+    let boss_end = (n_arenas * (sp_pm * 30 + rest * 22) / 30000).clamp(hist_end, n_arenas);
+    (sp_end, hist_end, boss_end)
 }
 
 fn parse_stage_enum(tag: &str) -> Stage {
@@ -361,7 +376,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
     let sp_both_arenas = if args.train_exploiters || matches!(stage, Stage::Adolescence | Stage::Adulthood) {
         0usize
     } else if matches!(stage, Stage::SchoolAge) {
-        (args.n_arenas * 70) / 100
+        sp_mix_bounds(args.n_arenas, args.sp_frac).0
     } else {
         (args.n_arenas * 45) / 100
     };
@@ -495,11 +510,11 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             )
         } else if matches!(stage, Stage::SchoolAge) {
             let _ = (sup_wr_live, pluto_wr_live, kairo_wr_live);
-            (
-                (args.n_arenas * 70) / 100,
-                (args.n_arenas * 85) / 100,
-                (args.n_arenas * 92) / 100,
-            )
+            // floor(n * frac) == the original integer division (n*70/100, n*85/100, n*92/100) at the
+            // default sp_frac 0.70 (checked for every n in 1..=4096 in `sp_frac_default_matches_old_split`).
+            let (sp_end, hist_end, boss_end) = sp_mix_bounds(args.n_arenas, args.sp_frac);
+            debug_assert_eq!(sp_end, sp_both_arenas);
+            (sp_end, hist_end, boss_end)
         } else {
             // S4/S5+ League: 35% LiveSelfPlay / 20% Historical / 25% PFSP Bosses / 20% Dedicated Exploiters!
             (
@@ -1517,6 +1532,7 @@ mod tests {
             seed: 0x517A_2026,
             reward_set: thrive_evo::RewardSet::Legacy,
             kl_lr_max: 2.5,
+            sp_frac: 0.70,
         }
     }
 
@@ -1535,6 +1551,19 @@ mod tests {
         assert_eq!(args.uniform_team_size, Some(2));
         assert!(args.train_exploiters);
         assert_eq!(args.iterations, 40, "keys absent from the file keep their default");
+    }
+
+    #[test]
+    fn sp_frac_default_matches_old_split() {
+        for n in 1..=4096usize {
+            assert_eq!(
+                super::sp_mix_bounds(n, 0.70),
+                (n * 70 / 100, n * 85 / 100, n * 92 / 100),
+                "n={n}"
+            );
+        }
+        let (a, b, c) = super::sp_mix_bounds(384, 0.40);
+        assert!(a < b && b <= c && c <= 384);
     }
 
     #[test]

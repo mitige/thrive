@@ -186,6 +186,9 @@ enum Command {
         /// Ceiling of the adaptive KL trust-region LR multiplier (previously hard-coded 2.5).
         #[arg(long, default_value_t = 2.5)]
         kl_lr_max: f32,
+        /// S2/S3 share of arenas in symmetric both-teams self-play (default 0.70 = previous fixed mix).
+        #[arg(long, default_value_t = 0.70)]
+        sp_frac: f32,
         /// JSON hyperparameter file; CLI flags override it
         #[arg(long)]
         config: Option<PathBuf>,
@@ -395,6 +398,7 @@ fn main() -> Result<()> {
             seed,
             reward_set,
             kl_lr_max,
+            sp_frac,
             config,
         } => {
             let reward_set = thrive_evo::RewardSet::parse(&reward_set).ok_or_else(|| {
@@ -430,6 +434,7 @@ fn main() -> Result<()> {
                 seed,
                 reward_set,
                 kl_lr_max,
+                sp_frac,
             };
             if let Some(path) = config {
                 let sub = matches
