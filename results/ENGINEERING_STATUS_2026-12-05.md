@@ -353,3 +353,19 @@ Four S3 iterations per cell from the same `anchor_s3_v8_i0060` weights, scratch 
 
 ### Training state
 v10 was paused for validation after iteration 180 because successive in-run evaluations had regressed (hist-S3 50.0% at i40 → 31.2% at i80 → 37.5% at i120 → 34.4% at i160; still 0–3% vs pluto). The last completed rolling checkpoint was preserved as `checkpoints/anchor_s3_v10_i0160.thrv` (101.23M ev at i160, file SHA-256 `5038627b9381e604167aa2ee9be5e4ef1b2dee7790a8346422f8f843de9b9ae6`). Iterations 161–180 were not checkpointed and are not promoted. `anchor_s3_v8_i0060.thrv` remains the measured healthy reference. No claim of pro-level or unbeatable play is supported.
+
+## Session "lead" — goal round 13: rejected QKV/SwiGLU variants + memory-safe resume
+
+### BF16 run v11: early throughput and KS-2 stop
+The first BF16 run resumed `anchor_s3_v8_i0060` and recorded update times 30.4/29.2 s at iterations 2/4, with 6153/6140 MiB reported process VRAM and no KS event in those iterations. It then terminated before iteration 6: `KS-2 VRAM_HARD_CAP tripped: 11374.5 MiB used > 10752.0 MiB cap`. KS-2 measures total system VRAM, not only the learner. No new rolling checkpoint had been written, so the healthy anchor is unchanged. The captured process list after exit does not identify which transient allocation caused the total-cap crossing; do not attribute it to a BF16 leak without evidence.
+
+### Grouped QKV experiment — rejected, fully reverted
+Motivation: `Wq/Wk/Wv` are contiguous in `BrainLayout`, so three projection, input-gradient and weight-gradient GEMMs can be grouped. The first implementation used pack/unpack layout kernels and was **0.947×** at the isolated QKV path (0.665 → 0.703 ms/block). Eight-wide vector adapters brought it only to parity (0.999×). Removing layout copies with packed-QKV FlashAttention gave bit-identical attention forward/backward and a **1.266× isolated QKV-path gain** (0.647 → 0.511 ms/block). TrainScratch gradient cosine remained 0.999975 and all affected tests passed.
+
+Full-model interleaved baseline/new medians at `mb=384,K=2`, however, were **52.95 → 54.04 ms (0.980×)**; median-of-minima was also slightly slower (49.58 → 49.73 ms). The extra packed-buffer traffic and strided LoRA/attention addressing erased the isolated gain. The entire experiment was reverted, not committed.
+
+### Vectorized BF16 SwiGLU — rejected, fully reverted
+Eight-wide and then four-wide BF16 vectorization passed CPU-reference tests including tails (`n=1,7,8,9,17,1029`) and retained TrainScratch gradient cosine 0.999979. It did not improve full-model speed: baseline/new fused medians **58.63 → 59.60 ms (0.984×)**. Fewer threads reduced latency hiding for the sigmoid-heavy kernel more than wider loads helped. Restored the scalar BF16 kernel and reran a clean release CLI build. No code from either rejected experiment remains in `main`.
+
+### Memory-safe resume v12
+Relaunched the proven BF16 learner from `anchor_s3_v8_i0060` with `n_arenas=384`, `minibatch=256`, `es_perturb=8` (was 512/384/16), leaving more total-VRAM headroom for KS-2. Other optimization, human-envelope and PPO settings are unchanged. Log: `/tmp/thrive-bench/s3_long_v12_bf16_margin.log`. This config change preserves crash resistance, not identical per-iteration sample budgeting; compare learning by events and held-out matches, not raw iteration count.
