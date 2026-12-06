@@ -203,10 +203,12 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     float* __restrict__ out_wm_target,       // [n_agents * 20]
     unsigned int* __restrict__ out_beh_cls,  // [n_agents]
     float* __restrict__ z_state,             // [n_agents * 256] (zeroed on done/reset)
-    float* __restrict__ homeo_drives_all,    // [n_arenas * 6 * 6] (updated antecedent drives)
-    int slater_exact                         // 1: exact stateful Slater classes (ro_slater_step +
+    float* __restrict__ homeo_drives_all,    // [n_arenas * 6 * 6] (owned by vm_vision_and_canonical_obs)
+    int slater_exact,                        // 1: exact stateful Slater classes (ro_slater_step +
                                              //    ro_apply_slater_rewards) replace the stateless
                                              //    Slater-inspired approximations below
+    const float* __restrict__ pad_respawn_at,// [n_arenas * 34] (for S3 off-ball active big-orb routing)
+    const float* __restrict__ arena_time     // [n_arenas]
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_agents) return;
@@ -262,10 +264,10 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     int on_gnd = ((cfl & CF_ON_GROUND) != 0u) ? 1 : 0;
     int is_demo = ((cfl & CF_IS_DEMOLISHED) != 0u) ? 1 : 0;
 
-    // Homeostatic 6-drive deviations (strictly antecedent physical state, stored for mirror & obs)
-    float* dr = homeo_drives_all + cidx * 6;
-    float d_boost = clampf((35.0f - cboost) / 65.0f, -1.0f, 1.0f);
-    float d_tempo = clampf((900.0f - cspd) / 1400.0f, -1.0f, 1.0f);
+    // Homeostatic 6-drive deviations are owned exclusively by `vm_vision_and_canonical_obs`
+    // (computed strictly from pre-step perceived Profile::elite() ego + seen_ball, zero raw FOV leak
+    // and zero Blue-vs-Orange / train-vs-eval mismatch!). Keep parameter unused for ABI stability.
+    (void)homeo_drives_all;
     float sign = is_orange ? -1.0f : 1.0f;
     float ball_d = sqrtf((cbx-cpx)*(cbx-cpx) + (cby-cpy)*(cby-cpy) + (cbz-cpz)*(cbz-cpz));
 
@@ -471,16 +473,61 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     canon_r -= 0.005f;
                 }
 
-                // 6. RLGym-standard concave pad-pickup-ONLY credit keyed strictly on real pad pickups
-                //    (`!prev_demo && boost_gain > 0.5f`, zero demo-respawn credit, zero burn penalty,
-                //    zero reward at full 100 boost; 0.85 = 8.5% of +-10 goal for 0->100 orb, +0.29 for
-                //    0->12 small pad). Strictly 0.0 in S4/S5 & ALL T4 trap audits!
+                // 6. Balanced concave + linear pad-pickup-ONLY credit keyed strictly on real pad
+                //    pickups (`!prev_demo && boost_gain > 0.5f`, zero demo-respawn credit, zero burn
+                //    penalty, zero reward at full 100 boost). Pure sqrt over-weighted small pads 2.9x
+                //    per boost unit (`0.6B/9.7S` per min vs SSL bosses' `2.3-5.0B/8.2S`!). Hybrid
+                //    0.55*d_sqrt + 0.55*(gain/100) gives: 0->12 small = +0.257, 12->100 big = +0.843
+                //    (3.3x small), 33->100 kickoff corner big = +0.603, 0->100 big = +1.10.
+                //    Strictly 0.0 in S4/S5 & ALL T4 trap audits!
                 if (!prev_demo && boost_gain > 0.5f) {
                     float post_b = clampf(cboost, 0.0f, 100.0f);
                     float pre_pad = clampf(post_b - boost_gain, 0.0f, 100.0f);
                     float d_bpot = sqrtf(post_b / 100.0f) - sqrtf(pre_pad / 100.0f);
-                    if (d_bpot > 0.0f) {
-                        canon_r += 0.85f * d_bpot;
+                    float lin_gain = clampf(boost_gain / 100.0f, 0.0f, 1.0f);
+                    if (d_bpot > 0.0f || lin_gain > 0.0f) {
+                        canon_r += 0.55f * fmaxf(d_bpot, 0.0f) + 0.55f * lin_gain;
+                    }
+                }
+
+                // 7. Exact KS-5 symmetric off-ball low-boost active big-orb routing bridge (breaks the
+                //    0.6B/m vs SSL bosses' 2.3-5.0B/m exploration deadlock without touching 1st-man
+                //    ball challenges or inducing full-boost pad-orbiting!). Targets only currently
+                //    ACTIVE big 100-orbs on the defensive side of the ball (`pad_y*sign <= cby*sign + 900`),
+                //    taking max(v_pad) across exact distance ties (e.g. equidistant left/right corner
+                //    orbs on straight-back kickoff). Strictly 0.0 in S4/S5 & ALL T4 trap audits!
+                int offball_need_orb = (on_gnd && !prev_demo) && (
+                    (has_teammate && !is_first_man && cboost < 42.0f && ball_d > 1050.0f) ||
+                    (!has_teammate && cboost < 22.0f && ball_d > 1800.0f && (cby * sign) > (cpy * sign))
+                );
+                if (offball_need_orb) {
+                    const int big_idx[6] = { 3, 4, 15, 18, 29, 30 };
+                    const float big_x[6] = { -3072.0f, 3072.0f, -3584.0f, 3584.0f, -3072.0f, 3072.0f };
+                    const float big_y[6] = { -4096.0f, -4096.0f, 0.0f, 0.0f, 4096.0f, 4096.0f };
+                    float now_t = arena_time[a];
+                    float best_d = 3900.0f;
+                    for (int k = 0; k < 6; ++k) {
+                        if (pad_respawn_at[a * 34 + big_idx[k]] > now_t) continue;
+                        if (big_y[k] * sign > cby * sign + 900.0f) continue;
+                        float dx = big_x[k] - cpx, dy = big_y[k] - cpy;
+                        float d = sqrtf(dx * dx + dy * dy);
+                        if (d > 210.0f && d < best_d) best_d = d;
+                    }
+                    if (best_d < 3899.0f) {
+                        float best_v = 0.0f;
+                        for (int k = 0; k < 6; ++k) {
+                            if (pad_respawn_at[a * 34 + big_idx[k]] > now_t) continue;
+                            if (big_y[k] * sign > cby * sign + 900.0f) continue;
+                            float dx = big_x[k] - cpx, dy = big_y[k] - cpy;
+                            float d = sqrtf(dx * dx + dy * dy);
+                            if (d > 210.0f && d <= best_d + 25.0f) {
+                                float vp = (dx * cvx + dy * cvy) / (d * 2300.0f);
+                                if (vp > best_v) best_v = vp;
+                            }
+                        }
+                        float cap_b = has_teammate ? 42.0f : 22.0f;
+                        float hunger = 0.25f + 0.75f * clampf((cap_b - cboost) / cap_b, 0.0f, 1.0f);
+                        canon_r += 0.020f * hunger * clampf(best_v, 0.0f, 1.0f);
                     }
                 }
             }
@@ -491,11 +538,6 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
         if (demo_inf > 0.5f) canon_r += slater_w * 0.35f;
         if (ce[CE_WAS_DEMOED] > 0.5f) canon_r -= slater_w * 0.35f;
     }
-    float d_space = clampf((ball_d - 1600.0f) / 3000.0f, -1.0f, 1.0f);
-    float d_def = clampf((-(cby * sign) - 1800.0f) / 3200.0f, -1.0f, 1.0f);
-    float d_air = on_gnd ? -0.2f : clampf(cpz / 800.0f, 0.0f, 1.0f);
-    float d_demo = (ce[CE_WAS_DEMOED] > 0.5f) ? 1.0f : 0.0f;
-    dr[0] = d_boost; dr[1] = d_tempo; dr[2] = d_space; dr[3] = d_def; dr[4] = d_air; dr[5] = d_demo;
 
     // Penalize stalling & camera flicker spam (skipped cleanly on reset steps & demolished cars).
     // Low saccade cost (Sovereign 0.004/0.003, Habit 0.006/0.005) prevents strobing while allowing

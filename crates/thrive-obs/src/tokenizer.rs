@@ -285,6 +285,42 @@ struct CanonPadRecord {
     obs_age_secs: f32,
 }
 
+/// Compute the 6 canonical antecedent homeostatic drive deviations strictly from `ego` HUD state
+/// and perceived (110° FOV + SCAN + object-permanence filtered) ball position — zero occluded
+/// raw-ball leakage, exact post-inversion X-mirror invariance (`KS-5`), and 1:1 parity with GPU
+/// `vm_vision_and_canonical_obs` (`auto_drives = 1`).
+#[must_use]
+pub fn perceived_homeostatic_drives(
+    world: &EventSimWorld,
+    ego_car_id: u32,
+    perceived: Option<&PerceivedWorldView>,
+) -> [f32; 6] {
+    let Some(ego_live) = world
+        .cars
+        .iter()
+        .find(|c| c.id == ego_car_id)
+        .or_else(|| world.cars.first())
+    else {
+        return [0.0; 6];
+    };
+    let raw_ball_pos = perceived.map(|pv| pv.ball.pos).unwrap_or(world.ball.pos);
+    let raw_ego_pos = perceived.map(|pv| pv.ego_glided_pos).unwrap_or(ego_live.pos);
+    let sign = if ego_live.team == Team::Orange { -1.0_f32 } else { 1.0_f32 };
+    let ball_d = (raw_ball_pos - raw_ego_pos).length();
+    [
+        canonical_zero(((35.0 - ego_live.boost) / 65.0).clamp(-1.0, 1.0)),
+        canonical_zero(((900.0 - ego_live.vel.length()) / 1400.0).clamp(-1.0, 1.0)),
+        canonical_zero(((ball_d - 1600.0) / 3000.0).clamp(-1.0, 1.0)),
+        canonical_zero(((-(raw_ball_pos.y * sign) - 1800.0) / 3200.0).clamp(-1.0, 1.0)),
+        canonical_zero(if ego_live.on_ground {
+            -0.2
+        } else {
+            (raw_ego_pos.z / 800.0).clamp(0.0, 1.0)
+        }),
+        if ego_live.is_demolished { 1.0 } else { 0.0 },
+    ]
+}
+
 /// Build the complete 28-entity (32-padded) canonical observation tensor (`Spec 02 §2`)
 /// using exact **Post-Inversion X-Mirror Canonicalization**.
 ///

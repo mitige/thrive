@@ -78,6 +78,7 @@ impl GpuVisionMotorBatch {
         let n_agents_i = n_agents as i32;
         let elite_i = if self.use_elite { 1i32 } else { 0i32 };
         let read_only_i = 0i32;
+        let auto_drives_i = if self.auto_perceived_drives { 1i32 } else { 0i32 };
         let cfg = LaunchConfig {
             grid_dim: (n_agents.div_ceil(64) as u32, 1, 1),
             block_dim: (64, 1, 1),
@@ -91,6 +92,7 @@ impl GpuVisionMotorBatch {
                 .arg(agent_car_indices)
                 .arg(&elite_i)
                 .arg(&read_only_i)
+                .arg(&auto_drives_i)
                 .arg(&dt_event_secs)
                 .arg(&event_bucket)
                 .arg(&arenas.arena_team_sizes)
@@ -124,7 +126,7 @@ impl GpuVisionMotorBatch {
                 .arg(&mut self.seen_pads)
                 .arg(&mut self.vis_telemetry)
                 .arg(&self.motor_meta)
-                .arg(&self.homeostatic_drives)
+                .arg(&mut self.homeostatic_drives)
                 .arg(&self.ccs_summary)
                 .arg(&self.working_memory)
                 .arg(&mut self.agent_rng)
@@ -157,6 +159,7 @@ impl GpuVisionMotorBatch {
         let n_agents_i = n_agents as i32;
         let elite_i = if self.use_elite { 1i32 } else { 0i32 };
         let read_only_i = 1i32;
+        let auto_drives_i = if self.auto_perceived_drives { 1i32 } else { 0i32 };
         let cfg = LaunchConfig {
             grid_dim: (n_agents.div_ceil(64) as u32, 1, 1),
             block_dim: (64, 1, 1),
@@ -170,6 +173,7 @@ impl GpuVisionMotorBatch {
                 .arg(agent_car_indices)
                 .arg(&elite_i)
                 .arg(&read_only_i)
+                .arg(&auto_drives_i)
                 .arg(&dt_event_secs)
                 .arg(&event_bucket)
                 .arg(&arenas.arena_team_sizes)

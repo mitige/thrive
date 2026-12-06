@@ -133,7 +133,7 @@ pub fn run_eval_vs_cmd(
             seed,
         )?;
         println!(
-            "  vs {:<20}: {:>5.1}% ({}W-{}D-{}L, goals {}:{}, 95%CI [{:.1}%,{:.1}%]) | jmp={:.1}% bst={:.1}%(bavg={:.0},avl={:.0}%,opp={:.0}/{:.0}%) hb={:.1}% |str|={:.2} |pit|={:.2} car_cam={:.1}% tog={:.1}/m | {:.1}s",
+            "  vs {:<20}: {:>5.1}% ({}W-{}D-{}L, goals {}:{}, 95%CI [{:.1}%,{:.1}%]) | jmp={:.1}% bst={:.1}%(bavg={:.0},avl={:.0}%,bg={:.1}/s[{:.1}B/{:.1}S],opp={:.0}/{:.0}%,{:.1}/s[{:.1}B/{:.1}S]) hb={:.1}% |str|={:.2} |pit|={:.2} car_cam={:.1}% tog={:.1}/m | {:.1}s",
             opp_id,
             rep.win_rate * 100.0,
             rep.wins,
@@ -147,8 +147,14 @@ pub fn run_eval_vs_cmd(
             rep.kinematics.boost_rate * 100.0,
             rep.kinematics.mean_boost,
             rep.kinematics.boost_when_avail_rate * 100.0,
+            rep.kinematics.boost_gained_per_sec,
+            rep.kinematics.big_pads_per_min,
+            rep.kinematics.small_pads_per_min,
             rep.kinematics.opp_mean_boost,
             rep.kinematics.opp_boost_rate * 100.0,
+            rep.kinematics.opp_boost_gained_per_sec,
+            rep.kinematics.opp_big_pads_per_min,
+            rep.kinematics.opp_small_pads_per_min,
             rep.kinematics.handbrake_rate * 100.0,
             rep.kinematics.mean_abs_steer,
             rep.kinematics.mean_abs_pitch,

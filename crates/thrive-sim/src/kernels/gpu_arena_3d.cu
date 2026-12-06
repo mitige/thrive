@@ -683,13 +683,13 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
     int scenario = 0;
     if (use_curriculum) {
         float u = sm64_f32(rng);
-        if (u < 0.35f) scenario = 0;      // Kickoff (35%: keeps kickoffs razor sharp!)
-        else if (u < 0.50f) scenario = 6; // Fast-break / shot-on-goal finish (15%: 4x higher goal-scoring SNR!)
-        else if (u < 0.62f) scenario = 1; // Aerial / redirect (12%)
-        else if (u < 0.74f) scenario = 2; // Wall / Backboard double-tap (12%)
-        else if (u < 0.84f) scenario = 4; // Low-boost save / shadow defense (10%)
-        else if (u < 0.92f) scenario = 5; // 2v2 Infield pass / ground dribble / flick (8%)
-        else scenario = 3;                // Ceiling / Flip-reset setup (8%)
+        if (u < 0.42f) scenario = 0;      // Kickoff (42%: sharp kickoffs + 2nd-man corner-orb reps!)
+        else if (u < 0.55f) scenario = 6; // Fast-break / shot-on-goal finish (13%)
+        else if (u < 0.66f) scenario = 1; // Aerial / redirect (11%)
+        else if (u < 0.77f) scenario = 2; // Wall / Backboard double-tap (11%)
+        else if (u < 0.86f) scenario = 4; // Low-boost save / shadow defense (9%)
+        else if (u < 0.93f) scenario = 5; // 2v2 Infield pass / ground dribble / flick (7%)
+        else scenario = 3;                // Ceiling / Flip-reset setup (7%)
     }
 
     if (scenario == 0) {
@@ -799,7 +799,7 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
         M3 crot = m3_from_yaw(0.0f);
         int custom_surf = 0;
         V3 csurf_n = v3(0.0f, 0.0f, 1.0f);
-        float cboost = 25.0f + sm64_f32(rng) * 75.0f;
+        float cboost = 10.0f + sm64_f32(rng) * 60.0f;
         V3 cv = v3(0,0,0);
 
         if (scenario == 1 && is_att && local_s == 0 && sm64_f32(rng) < 0.60f) {

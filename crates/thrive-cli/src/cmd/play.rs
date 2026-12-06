@@ -21,7 +21,7 @@ use thrive_interop::{
 use thrive_kernels::KernelBank;
 use thrive_math::SplitMix64;
 use thrive_motor::{MotorController, TimingMode};
-use thrive_obs::{ObsContext, build_canonical_observation};
+use thrive_obs::{ObsContext, build_canonical_observation, perceived_homeostatic_drives};
 use thrive_sim::EventSimWorld;
 use thrive_vision::{ActiveVisionInput, VisionSystem};
 
@@ -88,6 +88,7 @@ pub fn run_play_cmd(
             ctx.dt_event_secs = dt as f32;
             ctx.prev_motor_spline = motor.prev_motor_spline_features();
             ctx.camera_triplet = pv.camera_triplet;
+            ctx.homeostatic_drives = perceived_homeostatic_drives(&world, ego_id, Some(&pv));
             let obs = build_canonical_observation(&world, ego_id, Some(&pv), &ctx);
             let batch = BrainInputBatch::from_observations(&env, &[obs.clone()], &z_state, &[dt as f32])?;
             brain.forward_infer_merged(&env, &kernels, &merged, &batch, k_passes, false, &mut scratch)?;

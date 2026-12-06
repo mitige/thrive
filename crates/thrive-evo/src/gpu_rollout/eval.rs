@@ -55,6 +55,24 @@ pub struct GpuKinematicSummary {
     /// Exact all-active-orange-opponent executed boost button rate (`[0, 1]`).
     #[serde(default)]
     pub opp_boost_rate: f32,
+    /// Exact all-active-blue-cars boost gained from real pads per car-second (`CE_BOOST_GAINED`).
+    #[serde(default)]
+    pub boost_gained_per_sec: f32,
+    /// Exact all-active-blue-cars big-orb pickups (`gain > 12.5`) per car-minute.
+    #[serde(default)]
+    pub big_pads_per_min: f32,
+    /// Exact all-active-blue-cars small-pad pickups (`0.5 < gain <= 12.5`) per car-minute.
+    #[serde(default)]
+    pub small_pads_per_min: f32,
+    /// Exact all-active-orange-opponent boost gained from real pads per car-second.
+    #[serde(default)]
+    pub opp_boost_gained_per_sec: f32,
+    /// Exact all-active-orange-opponent big-orb pickups (`gain > 12.5`) per car-minute.
+    #[serde(default)]
+    pub opp_big_pads_per_min: f32,
+    /// Exact all-active-orange-opponent small-pad pickups (`0.5 < gain <= 12.5`) per car-minute.
+    #[serde(default)]
+    pub opp_small_pads_per_min: f32,
     /// Subsampled per-step raw controls `[throttle, steer, pitch, yaw, roll, jump, boost, hb]`
     /// sampled uniformly across all active Blue cars & arenas over the match.
     pub control_trace: Vec<[f32; 8]>,
@@ -97,6 +115,7 @@ fn mirror_vm_antithetic_pairs(vm: &mut GpuVisionMotorBatch, m_pert: usize) -> Re
     mirror_antithetic_slice!(stream, vm.motor_osc, m_pert);
     mirror_antithetic_slice!(stream, vm.motor_btns, m_pert);
     mirror_antithetic_slice!(stream, vm.motor_meta, m_pert);
+    mirror_antithetic_slice!(stream, vm.homeostatic_drives, m_pert);
     mirror_antithetic_slice!(stream, vm.agent_rng, m_pert);
     Ok(())
 }
@@ -123,6 +142,15 @@ struct KinAccum {
     opp_boost_sum: f64,
     opp_bst_cnt: u64,
     opp_seen: u64,
+    ev_len: usize,
+    boost_gain_sum: f64,
+    big_pad_cnt: u64,
+    small_pad_cnt: u64,
+    ev_seen: u64,
+    opp_boost_gain_sum: f64,
+    opp_big_pad_cnt: u64,
+    opp_small_pad_cnt: u64,
+    opp_ev_seen: u64,
     jmp_cnt: u64,
     bst_cnt: u64,
     hb_cnt: u64,
@@ -168,6 +196,15 @@ impl KinAccum {
             opp_boost_sum: 0.0,
             opp_bst_cnt: 0,
             opp_seen: 0,
+            ev_len: n_games * MAX_CARS_PER_ARENA * 8,
+            boost_gain_sum: 0.0,
+            big_pad_cnt: 0,
+            small_pad_cnt: 0,
+            ev_seen: 0,
+            opp_boost_gain_sum: 0.0,
+            opp_big_pad_cnt: 0,
+            opp_small_pad_cnt: 0,
+            opp_ev_seen: 0,
             jmp_cnt: 0,
             bst_cnt: 0,
             hb_cnt: 0,
@@ -239,6 +276,48 @@ impl KinAccum {
                     self.opp_bst_cnt += 1;
                 }
                 self.opp_seen += 1;
+            }
+        }
+    }
+
+    fn ingest_events_batch(&mut self, ev_h: &[f32], done_h: &[u32], slots: usize) {
+        const CE_BOOST_GAINED: usize = 3;
+        for s in 0..slots {
+            let e_base = s * self.ev_len;
+            let d_base = s * self.n_games;
+            for &cidx_i in &self.blue_cars {
+                let cidx = cidx_i as usize;
+                let a = cidx / MAX_CARS_PER_ARENA;
+                if done_h[d_base + a] != 0 {
+                    continue;
+                }
+                let gain = ev_h[e_base + cidx * 8 + CE_BOOST_GAINED];
+                if gain > 0.5 {
+                    self.boost_gain_sum += gain as f64;
+                    if gain > 12.5 {
+                        self.big_pad_cnt += 1;
+                    } else {
+                        self.small_pad_cnt += 1;
+                    }
+                }
+                self.ev_seen += 1;
+            }
+            for &cidx_i in &self.orange_cars {
+                let cidx = cidx_i as usize;
+                let a = cidx / MAX_CARS_PER_ARENA;
+                if done_h[d_base + a] != 0 {
+                    continue;
+                }
+                let gain = ev_h[e_base + cidx * 8 + CE_BOOST_GAINED];
+                if gain > 0.5 {
+                    self.opp_boost_gain_sum += gain as f64;
+                    if gain > 12.5 {
+                        self.opp_big_pad_cnt += 1;
+                    } else {
+                        self.opp_small_pad_cnt += 1;
+                    }
+                }
+                self.opp_ev_seen += 1;
             }
         }
     }
@@ -381,12 +460,17 @@ pub fn gpu_eval_brain_vs_opponent(
     let mut total_agent_events = 0u64;
     let ctrl_len = n_games * MAX_CARS_PER_ARENA * 8;
     let scal_len = n_games * MAX_CARS_PER_ARENA * 16;
+    let ev_len = n_games * MAX_CARS_PER_ARENA * 8;
     let stage_cap = (4 * 1024 * 1024 / ((ctrl_len + scal_len).max(1) * 4)).clamp(1, 30);
+    let ev_stage_cap = stage_cap * 2;
     let mut kin_stage = if record_kinematics {
         Some((
             env.alloc_f32(stage_cap * ctrl_len)?,
             env.alloc_f32(stage_cap * scal_len)?,
             env.alloc_u32(stage_cap * n_games)?,
+            0usize,
+            env.alloc_f32(ev_stage_cap * ev_len)?,
+            env.alloc_u32(ev_stage_cap * n_games)?,
             0usize,
             KinAccum::new(
                 blue_cars_h.clone(),
@@ -533,32 +617,51 @@ pub fn gpu_eval_brain_vs_opponent(
             vo.flush_post_step_resets(&arenas)?;
         }
 
-        // Batched GPU-staged all-active-Blue-cars kinematic telemetry (zero per-step host sync!)
-        if let Some((ctrl_stage, scal_stage, done_stage, slot, acc)) = kin_stage.as_mut()
-            && step % 2 == 0
+        // Batched GPU-staged all-active-cars kinematics + exact every-step boost-pad pickup telemetry
+        if let Some((ctrl_stage, scal_stage, done_stage, slot, ev_stage, ev_done_stage, ev_slot, acc)) =
+            kin_stage.as_mut()
         {
-            let c_off = (*slot) * ctrl_len;
-            let s_off = (*slot) * scal_len;
-            let d_off = (*slot) * n_games;
+            let e_off = (*ev_slot) * ev_len;
+            let ed_off = (*ev_slot) * n_games;
             env.stream.memcpy_dtod(
-                &arenas.car_controls,
-                &mut ctrl_stage.slice_mut(c_off..c_off + ctrl_len),
-            )?;
-            env.stream.memcpy_dtod(
-                &arenas.car_scalars,
-                &mut scal_stage.slice_mut(s_off..s_off + scal_len),
+                &arenas.car_events,
+                &mut ev_stage.slice_mut(e_off..e_off + ev_len),
             )?;
             env.stream.memcpy_dtod(
                 &arenas.match_done,
-                &mut done_stage.slice_mut(d_off..d_off + n_games),
+                &mut ev_done_stage.slice_mut(ed_off..ed_off + n_games),
             )?;
-            *slot += 1;
-            if *slot == stage_cap {
-                let ctrl_h = env.stream.clone_dtoh(&ctrl_stage.slice(0..(*slot) * ctrl_len))?;
-                let scal_h = env.stream.clone_dtoh(&scal_stage.slice(0..(*slot) * scal_len))?;
-                let done_h = env.stream.clone_dtoh(&done_stage.slice(0..(*slot) * n_games))?;
-                acc.ingest_batch(&ctrl_h, &scal_h, &done_h, *slot);
-                *slot = 0;
+            *ev_slot += 1;
+            if *ev_slot == ev_stage_cap {
+                let ev_h = env.stream.clone_dtoh(&ev_stage.slice(0..(*ev_slot) * ev_len))?;
+                let ed_h = env.stream.clone_dtoh(&ev_done_stage.slice(0..(*ev_slot) * n_games))?;
+                acc.ingest_events_batch(&ev_h, &ed_h, *ev_slot);
+                *ev_slot = 0;
+            }
+            if step % 2 == 0 {
+                let c_off = (*slot) * ctrl_len;
+                let s_off = (*slot) * scal_len;
+                let d_off = (*slot) * n_games;
+                env.stream.memcpy_dtod(
+                    &arenas.car_controls,
+                    &mut ctrl_stage.slice_mut(c_off..c_off + ctrl_len),
+                )?;
+                env.stream.memcpy_dtod(
+                    &arenas.car_scalars,
+                    &mut scal_stage.slice_mut(s_off..s_off + scal_len),
+                )?;
+                env.stream.memcpy_dtod(
+                    &arenas.match_done,
+                    &mut done_stage.slice_mut(d_off..d_off + n_games),
+                )?;
+                *slot += 1;
+                if *slot == stage_cap {
+                    let ctrl_h = env.stream.clone_dtoh(&ctrl_stage.slice(0..(*slot) * ctrl_len))?;
+                    let scal_h = env.stream.clone_dtoh(&scal_stage.slice(0..(*slot) * scal_len))?;
+                    let done_h = env.stream.clone_dtoh(&done_stage.slice(0..(*slot) * n_games))?;
+                    acc.ingest_batch(&ctrl_h, &scal_h, &done_h, *slot);
+                    *slot = 0;
+                }
             }
         }
 
@@ -567,14 +670,22 @@ pub fn gpu_eval_brain_vs_opponent(
         }
     }
 
-    if let Some((ctrl_stage, scal_stage, done_stage, slot, acc)) = kin_stage.as_mut()
-        && *slot > 0
+    if let Some((ctrl_stage, scal_stage, done_stage, slot, ev_stage, ev_done_stage, ev_slot, acc)) =
+        kin_stage.as_mut()
     {
-        let ctrl_h = env.stream.clone_dtoh(&ctrl_stage.slice(0..(*slot) * ctrl_len))?;
-        let scal_h = env.stream.clone_dtoh(&scal_stage.slice(0..(*slot) * scal_len))?;
-        let done_h = env.stream.clone_dtoh(&done_stage.slice(0..(*slot) * n_games))?;
-        acc.ingest_batch(&ctrl_h, &scal_h, &done_h, *slot);
-        *slot = 0;
+        if *ev_slot > 0 {
+            let ev_h = env.stream.clone_dtoh(&ev_stage.slice(0..(*ev_slot) * ev_len))?;
+            let ed_h = env.stream.clone_dtoh(&ev_done_stage.slice(0..(*ev_slot) * n_games))?;
+            acc.ingest_events_batch(&ev_h, &ed_h, *ev_slot);
+            *ev_slot = 0;
+        }
+        if *slot > 0 {
+            let ctrl_h = env.stream.clone_dtoh(&ctrl_stage.slice(0..(*slot) * ctrl_len))?;
+            let scal_h = env.stream.clone_dtoh(&scal_stage.slice(0..(*slot) * scal_len))?;
+            let done_h = env.stream.clone_dtoh(&done_stage.slice(0..(*slot) * n_games))?;
+            acc.ingest_batch(&ctrl_h, &scal_h, &done_h, *slot);
+            *slot = 0;
+        }
     }
 
     let wall_secs = t0.elapsed().as_secs_f64();
@@ -598,9 +709,11 @@ pub fn gpu_eval_brain_vs_opponent(
     let elo_diff = 400.0 * (p_clamped / (1.0 - p_clamped)).log10();
 
     let (cc_frac, cam_checks_pm, cam_toggles_pm) = vm_blue.aggregate_vision_telemetry(&blue_cars_h)?;
-    let kinematics = if let Some((_, _, _, _, acc)) = kin_stage {
+    let kinematics = if let Some((_, _, _, _, _, _, _, acc)) = kin_stage {
         let kn = acc.seen.max(1) as f64;
         let pn = acc.pair_n.max(1) as f64;
+        let b_secs = (acc.ev_seen.max(1) as f64) * (dt_ev as f64);
+        let o_secs = (acc.opp_ev_seen.max(1) as f64) * (dt_ev as f64);
         GpuKinematicSummary {
             samples: acc.seen as usize,
             mean_stick_speed: (acc.stick_speed_sum / pn) as f32,
@@ -619,6 +732,12 @@ pub fn gpu_eval_brain_vs_opponent(
             boost_when_avail_rate: (acc.boost_pressed_avail_cnt as f64 / acc.boost_avail_cnt.max(1) as f64) as f32,
             opp_mean_boost: (acc.opp_boost_sum / acc.opp_seen.max(1) as f64) as f32,
             opp_boost_rate: (acc.opp_bst_cnt as f64 / acc.opp_seen.max(1) as f64) as f32,
+            boost_gained_per_sec: (acc.boost_gain_sum / b_secs) as f32,
+            big_pads_per_min: (acc.big_pad_cnt as f64 * 60.0 / b_secs) as f32,
+            small_pads_per_min: (acc.small_pad_cnt as f64 * 60.0 / b_secs) as f32,
+            opp_boost_gained_per_sec: (acc.opp_boost_gain_sum / o_secs) as f32,
+            opp_big_pads_per_min: (acc.opp_big_pad_cnt as f64 * 60.0 / o_secs) as f32,
+            opp_small_pads_per_min: (acc.opp_small_pad_cnt as f64 * 60.0 / o_secs) as f32,
             control_trace: acc.trace,
         }
     } else {

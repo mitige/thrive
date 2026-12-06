@@ -88,6 +88,8 @@ fn eval_brain_vs_opponents(
                     let mut obs_vec = Vec::with_capacity(ts);
                     let mut dt_vec = Vec::with_capacity(ts);
                     for &(_, bid) in &brain_slots {
+                        ctx.homeostatic_drives =
+                            thrive_obs::perceived_homeostatic_drives(&world, bid, None);
                         obs_vec.push(thrive_obs::build_canonical_observation(&world, bid, None, &ctx));
                         dt_vec.push(ctx.dt_event_secs);
                     }

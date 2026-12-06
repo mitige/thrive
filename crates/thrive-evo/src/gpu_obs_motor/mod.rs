@@ -40,6 +40,10 @@ pub struct GpuVisionMotorBatch {
     pub env: Arc<CudaEnv>,
     pub n_arenas: usize,
     pub use_elite: bool,
+    /// When `true` (default), `vm_vision_and_canonical_obs` computes the 6 homeostatic drive
+    /// deviations directly from perceived `(ego, seen_ball)` (1:1 train/eval/ui/play parity,
+    /// zero raw-ball FOV leak). Set `false` only to inject custom `homeostatic_drives` values.
+    pub auto_perceived_drives: bool,
     pub vram_allocated_bytes: usize,
 
     fn_init_cars: CudaFunction,
@@ -156,6 +160,7 @@ impl GpuVisionMotorBatch {
             env,
             n_arenas,
             use_elite,
+            auto_perceived_drives: true,
             vram_allocated_bytes,
             fn_init_cars,
             fn_push_ring,

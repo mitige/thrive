@@ -24,7 +24,7 @@ use thrive_cuda::CudaEnv;
 use thrive_kernels::KernelBank;
 use thrive_math::SplitMix64;
 use thrive_motor::HybridActionIntent;
-use thrive_obs::{ObsContext, build_canonical_observation};
+use thrive_obs::{ObsContext, build_canonical_observation, perceived_homeostatic_drives};
 use thrive_sim::{CarControls, EventSimWorld};
 use thrive_ui::{
     BoundedLatestSlot, CheckpointEntry, GateReport, JobOptionsHandle, JobPhase, MotorProfileMode,
@@ -145,8 +145,10 @@ impl BrainPolicy for GpuBrainPolicy {
                 if use_elite_vis {
                     let pv = self.visions[i].observe(world, c.id, self.cam_inputs[i], dt_s);
                     ctx.camera_triplet = pv.camera_triplet;
+                    ctx.homeostatic_drives = perceived_homeostatic_drives(world, c.id, Some(&pv));
                     build_canonical_observation(world, c.id, Some(&pv), &ctx)
                 } else {
+                    ctx.homeostatic_drives = perceived_homeostatic_drives(world, c.id, None);
                     build_canonical_observation(world, c.id, None, &ctx)
                 }
             })

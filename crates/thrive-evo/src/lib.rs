@@ -330,10 +330,13 @@ mod tests {
         let gpu_mask = env.stream.clone_dtoh(&brain_in.valid_mask).unwrap();
         let gpu_mir = env.stream.clone_dtoh(&d_mir).unwrap();
 
-        let ctx = ObsContext::default();
         let mut worst_cpu_gpu = 0.0_f32;
         let mut worst_slot = (0usize, 0usize, 0usize);
         for (bi, w) in worlds.iter().enumerate() {
+            let ctx = ObsContext {
+                homeostatic_drives: thrive_obs::perceived_homeostatic_drives(w, 1, None),
+                ..ObsContext::default()
+            };
             let cpu_obs = build_canonical_observation(w, 1, None, &ctx);
             assert_eq!(gpu_mir[bi] != 0, cpu_obs.mirror_x, "mirror_x mismatch at {bi}");
             for tok in 0..N_TOKENS {

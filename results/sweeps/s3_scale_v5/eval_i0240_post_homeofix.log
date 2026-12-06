@@ -1,0 +1,8 @@
+=== eval-vs checkpoints/runs/s3_scale_v5/rolling_s3_i0240.thrv (stage=S3, sha=3fb5dfe5076910de.., ev=227103680) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs ckpt:anchor_s3_scale_v4_i0480(201M ev):  50.8% (32W-1D-31L, goals 124:131, 95%CI [38.8%,62.6%]) | 35.6s
+  vs ckpt:rolling_s3_i0080(210M ev)    :  50.0% (32W-0D-32L, goals 138:132, 95%CI [38.1%,61.9%]) | 34.2s
+  vs pluto-v1-1s         :  29.7% (19W-0D-45L, goals 96:171, 95%CI [19.9%,41.8%]) | jmp=2.9% bst=11.2%(bavg=14,avl=21%,bg=3.0/s[0.7B/9.5S],opp=27/25%,5.0/s[2.3B/8.4S]) hb=20.8% |str|=0.32 |pit|=0.17 car_cam=4.3% tog=2.1/m | 18.5s
+  vs wolvot-31           :  17.2% (11W-0D-53L, goals 65:177, 95%CI [9.9%,28.2%]) | jmp=3.0% bst=10.5%(bavg=13,avl=21%,bg=2.7/s[0.6B/8.8S],opp=24/39%,6.6/s[3.1B/8.9S]) hb=20.5% |str|=0.32 |pit|=0.18 car_cam=5.0% tog=2.4/m | 17.1s
+  vs kairo-pp            :   1.6% (1W-0D-63L, goals 25:273, 95%CI [0.3%,8.3%]) | jmp=2.6% bst=11.3%(bavg=14,avl=20%,bg=2.9/s[0.6B/10.0S],opp=33/52%,8.3/s[4.3B/8.6S]) hb=22.2% |str|=0.36 |pit|=0.16 car_cam=2.4% tog=1.4/m | 17.6s
+  vs glaze-2s-147b       :   1.6% (1W-0D-63L, goals 36:280, 95%CI [0.3%,8.3%]) | jmp=2.6% bst=11.1%(bavg=14,avl=19%,bg=2.7/s[0.5B/9.7S],opp=41/35%,9.3/s[5.0B/8.2S]) hb=22.5% |str|=0.36 |pit|=0.16 car_cam=2.1% tog=1.0/m | 19.3s
+  vs requv7-apex         :   0.0% (0W-0D-64L, goals 24:362, 95%CI [0.0%,5.7%]) | jmp=3.0% bst=12.5%(bavg=14,avl=22%,bg=2.9/s[0.6B/10.4S],opp=37/28%,7.2/s[3.5B/9.4S]) hb=23.0% |str|=0.33 |pit|=0.18 car_cam=3.9% tog=2.0/m | 14.9s

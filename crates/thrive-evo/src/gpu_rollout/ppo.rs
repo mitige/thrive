@@ -756,6 +756,8 @@ impl GpuRlWorkspace {
                         .arg(&mut self.infer_sc.z_t) // zero next z_t on goal/reset!
                         .arg(&mut self.vm.homeostatic_drives)
                         .arg(&slater_exact_i)
+                        .arg(&self.arenas.pad_respawn_at)
+                        .arg(&self.arenas.arena_time)
                         .launch(gcfg)?;
                 }
             }

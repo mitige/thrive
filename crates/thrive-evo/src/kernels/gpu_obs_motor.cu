@@ -1297,6 +1297,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
     const int* __restrict__ agent_car_indices, // [n_agents] -> cidx = a * 6 + slot
     int use_elite_vision,
     int read_only,                             // 1 = peek V(s_T) without mutating vision/RNG state
+    int auto_drives,                           // 1 = compute perceived 6-drive deviations from ego+seen_ball
     float dt_event_secs,
     int event_bucket,
     // Arena live state
@@ -1333,7 +1334,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
     float* __restrict__ seen_pads,
     float* __restrict__ vis_telemetry,
     const float* __restrict__ motor_meta,
-    const float* __restrict__ homeostatic_drives, // [n_cars * 6]
+    float* __restrict__ homeostatic_drives,       // [n_cars * 6] (updated strictly from perceived state when auto_drives && !read_only)
     const float* __restrict__ ccs_summary,        // [n_cars * 4]
     const float* __restrict__ working_memory,     // [n_cars * 7 * 52]
     unsigned long long* __restrict__ agent_rng,
@@ -1675,8 +1676,27 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         t[51] = czero(cam_triplet[0]);
         t[52] = czero((mir_x ? -cam_triplet[1] : cam_triplet[1]) / 1.45f);
         t[53] = czero(cam_triplet[2]);
-        const float* hd = homeostatic_drives + cidx * 6;
-        for (int k = 0; k < 6; ++k) t[54 + k] = czero(hd[k]);
+        float* hd = homeostatic_drives + cidx * 6;
+        if (auto_drives != 0) {
+            V3 bp_c = sym_vec(raw_bp, inv_t, mir_x);
+            float bdist = vlen(vsub(bp_c, ego_pos));
+            bool is_demo = (ego_fl & CF_IS_DEMOLISHED) != 0u;
+            float drv[6];
+            drv[0] = czero(clampf((35.0f - ego_sc[CS_BOOST]) / 65.0f, -1.0f, 1.0f));
+            drv[1] = czero(clampf((900.0f - vlen(ego_live_vel)) / 1400.0f, -1.0f, 1.0f));
+            drv[2] = czero(clampf((bdist - 1600.0f) / 3000.0f, -1.0f, 1.0f));
+            drv[3] = czero(clampf((-bp_c.y - 1800.0f) / 3200.0f, -1.0f, 1.0f));
+            drv[4] = czero(on_g ? -0.2f : clampf(ego_pos.z / 800.0f, 0.0f, 1.0f));
+            drv[5] = is_demo ? 1.0f : 0.0f;
+            for (int k = 0; k < 6; ++k) {
+                t[54 + k] = drv[k];
+                if (read_only == 0) {
+                    hd[k] = drv[k];
+                }
+            }
+        } else {
+            for (int k = 0; k < 6; ++k) t[54 + k] = czero(hd[k]);
+        }
         write_fourier_age(0.0f, t + 60);
         mk_base[0] = 1u;
     }

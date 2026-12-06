@@ -16,7 +16,7 @@ pub use tokenizer::{
     IDX_BALL_START, IDX_BIG_PAD_START, IDX_EGO, IDX_GLOBAL, IDX_OPPONENT_START,
     IDX_SMALL_ZONE_START, IDX_TEAMMATE_START, IDX_WM_START, ObsContext, PADDED_ENTITY_COUNT,
     RAW_ENTITY_FEAT_DIM, WorkingMemorySlot, build_canonical_observation, fourier_staleness_encode,
-    invert_world_teams, max_observation_diff, mirror_world_x,
+    invert_world_teams, max_observation_diff, mirror_world_x, perceived_homeostatic_drives,
 };
 
 #[cfg(test)]

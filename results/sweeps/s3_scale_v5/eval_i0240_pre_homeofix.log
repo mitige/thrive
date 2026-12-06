@@ -1,0 +1,6 @@
+=== eval-vs checkpoints/runs/s3_scale_v5/rolling_s3_i0240.thrv (stage=S3, sha=3fb5dfe5076910de.., ev=227103680) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs ckpt:anchor_s3_scale_v4_i0480(201M ev):  28.9% (18W-1D-45L, goals 102:158, 95%CI [19.2%,41.0%]) | 36.6s
+  vs ckpt:rolling_s3_i0080(210M ev)    :  54.7% (35W-0D-29L, goals 125:110, 95%CI [42.6%,66.3%]) | 31.6s
+  vs pluto-v1-1s         :  15.6% (10W-0D-54L, goals 64:191, 95%CI [8.7%,26.4%]) | jmp=2.7% bst=11.0%(bavg=12,avl=23%,opp=27/26%) hb=21.1% |str|=0.35 |pit|=0.15 car_cam=5.7% tog=2.3/m | 18.3s
+  vs wolvot-31           :   3.1% (2W-0D-62L, goals 35:213, 95%CI [0.9%,10.7%]) | jmp=2.7% bst=11.0%(bavg=11,avl=24%,opp=25/40%) hb=21.1% |str|=0.36 |pit|=0.16 car_cam=6.7% tog=3.3/m | 13.7s
+  vs glaze-2s-147b       :   0.0% (0W-0D-64L, goals 28:307, 95%CI [0.0%,5.7%]) | jmp=2.6% bst=11.4%(bavg=11,avl=23%,opp=41/35%) hb=22.9% |str|=0.38 |pit|=0.15 car_cam=3.3% tog=1.7/m | 15.4s
