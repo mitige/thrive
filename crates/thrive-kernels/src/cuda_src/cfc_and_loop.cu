@@ -785,6 +785,47 @@ extern "C" __global__ void swiglu_bwd_bf16(
     dv[i] = f32_to_bf16_rn(g * silu);
 }
 
+// Paired (fused gate+up) SwiGLU kernels for [rows, 2 * d_ff] BF16 buffers.
+// 2D grid: (ceil(d_ff / 256), rows), block: (256, 1) -> zero integer division, full occupancy.
+extern "C" __global__ void swiglu_fwd_paired_bf16(
+    const unsigned short* __restrict__ uv,
+    unsigned short* __restrict__ y,
+    int rows,
+    int d_ff
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= d_ff) return;
+    for (int r = blockIdx.y; r < rows; r += gridDim.y) {
+        size_t row_uv = (size_t)r * (size_t)(2 * d_ff) + c;
+        float u_val = bf16_to_f32_rn(uv[row_uv]);
+        float v_val = bf16_to_f32_rn(uv[row_uv + d_ff]);
+        float sig = sigmoid_stable(u_val);
+        y[(size_t)r * d_ff + c] = f32_to_bf16_rn((u_val * sig) * v_val);
+    }
+}
+
+extern "C" __global__ void swiglu_bwd_paired_bf16(
+    const unsigned short* __restrict__ dy,
+    const unsigned short* __restrict__ uv,
+    unsigned short* __restrict__ duv,
+    int rows,
+    int d_ff
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= d_ff) return;
+    for (int r = blockIdx.y; r < rows; r += gridDim.y) {
+        size_t row_uv = (size_t)r * (size_t)(2 * d_ff) + c;
+        float g = bf16_to_f32_rn(dy[(size_t)r * d_ff + c]);
+        float u_val = bf16_to_f32_rn(uv[row_uv]);
+        float v_val = bf16_to_f32_rn(uv[row_uv + d_ff]);
+        float sig = sigmoid_stable(u_val);
+        float silu = u_val * sig;
+        float dsilu = sig * (1.0f + u_val * (1.0f - sig));
+        duv[row_uv]        = f32_to_bf16_rn(g * v_val * dsilu);
+        duv[row_uv + d_ff] = f32_to_bf16_rn(g * silu);
+    }
+}
+
 // =========================================================================
 // 6. Type Conversions (f32 <-> bf16) and Scaled Residual Addition
 // =========================================================================
@@ -793,8 +834,20 @@ extern "C" __global__ void f32_to_bf16(
     unsigned short* __restrict__ dst,
     int n
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = f32_to_bf16_rn(src[i]);
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= n) return;
+    if (base + 3 < n && (((size_t)src & 15u) == 0u) && (((size_t)dst & 7u) == 0u)) {
+        float4 v = *(const float4*)(src + base);
+        unsigned int lo, hi;
+        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(lo) : "f"(v.x), "f"(v.y));
+        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(hi) : "f"(v.z), "f"(v.w));
+        *(uint2*)(dst + base) = make_uint2(lo, hi);
+        return;
+    }
+    for (int k = 0; k < 4; ++k) {
+        int i = base + k;
+        if (i < n) dst[i] = f32_to_bf16_rn(src[i]);
+    }
 }
 
 extern "C" __global__ void bf16_to_f32(
@@ -802,8 +855,22 @@ extern "C" __global__ void bf16_to_f32(
     float* __restrict__ dst,
     int n
 ) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = bf16_to_f32_rn(src[i]);
+    int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (base >= n) return;
+    if (base + 3 < n && (((size_t)src & 7u) == 0u) && (((size_t)dst & 15u) == 0u)) {
+        uint2 p = *(const uint2*)(src + base);
+        float4 v;
+        v.x = bf16_to_f32_rn((unsigned short)(p.x & 0xffffu));
+        v.y = bf16_to_f32_rn((unsigned short)(p.x >> 16));
+        v.z = bf16_to_f32_rn((unsigned short)(p.y & 0xffffu));
+        v.w = bf16_to_f32_rn((unsigned short)(p.y >> 16));
+        *(float4*)(dst + base) = v;
+        return;
+    }
+    for (int k = 0; k < 4; ++k) {
+        int i = base + k;
+        if (i < n) dst[i] = bf16_to_f32_rn(src[i]);
+    }
 }
 
 extern "C" __global__ void add_residual_scaled_f32(

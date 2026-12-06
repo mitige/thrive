@@ -18,7 +18,8 @@ pub use es::{
 pub use model::{
     BlockCache, BrainForwardTrace, BrainHeadGradients, BrainInputBatch, DecodedAction, GpuBrain,
     HeadsOnlyTrace, InferScratch, LoopControl, LoopPassCache, MergedLoopWeights, MlpCache,
-    PrecisionMode, TrainScratch, WorldModelTrace, coda_cross_attention_default,
+    PrecisionMode, FfnF16Mode, TrainScratch, WorldModelTrace, coda_absorbed_default,
+    coda_cross_attention_default, ffn_f16_default,
     decode_actor_output, sample_distributed_k,
 };
 pub use ops::BrainOps;
@@ -1138,5 +1139,1310 @@ mod tests {
             212.0 * ms_tot / 1e3,
             bm as f64 / (ms_tot * 1e-3)
         );
+    }
+
+    #[test]
+    fn fast_path_adversarial_parity_and_static_audit() {
+        // Static audit on brain_ops.cu: strictly header-free and atomic-free.
+        let src = crate::ops::BRAIN_OPS_CU;
+        assert!(!src.contains("#include"), "brain_ops.cu contains forbidden #include");
+        for tok in [
+            "atomicAdd", "atomicSub", "atomicExch", "atomicMin", "atomicMax", "atomicCAS",
+            "atomicOr", "atomicAnd", "atomicXor",
+        ] {
+            assert!(!src.contains(tok), "brain_ops.cu contains forbidden token '{tok}'");
+        }
+
+        let env = CudaEnv::new_required(0).expect("RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let mut brain = GpuBrain::new_random(&env, &kernels, 1337, PrecisionMode::Bf16TensorCore).unwrap();
+        let layout = brain.params.layout.clone();
+
+        // Activate NON-ZERO LoRA B weights and NON-ZERO Inkling g1/g2 so every branch is exercised!
+        let mut w_host = env.stream.clone_dtoh(&brain.params.w_f32).unwrap();
+        let mut rng = SplitMix64::new(9001);
+        for k in 0..3 {
+            for sl in [layout.inkling_g1[k], layout.inkling_g2[k]] {
+                for v in &mut w_host[sl.range()] {
+                    *v = (rng.next_f32() - 0.5) * 0.3;
+                }
+            }
+            for l in 0..2 {
+                let ll = &layout.lora[k][l];
+                for sl in [ll.q_a, ll.q_b, ll.k_a, ll.k_b, ll.v_a, ll.v_b, ll.o_a, ll.o_b] {
+                    for v in &mut w_host[sl.range()] {
+                        *v = (rng.next_f32() - 0.5) * 0.12;
+                    }
+                }
+            }
+        }
+        brain.params.w_f32 = env.stream.clone_htod(&w_host).unwrap();
+        kernels
+            .f32_to_bf16(&env, &brain.params.w_f32, &mut brain.params.w_bf16, layout.total_params)
+            .unwrap();
+
+        // Build heterogeneous adversarial batch covering:
+        // len=0 (all masked), len=1, len=5 with ego_mask=0, len=16, len=17 (1v1), len=19 (2v2),
+        // len=21 (3v3), len=25 with ego_mask=0, len=32 (all valid).
+        let specs = [
+            (0usize, false),
+            (1, true),
+            (5, false),
+            (16, true),
+            (17, true),
+            (19, true),
+            (21, true),
+            (25, false),
+            (32, true),
+            (19, true),
+            (17, true),
+            (13, true),
+        ];
+        let b = specs.len();
+        let mut x_h = vec![0.0f32; b * N_TOKENS * ENC_IN_DIM];
+        let mut ty_h = vec![0u32; b * N_TOKENS];
+        let mut mk_h = vec![0u32; b * N_TOKENS];
+        for (bi, &(len, ego_ok)) in specs.iter().enumerate() {
+            let mut placed = 0usize;
+            if ego_ok && len > 0 {
+                mk_h[bi * N_TOKENS] = 1;
+                ty_h[bi * N_TOKENS] = 0;
+                placed = 1;
+            }
+            for t in 1..N_TOKENS {
+                if placed < len && (t % 2 == 1 || placed + (N_TOKENS - t) <= len) {
+                    mk_h[bi * N_TOKENS + t] = 1;
+                    ty_h[bi * N_TOKENS + t] = ((t + bi) % 7) as u32; // leave type 7 empty to test empty bucket!
+                    placed += 1;
+                }
+            }
+            assert_eq!(placed, len);
+            for t in 0..N_TOKENS {
+                for j in 0..ENC_IN_DIM {
+                    x_h[(bi * N_TOKENS + t) * ENC_IN_DIM + j] = (rng.next_f32() - 0.5) * 0.8;
+                }
+            }
+        }
+        let z_prev: Vec<f32> = (0..b * D_MODEL).map(|_| (rng.next_f32() - 0.5) * 0.5).collect();
+        let dt_e = vec![8.0f32 / 120.0; b];
+        let batch = BrainInputBatch {
+            batch_size: b,
+            x_in: env.stream.clone_htod(&x_h).unwrap(),
+            entity_types: env.stream.clone_htod(&ty_h).unwrap(),
+            valid_mask: env.stream.clone_htod(&mk_h).unwrap(),
+            z_prev: env.stream.clone_htod(&z_prev).unwrap(),
+            dt_e: env.stream.clone_htod(&dt_e).unwrap(),
+            mirror_flags: vec![false; b],
+        };
+        let d_ah = env.stream.clone_htod(&(0..b * ACTOR_OUT).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+        let d_ag = env.stream.clone_htod(&(0..b * ACTOR_OUT).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+        let d_cp = env.stream.clone_htod(&(0..b * CRITIC_BINS).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+        let d_cc = env.stream.clone_htod(&(0..b * CRITIC_BINS).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+        let d_vp = env.stream.clone_htod(&(0..b * VETO_OUT).map(|_| rng.next_f32() - 0.5).collect::<Vec<_>>()).unwrap();
+        let hg = BrainHeadGradients {
+            d_actor_h: Some(&d_ah),
+            d_actor_g: Some(&d_ag),
+            d_critic_proxy_logits: Some(&d_cp),
+            d_critic_canon_logits: Some(&d_cc),
+            d_veto_ponder: Some(&d_vp),
+            d_h_ego_extra: None,
+            d_z_t_extra: None,
+            actor_h_trunk_scale: Some(0.5),
+            critic_trunk_scale: Some(0.25),
+            wm_trunk_scale: None,
+        };
+
+        let cos_nr = |a: &[f32], c: &[f32]| -> (f64, f64) {
+            let (mut dot, mut na, mut nc) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(c) {
+                assert!(y.is_finite(), "non-finite grad detected");
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nc += (y as f64) * (y as f64);
+            }
+            if na < 1e-24 && nc < 1e-24 {
+                return (1.0, 1.0);
+            }
+            (dot / (na.sqrt() * nc.sqrt()).max(1e-30), nc.sqrt() / na.sqrt().max(1e-30))
+        };
+
+        let mut sc = TrainScratch::new(&env, b, 3).unwrap();
+        sc.enable_bf16_branch(&env, true).unwrap();
+
+        for k_run in [1usize, 2, 3] {
+            // Strict FP32 reference (accumulated twice to also verify gradient accumulation!).
+            brain.precision = PrecisionMode::F32Strict;
+            brain.params.zero_grad(&env, &brain.ops).unwrap();
+            let tr = brain.forward(&env, &kernels, &batch, LoopControl::fixed(k_run)).unwrap();
+            let _ = brain.backward(&env, &kernels, &batch, &tr, &hg).unwrap();
+            let _ = brain.backward(&env, &kernels, &batch, &tr, &hg).unwrap();
+            let ref_g = env.stream.clone_dtoh(&brain.params.grad_f32).unwrap();
+            let ref_ag = env.stream.clone_dtoh(&tr.actor_g_out).unwrap();
+            drop(tr);
+
+            brain.precision = PrecisionMode::Bf16TensorCore;
+            for &(label, xattn, abs, bf16_br, f16m) in &[
+                ("bf16_self_f32br", false, false, false, FfnF16Mode::Off),
+                ("bf16_xstd_f32br", true, false, false, FfnF16Mode::Off),
+                ("bf16_xabs_f32br", true, true, false, FfnF16Mode::Off),
+                ("f16_self_bf16o", false, false, true, FfnF16Mode::All),
+                ("f16_xstd_bf16o", true, false, true, FfnF16Mode::All),
+                ("f16_xabs_bf16o", true, true, true, FfnF16Mode::All),
+            ] {
+                sc.coda_cross = xattn;
+                sc.coda_absorbed = abs;
+                sc.bf16_branch = bf16_br;
+                sc.ffn_f16_mode = f16m;
+                brain.params.zero_grad(&env, &brain.ops).unwrap();
+                brain.forward_train_scratch(&env, &kernels, &batch, k_run, &mut sc).unwrap();
+                brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+                brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+                let g = env.stream.clone_dtoh(&brain.params.grad_f32).unwrap();
+                let ag = env.stream.clone_dtoh(&sc.actor_g.out).unwrap();
+                let (c_all, nr_all) = cos_nr(&ref_g, &g);
+                let ag_max = ref_ag.iter().zip(&ag).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+
+                // Check critical individual tensors incl. LoRA A/B, Inkling g1/g2, GLM, encoder, coda.
+                let mut worst_name = "";
+                let mut worst_cos = 1.0f64;
+                let checks: Vec<(&str, std::ops::Range<usize>)> = vec![
+                    ("enc_w", layout.enc_w.range()),
+                    ("enc_b", layout.enc_b.range()),
+                    ("enc_norm", layout.enc_norm.range()),
+                    ("type_embed", layout.type_embed.range()),
+                    ("pre0.w_gate", layout.prelude[0].w_gate.range()),
+                    ("pre0.w_up", layout.prelude[0].w_up.range()),
+                    ("pre1.w_down", layout.prelude[1].w_down.range()),
+                    ("loop0.w_q", layout.loop_blocks[0].w_q.range()),
+                    ("loop1.w_o", layout.loop_blocks[1].w_o.range()),
+                    ("lora0.q_a", layout.lora[0][0].q_a.range()),
+                    ("lora0.q_b", layout.lora[0][0].q_b.range()),
+                    ("lora0.k_a", layout.lora[0][0].k_a.range()),
+                    ("lora0.v_b", layout.lora[0][0].v_b.range()),
+                    ("lora0.o_a", layout.lora[0][0].o_a.range()),
+                    ("lora0.o_b", layout.lora[0][0].o_b.range()),
+                    ("inkling_g1[0]", layout.inkling_g1[0].range()),
+                    ("inkling_g2[0]", layout.inkling_g2[0].range()),
+                    ("glm_w", layout.glm_w.range()),
+                    ("glm_b", layout.glm_b.range()),
+                    ("coda.w_q", layout.coda.w_q.range()),
+                    ("coda.w_k", layout.coda.w_k.range()),
+                    ("coda.w_v", layout.coda.w_v.range()),
+                ];
+                for (name, rg) in checks {
+                    let (cc, _) = cos_nr(&ref_g[rg.clone()], &g[rg]);
+                    if cc < worst_cos {
+                        worst_cos = cc;
+                        worst_name = name;
+                    }
+                }
+                if k_run >= 2 {
+                    for kk in 1..k_run {
+                        for (nm, rg) in [
+                            ("inkling_g1[k]", layout.inkling_g1[kk].range()),
+                            ("inkling_g2[k]", layout.inkling_g2[kk].range()),
+                            ("lora[k].q_a", layout.lora[kk][1].q_a.range()),
+                            ("lora[k].o_b", layout.lora[kk][1].o_b.range()),
+                        ] {
+                            let (cc, _) = cos_nr(&ref_g[rg.clone()], &g[rg]);
+                            if cc < worst_cos {
+                                worst_cos = cc;
+                                worst_name = nm;
+                            }
+                        }
+                    }
+                }
+                // inkling_g2[0] must be strictly 0 because m_prev[0] == 0.
+                assert!(g[layout.inkling_g2[0].range()].iter().all(|&v| v == 0.0));
+                println!(
+                    "[adv K={k_run} {label:16}] cos={c_all:.6} nr={nr_all:.5} ag_max={ag_max:.4e} | worst={worst_name}({worst_cos:.6})"
+                );
+                assert!(c_all > 0.999, "K={k_run} {label} cos={c_all}");
+                assert!((0.99..=1.01).contains(&nr_all), "K={k_run} {label} nr={nr_all}");
+                assert!(worst_cos > 0.995, "K={k_run} {label} worst tensor {worst_name} cos={worst_cos}");
+            }
+
+            // InferScratch parity (unmerged + pre-merged).
+            let mut merged = MergedLoopWeights::new(&env).unwrap();
+            merged.refresh_from_brain(&env, &kernels, &brain, k_run).unwrap();
+            let mut isc = InferScratch::new(&env, b).unwrap();
+            for &(label, abs, bf16_br, f16e, use_m) in &[
+                ("inf_bf16_std", false, false, false, false),
+                ("inf_bf16_abs", true, false, false, false),
+                ("inf_bf16_abs_m", true, false, false, true),
+                ("inf_f16_abs", true, true, true, false),
+                ("inf_f16_abs_m", true, true, true, true),
+            ] {
+                isc.coda_absorbed = abs;
+                isc.bf16_branch = bf16_br;
+                isc.ffn_f16_enabled = f16e;
+                if use_m {
+                    brain.forward_infer_merged(&env, &kernels, &merged, &batch, k_run, true, &mut isc).unwrap();
+                } else {
+                    brain.forward_infer(&env, &kernels, &batch, k_run, &mut isc).unwrap();
+                }
+                let ag = env.stream.clone_dtoh(&isc.actor_g_out).unwrap();
+                let diff = ref_ag.iter().zip(&ag).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                assert!(diff < 0.02, "K={k_run} {label} infer diff={diff}");
+            }
+        }
+
+        // All-masked edge case (n_valid == 0): must match strict FP32 cleanly without NaNs or launch errors!
+        let zero_batch = BrainInputBatch {
+            batch_size: b,
+            x_in: batch.x_in,
+            entity_types: batch.entity_types,
+            valid_mask: env.alloc_u32(b * N_TOKENS).unwrap(),
+            z_prev: batch.z_prev,
+            dt_e: batch.dt_e,
+            mirror_flags: vec![false; b],
+        };
+        brain.precision = PrecisionMode::F32Strict;
+        brain.params.zero_grad(&env, &brain.ops).unwrap();
+        let tr0 = brain.forward(&env, &kernels, &zero_batch, LoopControl::fixed(2)).unwrap();
+        let _ = brain.backward(&env, &kernels, &zero_batch, &tr0, &hg).unwrap();
+        let ref0 = env.stream.clone_dtoh(&brain.params.grad_f32).unwrap();
+        brain.precision = PrecisionMode::Bf16TensorCore;
+        sc.coda_cross = true;
+        sc.coda_absorbed = true;
+        sc.bf16_branch = true;
+        sc.ffn_f16_mode = FfnF16Mode::All;
+        brain.params.zero_grad(&env, &brain.ops).unwrap();
+        brain.forward_train_scratch(&env, &kernels, &zero_batch, 2, &mut sc).unwrap();
+        assert_eq!(sc.n_valid, 0);
+        brain.backward_train_scratch(&env, &kernels, &zero_batch, &mut sc, &hg, false).unwrap();
+        let g0 = env.stream.clone_dtoh(&brain.params.grad_f32).unwrap();
+        let (c0, nr0) = cos_nr(&ref0, &g0);
+        assert!(c0 > 0.99999 && (0.999..=1.001).contains(&nr0), "n_valid=0 mismatch: cos={c0} nr={nr0}");
+        let mut isc0 = InferScratch::new(&env, b).unwrap();
+        brain.forward_infer(&env, &kernels, &zero_batch, 2, &mut isc0).unwrap();
+        let ag0_ref = env.stream.clone_dtoh(&tr0.actor_g_out).unwrap();
+        let ag0_inf = env.stream.clone_dtoh(&isc0.actor_g_out).unwrap();
+        let d0 = ag0_ref.iter().zip(&ag0_inf).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(d0 < 1e-2, "n_valid=0 infer diff={d0}");
+        println!("[adv n_valid=0] grad_cos={c0:.7} nr={nr0:.6} infer_max_diff={d0:.4e} PASS");
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_fast_learner_ab() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let mut brain = GpuBrain::new_random(&env, &kernels, 2026, PrecisionMode::Bf16TensorCore).unwrap();
+        let mut rng = SplitMix64::new(777);
+
+        let make_batch = |b: usize, mode: &str, rng: &mut SplitMix64| -> (BrainInputBatch, f64) {
+            let mut x_h = vec![0.0f32; b * N_TOKENS * ENC_IN_DIM];
+            let mut ty_h = vec![0u32; b * N_TOKENS];
+            let mut mk_h = vec![0u32; b * N_TOKENS];
+            let mut tot_v = 0usize;
+            for bi in 0..b {
+                let len = match mode {
+                    "s3_mix" => {
+                        // S3 exact mix: 70% 2v2 (19), 20% 1v1 (17), 10% 3v3 (21) => mean 18.8/32
+                        let p = bi % 10;
+                        if p < 2 { 17 } else if p < 9 { 19 } else { 21 }
+                    }
+                    "s3_fov" => {
+                        // Realistic 110-deg FOV occlusion (~14/32 valid)
+                        11 + (bi % 7)
+                    }
+                    _ => 32,
+                };
+                tot_v += len;
+                for t in 0..len {
+                    mk_h[bi * N_TOKENS + t] = 1;
+                    ty_h[bi * N_TOKENS + t] = if t == 0 {
+                        0
+                    } else if t == 1 {
+                        1
+                    } else if t < 7 {
+                        2 + ((t % 2) as u32)
+                    } else {
+                        4 + ((t % 3) as u32)
+                    };
+                }
+            }
+            for v in x_h.iter_mut().step_by(7) {
+                *v = (rng.next_f32() - 0.5) * 0.5;
+            }
+            let z_prev = vec![0.05f32; b * D_MODEL];
+            let dt_e = vec![8.0f32 / 120.0; b];
+            (
+                BrainInputBatch {
+                    batch_size: b,
+                    x_in: env.stream.clone_htod(&x_h).unwrap(),
+                    entity_types: env.stream.clone_htod(&ty_h).unwrap(),
+                    valid_mask: env.stream.clone_htod(&mk_h).unwrap(),
+                    z_prev: env.stream.clone_htod(&z_prev).unwrap(),
+                    dt_e: env.stream.clone_htod(&dt_e).unwrap(),
+                    mirror_flags: vec![false; b],
+                },
+                tot_v as f64 / b as f64,
+            )
+        };
+
+        let median = |v: &mut [f64]| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        for &mb in &[256usize, 384usize] {
+            let mut sc = TrainScratch::new(&env, mb, 2).unwrap();
+            sc.enable_bf16_branch(&env, true).unwrap();
+            let d_ah = env.alloc_f32(mb * ACTOR_OUT).unwrap();
+            let d_ag = env.alloc_f32(mb * ACTOR_OUT).unwrap();
+            let d_cp = env.alloc_f32(mb * CRITIC_BINS).unwrap();
+            let d_cc = env.alloc_f32(mb * CRITIC_BINS).unwrap();
+            let hg = BrainHeadGradients {
+                d_actor_h: Some(&d_ah),
+                d_actor_g: Some(&d_ag),
+                d_critic_proxy_logits: Some(&d_cp),
+                d_critic_canon_logits: Some(&d_cc),
+                d_veto_ponder: None,
+                d_h_ego_extra: None,
+                d_z_t_extra: None,
+                actor_h_trunk_scale: Some(0.0),
+                critic_trunk_scale: Some(0.25),
+                wm_trunk_scale: None,
+            };
+            for &mode in &["s3_mix", "s3_fov", "dense_32"] {
+                let (batch, avg_tok) = make_batch(mb, mode, &mut rng);
+                let configs = [
+                    ("bf16_std", false, false, FfnF16Mode::Off),
+                    ("bf16_abs", true, false, FfnF16Mode::Off),
+                    ("f16_abs_f32o", true, false, FfnF16Mode::All),
+                    ("f16_abs_bf16o", true, true, FfnF16Mode::All),
+                ];
+                let mut samples = vec![Vec::<f64>::new(); configs.len()];
+                // Warmup all configs once.
+                for &(_, abs, bf16_br, fm) in &configs {
+                    sc.coda_cross = true;
+                    sc.coda_absorbed = abs;
+                    sc.bf16_branch = bf16_br;
+                    sc.ffn_f16_mode = fm;
+                    brain.forward_train_scratch(&env, &kernels, &batch, 2, &mut sc).unwrap();
+                    brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+                }
+                env.sync().unwrap();
+                // 7 interleaved rounds × 5 steps each to cancel GPU contention drift.
+                for round in 0..7 {
+                    for idx in 0..configs.len() {
+                        let ci = (idx + round) % configs.len();
+                        let (_, abs, bf16_br, fm) = configs[ci];
+                        sc.coda_cross = true;
+                        sc.coda_absorbed = abs;
+                        sc.bf16_branch = bf16_br;
+                        sc.ffn_f16_mode = fm;
+                        env.sync().unwrap();
+                        let t0 = Instant::now();
+                        for _ in 0..5 {
+                            brain.forward_train_scratch(&env, &kernels, &batch, 2, &mut sc).unwrap();
+                            brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+                        }
+                        env.sync().unwrap();
+                        samples[ci].push(t0.elapsed().as_secs_f64() * 1e3 / 5.0);
+                    }
+                }
+                let base_med = median(&mut samples[0]);
+                print!("[TRAIN mb={mb} K=2 {mode:8} avg_tok={avg_tok:4.1}/32]");
+                for (ci, &(nm, _, _, _)) in configs.iter().enumerate() {
+                    let m = median(&mut samples[ci]);
+                    print!(" | {nm}={m:.2}ms ({:.3}x)", base_med / m);
+                }
+                println!();
+            }
+        }
+
+        // Inference benchmark at b = 768 (384 arenas × 2 teams 1v1 / 2v2 fused rollout scale).
+        let bi = 768usize;
+        let mut merged = MergedLoopWeights::new(&env).unwrap();
+        merged.refresh_from_brain(&env, &kernels, &brain, 2).unwrap();
+        let mut isc = InferScratch::new(&env, bi).unwrap();
+        for &mode in &["s3_mix", "dense_32"] {
+            let (batch, avg_tok) = make_batch(bi, mode, &mut rng);
+            let configs = [
+                ("bf16_std_m", false, false, false),
+                ("bf16_abs_m", true, false, false),
+                ("f16_abs_f32o", true, false, true),
+                ("f16_abs_bf16o", true, true, true),
+            ];
+            let mut samples = vec![Vec::<f64>::new(); configs.len()];
+            for &(_, abs, bf16_br, f16e) in &configs {
+                isc.coda_cross = true;
+                isc.coda_absorbed = abs;
+                isc.bf16_branch = bf16_br;
+                isc.ffn_f16_enabled = f16e;
+                brain.forward_infer_merged(&env, &kernels, &merged, &batch, 2, true, &mut isc).unwrap();
+            }
+            env.sync().unwrap();
+            for round in 0..7 {
+                for idx in 0..configs.len() {
+                    let ci = (idx + round) % configs.len();
+                    let (_, abs, bf16_br, f16e) = configs[ci];
+                    isc.coda_cross = true;
+                    isc.coda_absorbed = abs;
+                    isc.bf16_branch = bf16_br;
+                    isc.ffn_f16_enabled = f16e;
+                    env.sync().unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..8 {
+                        brain.forward_infer_merged(&env, &kernels, &merged, &batch, 2, true, &mut isc).unwrap();
+                    }
+                    env.sync().unwrap();
+                    samples[ci].push(t0.elapsed().as_secs_f64() * 1e3 / 8.0);
+                }
+            }
+            let base_med = median(&mut samples[0]);
+            print!("[INFER b={bi} K=2 {mode:8} avg_tok={avg_tok:4.1}/32]");
+            for (ci, &(nm, _, _, _)) in configs.iter().enumerate() {
+                let m = median(&mut samples[ci]);
+                print!(" | {nm}={m:.2}ms ({:.3}x)", base_med / m);
+            }
+            println!();
+        }
+    }
+
+    #[test]
+    fn ffn_f16_acc16_precision_including_extreme_scales_and_real_checkpoints() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let mut rng = SplitMix64::new(5150);
+
+        let build_inputs = |b: usize, rng: &mut SplitMix64| -> (BrainInputBatch, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+            let mut x_h = vec![0.0f32; b * N_TOKENS * ENC_IN_DIM];
+            let mut ty_h = vec![0u32; b * N_TOKENS];
+            let mut mk_h = vec![0u32; b * N_TOKENS];
+            for bi in 0..b {
+                let len = match bi % 5 {
+                    0 => 17,
+                    1 | 2 | 3 => 19,
+                    _ => 21,
+                };
+                for t in 0..len {
+                    mk_h[bi * N_TOKENS + t] = 1;
+                    ty_h[bi * N_TOKENS + t] = if t == 0 { 0 } else if t == 1 { 1 } else if t < 6 { 2 + (t % 2) as u32 } else { 4 + (t % 3) as u32 };
+                    for j in 0..ENC_IN_DIM {
+                        x_h[(bi * N_TOKENS + t) * ENC_IN_DIM + j] = (rng.next_f32() - 0.5) * 1.4;
+                    }
+                }
+            }
+            let z_prev: Vec<f32> = (0..b * D_MODEL).map(|_| (rng.next_f32() - 0.5) * 0.5).collect();
+            let dt_e = vec![8.0f32 / 120.0; b];
+            let batch = BrainInputBatch {
+                batch_size: b,
+                x_in: env.stream.clone_htod(&x_h).unwrap(),
+                entity_types: env.stream.clone_htod(&ty_h).unwrap(),
+                valid_mask: env.stream.clone_htod(&mk_h).unwrap(),
+                z_prev: env.stream.clone_htod(&z_prev).unwrap(),
+                dt_e: env.stream.clone_htod(&dt_e).unwrap(),
+                mirror_flags: vec![false; b],
+            };
+            let dah: Vec<f32> = (0..b * ACTOR_OUT).map(|_| rng.next_f32() - 0.5).collect();
+            let dag: Vec<f32> = (0..b * ACTOR_OUT).map(|_| rng.next_f32() - 0.5).collect();
+            let dcp: Vec<f32> = (0..b * CRITIC_BINS).map(|_| rng.next_f32() - 0.5).collect();
+            let dcc: Vec<f32> = (0..b * CRITIC_BINS).map(|_| rng.next_f32() - 0.5).collect();
+            (batch, dah, dag, dcp, dcc)
+        };
+
+        let cos_nr = |a: &[f32], c: &[f32]| -> (f64, f64) {
+            let (mut dot, mut na, mut nc) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(c) {
+                assert!(y.is_finite(), "non-finite grad in ffn_f16 precision test!");
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nc += (y as f64) * (y as f64);
+            }
+            if na < 1e-36 && nc < 1e-36 { return (1.0, 1.0); }
+            (dot / (na.sqrt() * nc.sqrt()).max(1e-36), nc.sqrt() / na.sqrt().max(1e-36))
+        };
+
+        let eval_brain = |tag: &str, brain: &mut GpuBrain, b: usize, g_scale: f32, rng: &mut SplitMix64| {
+            let layout = brain.params.layout.clone();
+            let (batch, dah_b, dag_b, dcp_b, dcc_b) = build_inputs(b, rng);
+            let dah = env.stream.clone_htod(&dah_b.iter().map(|v| v * g_scale).collect::<Vec<_>>()).unwrap();
+            let dag = env.stream.clone_htod(&dag_b.iter().map(|v| v * g_scale).collect::<Vec<_>>()).unwrap();
+            let dcp = env.stream.clone_htod(&dcp_b.iter().map(|v| v * g_scale).collect::<Vec<_>>()).unwrap();
+            let dcc = env.stream.clone_htod(&dcc_b.iter().map(|v| v * g_scale).collect::<Vec<_>>()).unwrap();
+            let hg = BrainHeadGradients {
+                d_actor_h: Some(&dah),
+                d_actor_g: Some(&dag),
+                d_critic_proxy_logits: Some(&dcp),
+                d_critic_canon_logits: Some(&dcc),
+                d_veto_ponder: None,
+                d_h_ego_extra: None,
+                d_z_t_extra: None,
+                actor_h_trunk_scale: Some(0.0),
+                critic_trunk_scale: Some(0.25),
+                wm_trunk_scale: None,
+            };
+
+            brain.precision = PrecisionMode::F32Strict;
+            brain.params.zero_grad(&env, &brain.ops).unwrap();
+            let tr = brain.forward(&env, &kernels, &batch, LoopControl::fixed(2)).unwrap();
+            let _ = brain.backward(&env, &kernels, &batch, &tr, &hg).unwrap();
+            let ref_g = env.stream.clone_dtoh(&brain.params.grad_f32).unwrap();
+            let ref_ag = env.stream.clone_dtoh(&tr.actor_g_out).unwrap();
+            drop(tr);
+
+            brain.precision = PrecisionMode::Bf16TensorCore;
+            let mut sc = TrainScratch::new(&env, b, 2).unwrap();
+            sc.enable_bf16_branch(&env, true).unwrap();
+            sc.enable_ffn_f16(&env, FfnF16Mode::FwdDx).unwrap();
+
+            let mut bf16_ref_cos = 0.0f64;
+            for &(nm, bf16_br, f16m) in &[
+                ("fast_bf16_f32br", false, FfnF16Mode::Off),
+                ("fast_bf16_bf16br", true, FfnF16Mode::Off),
+                ("f16_fwddx_f32o", false, FfnF16Mode::FwdDx),
+                ("f16_fwddx_bf16o", true, FfnF16Mode::FwdDx),
+                ("f16_all_f32o", false, FfnF16Mode::All),
+                ("f16_all_bf16o", true, FfnF16Mode::All),
+            ] {
+                sc.coda_cross = true;
+                sc.coda_absorbed = true;
+                sc.bf16_branch = bf16_br;
+                sc.ffn_f16_mode = f16m;
+                brain.params.zero_grad(&env, &brain.ops).unwrap();
+                brain.forward_train_scratch(&env, &kernels, &batch, 2, &mut sc).unwrap();
+                brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+                let g = env.stream.clone_dtoh(&brain.params.grad_f32).unwrap();
+                let ag = env.stream.clone_dtoh(&sc.actor_g.out).unwrap();
+                let (c_all, nr_all) = cos_nr(&ref_g, &g);
+                if nm == "fast_bf16_f32br" { bf16_ref_cos = c_all; }
+                let ag_max = ref_ag.iter().zip(&ag).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                let mut worst = ("", 1.0f64);
+                for (tn, rg) in [
+                    ("pre0.w_gate", layout.prelude[0].w_gate.range()),
+                    ("pre0.w_down", layout.prelude[0].w_down.range()),
+                    ("pre1.w_up", layout.prelude[1].w_up.range()),
+                    ("loop0.w_gate", layout.loop_blocks[0].w_gate.range()),
+                    ("loop0.w_down", layout.loop_blocks[0].w_down.range()),
+                    ("loop1.w_gate", layout.loop_blocks[1].w_gate.range()),
+                    ("loop1.w_down", layout.loop_blocks[1].w_down.range()),
+                    ("loop0.w_q", layout.loop_blocks[0].w_q.range()),
+                    ("glm_w", layout.glm_w.range()),
+                    ("enc_w", layout.enc_w.range()),
+                    ("coda.w_k", layout.coda.w_k.range()),
+                ] {
+                    let (cc, _) = cos_nr(&ref_g[rg.clone()], &g[rg]);
+                    if cc < worst.1 { worst = (tn, cc); }
+                }
+                println!(
+                    "[{tag:18} gs={g_scale:.0e} {nm:16}] cos={c_all:.6} nr={nr_all:.5} ag_max={ag_max:.4e} | worst={}({:.6})",
+                    worst.0, worst.1
+                );
+                if f16m != FfnF16Mode::Off || !bf16_br {
+                    assert!(
+                        c_all > 0.998 && c_all >= bf16_ref_cos - 0.00015,
+                        "{tag} {nm} cos={c_all} vs bf16_ref={bf16_ref_cos}"
+                    );
+                }
+                assert!((0.99..=1.01).contains(&nr_all), "{tag} {nm} nr out of range: {nr_all}");
+            }
+        };
+
+        // 1. Random brain at normal (1.0), tiny PPO (1e-5), and large (1e+4) gradient scales!
+        let mut rand_brain = GpuBrain::new_random(&env, &kernels, 4242, PrecisionMode::Bf16TensorCore).unwrap();
+        for &gs in &[1.0f32, 1e-5f32, 1e4f32] {
+            eval_brain("rand_b64", &mut rand_brain, 64, gs, &mut rng);
+        }
+
+        // 2. Real trained S3 checkpoints at realistic production minibatch b=256 and PPO grad scale 1e-3!
+        for &(tag, p) in &[
+            ("ckpt_stable_i080", "/home/yes/mech/thrive/checkpoints/anchor_s3_fp32_stable_i0080.thrv"),
+            ("ckpt_s3_i0360", "/home/yes/mech/thrive/checkpoints/anchor_s3_i0360.thrv"),
+        ] {
+            let path = std::path::Path::new(p);
+            if path.exists() {
+                let (params, _meta) = crate::checkpoint::load_bf16_checkpoint(&env, &kernels, path).unwrap();
+                let mut cb = GpuBrain::from_params(&env, params, PrecisionMode::Bf16TensorCore).unwrap();
+                eval_brain(tag, &mut cb, 256, 1e-3, &mut rng);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_ffn_f16_ab() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let mut brain = GpuBrain::new_random(&env, &kernels, 2027, PrecisionMode::Bf16TensorCore).unwrap();
+        let mut rng = SplitMix64::new(888);
+        let make_batch = |b: usize, mode: &str, rng: &mut SplitMix64| -> (BrainInputBatch, f64) {
+            let mut x_h = vec![0.0f32; b * N_TOKENS * ENC_IN_DIM];
+            let mut ty_h = vec![0u32; b * N_TOKENS];
+            let mut mk_h = vec![0u32; b * N_TOKENS];
+            let mut tot = 0usize;
+            for bi in 0..b {
+                let len = match mode {
+                    "s3_mix" => { let p = bi % 10; if p < 2 { 17 } else if p < 9 { 19 } else { 21 } }
+                    "s3_fov" => 11 + (bi % 7),
+                    _ => 32,
+                };
+                tot += len;
+                for t in 0..len {
+                    mk_h[bi * N_TOKENS + t] = 1;
+                    ty_h[bi * N_TOKENS + t] = (t % 7) as u32;
+                }
+            }
+            for v in x_h.iter_mut().step_by(7) { *v = (rng.next_f32() - 0.5) * 0.5; }
+            (
+                BrainInputBatch {
+                    batch_size: b,
+                    x_in: env.stream.clone_htod(&x_h).unwrap(),
+                    entity_types: env.stream.clone_htod(&ty_h).unwrap(),
+                    valid_mask: env.stream.clone_htod(&mk_h).unwrap(),
+                    z_prev: env.stream.clone_htod(&vec![0.05f32; b * D_MODEL]).unwrap(),
+                    dt_e: env.stream.clone_htod(&vec![8.0f32 / 120.0; b]).unwrap(),
+                    mirror_flags: vec![false; b],
+                },
+                tot as f64 / b as f64,
+            )
+        };
+        let median = |v: &mut [f64]| { v.sort_by(|a, b| a.total_cmp(b)); v[v.len() / 2] };
+
+        for &mb in &[256usize, 384usize] {
+            let mut sc = TrainScratch::new(&env, mb, 2).unwrap();
+            sc.enable_bf16_branch(&env, true).unwrap();
+            sc.enable_ffn_f16(&env, FfnF16Mode::FwdDx).unwrap();
+            let d_ah = env.alloc_f32(mb * ACTOR_OUT).unwrap();
+            let d_ag = env.alloc_f32(mb * ACTOR_OUT).unwrap();
+            let d_cp = env.alloc_f32(mb * CRITIC_BINS).unwrap();
+            let d_cc = env.alloc_f32(mb * CRITIC_BINS).unwrap();
+            let hg = BrainHeadGradients {
+                d_actor_h: Some(&d_ah),
+                d_actor_g: Some(&d_ag),
+                d_critic_proxy_logits: Some(&d_cp),
+                d_critic_canon_logits: Some(&d_cc),
+                d_veto_ponder: None,
+                d_h_ego_extra: None,
+                d_z_t_extra: None,
+                actor_h_trunk_scale: Some(0.0),
+                critic_trunk_scale: Some(0.25),
+                wm_trunk_scale: None,
+            };
+            let configs = [
+                ("bf16_f32br", false, FfnF16Mode::Off),
+                ("f16_fwddx_f32o", false, FfnF16Mode::FwdDx),
+                ("f16_all_f32o", false, FfnF16Mode::All),
+                ("f16_all_bf16o", true, FfnF16Mode::All),
+            ];
+            for &mode in &["s3_mix", "s3_fov", "dense_32"] {
+                let (batch, avg_t) = make_batch(mb, mode, &mut rng);
+                for &(_, br, fm) in &configs {
+                    sc.coda_cross = true;
+                    sc.coda_absorbed = true;
+                    sc.bf16_branch = br;
+                    sc.ffn_f16_mode = fm;
+                    brain.forward_train_scratch(&env, &kernels, &batch, 2, &mut sc).unwrap();
+                    brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+                }
+                let mut samples = vec![Vec::<f64>::new(); configs.len()];
+                for round in 0..7 {
+                    for idx in 0..configs.len() {
+                        let ci = (idx + round) % configs.len();
+                        let (_, br, fm) = configs[ci];
+                        sc.coda_cross = true;
+                        sc.coda_absorbed = true;
+                        sc.bf16_branch = br;
+                        sc.ffn_f16_mode = fm;
+                        env.sync().unwrap();
+                        let t0 = Instant::now();
+                        for _ in 0..5 {
+                            brain.forward_train_scratch(&env, &kernels, &batch, 2, &mut sc).unwrap();
+                            brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+                        }
+                        env.sync().unwrap();
+                        samples[ci].push(t0.elapsed().as_secs_f64() * 1e3 / 5.0);
+                    }
+                }
+                let base = median(&mut samples[0]);
+                print!("[TRAIN mb={mb} K=2 {mode:8} avg={avg_t:4.1}/32]");
+                for (ci, &(nm, _, _)) in configs.iter().enumerate() {
+                    let m = median(&mut samples[ci]);
+                    print!(" | {nm}={m:.2}ms ({:.3}x)", base / m);
+                }
+                println!();
+            }
+        }
+
+        // Inference b=768 K=2 with MergedLoopWeights: bf16 vs f16_ffn.
+        let bi = 768usize;
+        let mut merged = MergedLoopWeights::new(&env).unwrap();
+        merged.refresh_from_brain(&env, &kernels, &brain, 2).unwrap();
+        let mut isc = InferScratch::new(&env, bi).unwrap();
+        let iconfigs = [
+            ("bf16_f32o_m", false, false),
+            ("f16_f32o_m", false, true),
+            ("f16_bf16o_m", true, true),
+        ];
+        for &mode in &["s3_mix", "dense_32"] {
+            let (batch, avg_t) = make_batch(bi, mode, &mut rng);
+            for &(_, br, f16e) in &iconfigs {
+                isc.coda_cross = true;
+                isc.coda_absorbed = true;
+                isc.bf16_branch = br;
+                isc.ffn_f16_enabled = f16e;
+                brain.forward_infer_merged(&env, &kernels, &merged, &batch, 2, true, &mut isc).unwrap();
+            }
+            let mut samples = vec![Vec::<f64>::new(); iconfigs.len()];
+            for round in 0..7 {
+                for idx in 0..iconfigs.len() {
+                    let ci = (idx + round) % iconfigs.len();
+                    let (_, br, f16e) = iconfigs[ci];
+                    isc.coda_cross = true;
+                    isc.coda_absorbed = true;
+                    isc.bf16_branch = br;
+                    isc.ffn_f16_enabled = f16e;
+                    env.sync().unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..8 {
+                        brain.forward_infer_merged(&env, &kernels, &merged, &batch, 2, true, &mut isc).unwrap();
+                    }
+                    env.sync().unwrap();
+                    samples[ci].push(t0.elapsed().as_secs_f64() * 1e3 / 8.0);
+                }
+            }
+            let base = median(&mut samples[0]);
+            print!("[INFER b={bi} K=2 {mode:8} avg={avg_t:4.1}/32]");
+            for (ci, &(nm, _, _)) in iconfigs.iter().enumerate() {
+                let m = median(&mut samples[ci]);
+                print!(" | {nm}={m:.2}ms ({:.3}x)", base / m);
+            }
+            println!();
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_fast_path_breakdown_and_coda_ab() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let mut brain = GpuBrain::new_random(&env, &kernels, 31415, PrecisionMode::Bf16TensorCore).unwrap();
+        let layout = brain.params.layout.clone();
+        let mb = 256usize;
+        let rows = 4864usize; // s3_mix mb=256 rows_pad (4810 -> pad 4864)
+
+        let mut rng = SplitMix64::new(99);
+        let mut mk_h = vec![0u32; mb * N_TOKENS];
+        let mut ty_h = vec![0u32; mb * N_TOKENS];
+        let mut placed_tot = 0usize;
+        for bi in 0..mb {
+            let len = if bi % 10 < 2 { 17 } else if bi % 10 < 9 { 19 } else { 21 };
+            for t in 0..len {
+                mk_h[bi * N_TOKENS + t] = 1;
+                ty_h[bi * N_TOKENS + t] = (t % 7) as u32;
+                placed_tot += 1;
+            }
+        }
+        let n_valid = placed_tot;
+        let batch = BrainInputBatch {
+            batch_size: mb,
+            x_in: env.stream.clone_htod(&vec![0.1f32; mb * N_TOKENS * ENC_IN_DIM]).unwrap(),
+            entity_types: env.stream.clone_htod(&ty_h).unwrap(),
+            valid_mask: env.stream.clone_htod(&mk_h).unwrap(),
+            z_prev: env.stream.clone_htod(&vec![0.1f32; mb * D_MODEL]).unwrap(),
+            dt_e: env.stream.clone_htod(&vec![8.0f32 / 120.0; mb]).unwrap(),
+            mirror_flags: vec![false; mb],
+        };
+        let mut sc = TrainScratch::new(&env, mb, 2).unwrap();
+        sc.enable_bf16_branch(&env, true).unwrap();
+        sc.enable_ffn_f16(&env, FfnF16Mode::All).unwrap();
+        let d_ag = env.alloc_f32(mb * ACTOR_OUT).unwrap();
+        let hg = BrainHeadGradients {
+            d_actor_h: None, d_actor_g: Some(&d_ag), d_critic_proxy_logits: None,
+            d_critic_canon_logits: None, d_veto_ponder: None, d_h_ego_extra: None,
+            d_z_t_extra: None, actor_h_trunk_scale: None, critic_trunk_scale: None, wm_trunk_scale: None,
+        };
+        // Prime compact index
+        brain.forward_train_scratch(&env, &kernels, &batch, 2, &mut sc).unwrap();
+        env.sync().unwrap();
+
+        fn time_op(env: &CudaEnv, label: &str, reps: usize, mut f: impl FnMut()) -> f64 {
+            for _ in 0..3 { f(); }
+            env.sync().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..reps { f(); }
+            env.sync().unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            println!("  {label:32} {ms:.4} ms");
+            ms
+        }
+
+        println!("=== Per-op fast-path breakdown (mb=256, n_valid={n_valid}, rows_pad={rows}) ===");
+        let blk = &layout.loop_blocks[0];
+        let mut f32_x = env.alloc_f32(rows * D_MODEL).unwrap();
+        let wf = env.alloc_f16(3 * D_FF * D_MODEL).unwrap();
+        let wgu_f16 = wf.slice(0..(2 * D_FF * D_MODEL));
+        let wd_f16 = wf.slice((2 * D_FF * D_MODEL)..(3 * D_FF * D_MODEL));
+        let mut f16_hn2 = env.alloc_f16(rows * D_MODEL).unwrap();
+        let mut f16_uv = env.alloc_f16(rows * 2 * D_FF).unwrap();
+        let mut f16_swi = env.alloc_f16(rows * D_FF).unwrap();
+        let mut f16_dn = env.alloc_f16(rows * D_MODEL).unwrap();
+        let mut f16_duv = env.alloc_f16(rows * 2 * D_FF).unwrap();
+        let mut f16_dw = env.alloc_f16(2 * D_FF * D_MODEL).unwrap();
+        let bf_x = env.alloc_bf16(rows * D_MODEL).unwrap();
+        let mut bf_q = env.alloc_bf16(rows * D_MODEL).unwrap();
+        let mut bf_k = env.alloc_bf16(rows * D_KV).unwrap();
+        let mut f32_y = env.alloc_f32(rows * D_MODEL).unwrap();
+        let mut f32_ir = env.alloc_f32(rows).unwrap();
+        let mut f32_part = env.alloc_f32(rows.div_ceil(32) * D_MODEL).unwrap();
+        let mut f32_bm = env.alloc_f32(128).unwrap();
+        let mut f32_sp = env.alloc_f32(2).unwrap();
+        let mut f32_dw = env.alloc_f32(2 * D_FF * D_MODEL).unwrap();
+        let wn = brain.params.w_f32.slice(blk.norm_attn_in.range());
+        let wq = brain.params.w_bf16.slice(blk.w_q.range());
+        let wk = brain.params.w_bf16.slice(blk.w_k.range());
+        let scale = 1.0 / (D_H as f32).sqrt();
+
+        time_op(&env, "compact_valid_tokens + sync", 30, || {
+            let _ = sc.compact.build(&env, &brain.ops, &batch.valid_mask, &batch.entity_types, &mut sc.ego_mask, mb).unwrap();
+        });
+        time_op(&env, "ffn w_f32->f16 (4 trunk blks)", 30, || {
+            let fw = sc.wk.ffn_f16.as_mut().unwrap();
+            for i in 0..4 {
+                let s = brain.params.w_f32.slice(blk.w_ffn_all_range());
+                brain.ops.f32_to_f16_sat_vec(&env, &s, &mut fw.w_f16[i], 3 * D_FF * D_MODEL).unwrap();
+            }
+        });
+        time_op(&env, "fwd f16 gate+up (1536x256)", 30, || {
+            env.gemm_f16_acc16(false, true, rows, 2 * D_FF, D_MODEL, 1.0, &f16_hn2, &wgu_f16, 0.0, &mut f16_uv).unwrap();
+        });
+        time_op(&env, "fwd swiglu_paired_f16", 30, || {
+            brain.ops.swiglu_fwd_paired_f16(&env, &f16_uv, &mut f16_swi, rows, D_FF).unwrap();
+        });
+        time_op(&env, "fwd f16 down (256x768)", 30, || {
+            env.gemm_f16_acc16(false, true, rows, D_MODEL, D_FF, 1.0, &f16_swi, &wd_f16, 0.0, &mut f16_dn).unwrap();
+        });
+        time_op(&env, "bwd swiglu_paired_f16", 30, || {
+            brain.ops.swiglu_bwd_paired_f16(&env, &f16_swi, &f16_uv, &mut f16_duv, rows, D_FF).unwrap();
+        });
+        time_op(&env, "bwd f16 dx_gu (256x1536)", 30, || {
+            env.gemm_f16_acc16(false, false, rows, D_MODEL, 2 * D_FF, 1.0, &f16_duv, &wgu_f16, 0.0, &mut f16_hn2).unwrap();
+        });
+        time_op(&env, "bwd f16 dw_gu (1536x256)", 30, || {
+            env.gemm_f16_acc16(true, false, 2 * D_FF, D_MODEL, rows, 1.0, &f16_duv, &f16_hn2, 0.0, &mut f16_dw).unwrap();
+        });
+        time_op(&env, "bwd f16 accum_scaled (gu)", 30, || {
+            brain.ops.accum_dev_scaled_f16_to_f32(&env, &mut f32_dw, &f16_dw, &f32_sp, 1.0, 2 * D_FF * D_MODEL).unwrap();
+        });
+        time_op(&env, "bwd pow2_scale (2 stages)", 30, || {
+            brain.ops.compute_pow2_scale_f32(&env, &f32_x, &mut f32_bm, &mut f32_sp, n_valid * D_MODEL, 1.0).unwrap();
+        });
+        time_op(&env, "fwd q/o bf16 (256x256)", 30, || {
+            env.gemm_bf16(false, true, rows, D_MODEL, D_MODEL, 1.0, &bf_x, &wq, 0.0, &mut bf_q).unwrap();
+        });
+        time_op(&env, "fwd k/v bf16 (128x256)", 30, || {
+            env.gemm_bf16(false, true, rows, D_KV, D_MODEL, 1.0, &bf_x, &wk, 0.0, &mut bf_k).unwrap();
+        });
+        time_op(&env, "bwd dw_q bf16->f32 (256x256)", 30, || {
+            env.gemm_bf16_to_f32(true, false, D_MODEL, D_MODEL, rows, 1.0, &bf_q, &bf_x, 0.0, &mut f32_dw).unwrap();
+        });
+        time_op(&env, "bwd dw_k bf16->f32 (128x256)", 30, || {
+            env.gemm_bf16_to_f32(true, false, D_KV, D_MODEL, rows, 1.0, &bf_k, &bf_x, 0.0, &mut f32_dw).unwrap();
+        });
+        let mut bf_o = env.alloc_bf16(rows * D_MODEL).unwrap();
+        let mut lse_t = env.alloc_f32(mb * H_Q * N_TOKENS).unwrap();
+        time_op(&env, "fwd fa2 ragged bf16", 30, || {
+            kernels.entity_fa2_fwd_bf16_ragged(&env, &bf_q, &bf_k, &bf_k, &sc.compact.sample_offsets, &mut bf_o, &mut lse_t, mb, H_Q, H_KV, n_valid, rows, scale).unwrap();
+        });
+        time_op(&env, "fwd post->next_f16 (bf16 raw)", 30, || {
+            brain.ops.fused_post_to_next_in_compact_bf16_to_f16(&env, &f32_x, &bf_q, &wn, &wn, &mut f32_y, &mut f16_hn2, Some(&mut f32_ir), None, n_valid, rows, 1.0, RMS_EPS).unwrap();
+        });
+        time_op(&env, "bwd rmsnorm_256_to_bf16", 30, || {
+            let mut dw_sl = f32_dw.slice_mut(0..D_MODEL);
+            brain.ops.rmsnorm_bwd_256_to_bf16_bf16_x(&env, &kernels, &f32_x, &bf_q, &wn, &f32_ir, &mut bf_o, &mut f32_part, &mut dw_sl, n_valid, rows, 1.0).unwrap();
+        });
+        time_op(&env, "bwd rmsnorm_256_add_resid", 30, || {
+            let mut dw_sl = f32_dw.slice_mut(0..D_MODEL);
+            brain.ops.rmsnorm_bwd_256_add_resid_f32(&env, &kernels, &f32_x, &f32_x, &wn, &f32_ir, Some(&f32_x), None, &mut f32_y, &mut f32_part, &mut dw_sl, n_valid).unwrap();
+        });
+        time_op(&env, "lora_merge_layer (768x256)", 30, || {
+            let l = &layout.lora[0][0];
+            let p = &brain.params.w_f32;
+            brain.ops.lora_merge_layer_to_bf16(
+                &env, &p.slice(blk.w_q.range()), &p.slice(l.q_a.range()), &p.slice(l.q_b.range()),
+                &p.slice(blk.w_k.range()), &p.slice(l.k_a.range()), &p.slice(l.k_b.range()),
+                &p.slice(blk.w_v.range()), &p.slice(l.v_a.range()), &p.slice(l.v_b.range()),
+                &p.slice(blk.w_o.range()), &p.slice(l.o_a.range()), &p.slice(l.o_b.range()),
+                &mut sc.loop_slots[0].w_eff_b0, LORA_RANK,
+            ).unwrap();
+        });
+        time_op(&env, "lora_fold_dw (256x256)", 30, || {
+            let l = &layout.lora[0][0];
+            let a = brain.params.w_f32.slice(l.q_a.range());
+            let b_w = brain.params.w_f32.slice(l.q_b.range());
+            let mut dwb = f32_y.slice_mut(0..D_MODEL * D_MODEL);
+            let (mut da, mut rest) = f32_x.split_at_mut(LORA_RANK * D_MODEL);
+            let mut db = rest.slice_mut(0..LORA_RANK * D_MODEL);
+            brain.ops.lora_fold_dw_f32(&env, &f32_dw, &a, &b_w, &mut dwb, &mut da, &mut db, D_MODEL, LORA_RANK).unwrap();
+        });
+
+        // Interleaved coda absorbed vs standard in full train step (f16_all_bf16o):
+        let (mut ts_std, mut ts_abs) = (vec![], vec![]);
+        for r in 0..9 {
+            for &abs in if r % 2 == 0 { &[false, true] } else { &[true, false] } {
+                sc.coda_absorbed = abs;
+                env.sync().unwrap();
+                let t0 = Instant::now();
+                for _ in 0..8 {
+                    brain.forward_train_scratch(&env, &kernels, &batch, 2, &mut sc).unwrap();
+                    brain.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+                }
+                env.sync().unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / 8.0;
+                if abs { ts_abs.push(ms); } else { ts_std.push(ms); }
+            }
+        }
+        ts_std.sort_by(|a, b| a.total_cmp(b));
+        ts_abs.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[CODA A/B mb=256 s3_mix f16_all] std={:.2}ms | absorbed={:.2}ms | ratio={:.3}x",
+            ts_std[4], ts_abs[4], ts_std[4] / ts_abs[4]
+        );
+        // Release mb=256 buffers before running the mb=384 F32Strict stress check (KS-2 headroom).
+        drop((sc, batch, bf_o, lse_t, f32_x, f32_y, f32_ir, f32_part, f32_bm, f32_sp, f32_dw));
+        drop((bf_x, bf_q, bf_k, f16_hn2, f16_uv, f16_swi, f16_dn, f16_duv, f16_dw, wgu_f16, wd_f16));
+        drop(d_ag);
+        drop(brain);
+
+        // Stress-test F16 dW overflow & per-tensor precision on adversarial identical-rows mb=384 dense_32 (K=12288)!
+        let _ = rng.next_f32();
+        let ckpt_p = std::path::Path::new("/home/yes/mech/thrive/checkpoints/anchor_s3_i0360.thrv");
+        if ckpt_p.exists() {
+            let (params, _) = crate::checkpoint::load_bf16_checkpoint(&env, &kernels, ckpt_p).unwrap();
+            let mut cb = GpuBrain::from_params(&env, params, PrecisionMode::F32Strict).unwrap();
+            let mb3 = 384usize;
+            let one_x: Vec<f32> = (0..N_TOKENS * ENC_IN_DIM).map(|i| ((i as f32) * 0.37).sin() * 1.5).collect();
+            let mut all_x = Vec::with_capacity(mb3 * one_x.len());
+            for _ in 0..mb3 { all_x.extend_from_slice(&one_x); }
+            let b3 = BrainInputBatch {
+                batch_size: mb3,
+                x_in: env.stream.clone_htod(&all_x).unwrap(),
+                entity_types: env.stream.clone_htod(&vec![0u32; mb3 * N_TOKENS]).unwrap(),
+                valid_mask: env.stream.clone_htod(&vec![1u32; mb3 * N_TOKENS]).unwrap(),
+                z_prev: env.stream.clone_htod(&vec![0.3f32; mb3 * D_MODEL]).unwrap(),
+                dt_e: env.stream.clone_htod(&vec![8.0f32 / 120.0; mb3]).unwrap(),
+                mirror_flags: vec![false; mb3],
+            };
+            let dag3 = env.stream.clone_htod(&vec![0.01f32; mb3 * ACTOR_OUT]).unwrap();
+            let hg3 = BrainHeadGradients {
+                d_actor_h: None, d_actor_g: Some(&dag3), d_critic_proxy_logits: None,
+                d_critic_canon_logits: None, d_veto_ponder: None, d_h_ego_extra: None,
+                d_z_t_extra: None, actor_h_trunk_scale: None, critic_trunk_scale: None, wm_trunk_scale: None,
+            };
+            cb.params.zero_grad(&env, &cb.ops).unwrap();
+            let tr = cb.forward(&env, &kernels, &b3, LoopControl::fixed(2)).unwrap();
+            let _ = cb.backward(&env, &kernels, &b3, &tr, &hg3).unwrap();
+            let g_ref = env.stream.clone_dtoh(&cb.params.grad_f32).unwrap();
+            drop(tr);
+
+            cb.precision = PrecisionMode::Bf16TensorCore;
+            let mut sc3 = TrainScratch::new(&env, mb3, 2).unwrap();
+            sc3.enable_bf16_branch(&env, true).unwrap();
+            sc3.enable_ffn_f16(&env, FfnF16Mode::All).unwrap();
+            for &(nm, fm) in &[("f16_fwddx", FfnF16Mode::FwdDx), ("f16_all", FfnF16Mode::All)] {
+                sc3.ffn_f16_mode = fm;
+                cb.params.zero_grad(&env, &cb.ops).unwrap();
+                cb.forward_train_scratch(&env, &kernels, &b3, 2, &mut sc3).unwrap();
+                cb.backward_train_scratch(&env, &kernels, &b3, &mut sc3, &hg3, false).unwrap();
+                let g = env.stream.clone_dtoh(&cb.params.grad_f32).unwrap();
+                let nonfin = g.iter().filter(|v| !v.is_finite()).count();
+                let (mut d, mut n1, mut n2) = (0.0f64, 0.0f64, 0.0f64);
+                for (&x, &y) in g_ref.iter().zip(&g) {
+                    if y.is_finite() { d += x as f64 * y as f64; n1 += (x as f64).powi(2); n2 += (y as f64).powi(2); }
+                }
+                let cos = d / (n1.sqrt() * n2.sqrt()).max(1e-30);
+                println!("[WORST-CASE IDENTICAL K=12288 ckpt_i0360 {nm}] nonfin={nonfin} cos={cos:.6} nr={:.5}", n2.sqrt() / n1.sqrt().max(1e-30));
+            }
+        }
+    }
+
+    #[test]
+    fn ppo_rollout_vs_train_kl_ratio_drift_and_determinism_and_vram() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 required");
+        let kernels = KernelBank::new(&env).expect("KernelBank");
+        let layout = crate::params::BrainLayout::build();
+
+        // Exact `768bb16` baseline allocation formulas (verified from git show 768bb16).
+        let baseline_train_bytes = |mb: usize, mk: usize| -> usize {
+            let rows = mb * N_TOKENS;
+            let block_b = |has_lora: bool| -> usize {
+                let lora = if has_lora { 4 * rows * LORA_RANK * 2 } else { 0 };
+                lora
+                    + (4 * rows * D_MODEL + 4 * rows + mb * H_Q * N_TOKENS) * 4
+                    + (4 * rows * D_MODEL + 2 * rows * D_KV + 3 * rows * D_FF) * 2
+            };
+            let loop_b = (4 * rows * D_MODEL + rows) * 4 + (rows * D_MODEL) * 2 + 2 * block_b(true);
+            let mlp_b = |h: usize, o: usize| (2 * mb * h + mb * o) * 4;
+            let max_mlp_hid = D_MODEL.max(VETO_HIDDEN);
+            let wk_b = (9 * rows * D_MODEL
+                + 3 * mb * H_EGO_DIM
+                + 13 * mb * D_MODEL
+                + 2 * mb * max_mlp_hid
+                + mb * WORLD_IN_DIM
+                + 2 * D_MODEL
+                + layout.enc_w.len
+                + layout.enc_b.len
+                + layout.type_embed.len)
+                * 4
+                + (2 * rows * D_MODEL + 2 * rows * D_KV + 3 * rows * D_FF + rows * LORA_RANK) * 2;
+            (7 * rows * D_MODEL
+                + 2 * rows
+                + 13 * mb * D_MODEL
+                + mb
+                + mb * H_EGO_DIM
+                + mb * WORLD_IN_DIM)
+                * 4
+                + 2 * block_b(false)
+                + mk * loop_b
+                + block_b(false)
+                + mlp_b(layout.actor_h.w1.rows, ACTOR_OUT)
+                + mlp_b(layout.actor_g.w1.rows, ACTOR_OUT)
+                + mlp_b(layout.critic_proxy.w1.rows, CRITIC_BINS)
+                + mlp_b(layout.critic_canon.w1.rows, CRITIC_BINS)
+                + mlp_b(VETO_HIDDEN, VETO_OUT)
+                + mlp_b(layout.world_model.w1.rows, WORLD_PRED_DIM)
+                + wk_b
+        };
+        let baseline_infer_bytes = |mb: usize| -> usize {
+            let rows = mb * N_TOKENS;
+            (8 * rows * D_MODEL
+                + rows
+                + mb * H_Q * N_TOKENS
+                + 15 * mb * D_MODEL
+                + 2 * mb * VETO_HIDDEN
+                + mb * H_EGO_DIM
+                + 2 * mb * ACTOR_OUT
+                + 2 * mb * CRITIC_BINS
+                + 3 * mb
+                + mb * VETO_OUT)
+                * 4
+                + (3 * rows * D_MODEL + 2 * rows * D_KV + rows * LORA_RANK + 3 * rows * D_FF) * 2
+        };
+
+        for &(mb, mk) in &[(256usize, 2usize), (384usize, 2usize)] {
+            let sc = TrainScratch::new(&env, mb, mk).unwrap();
+            let base = baseline_train_bytes(mb, mk);
+            let now = sc.vram_bytes();
+            let saved_mib = (base as f64 - now as f64) / (1024.0 * 1024.0);
+            println!(
+                "[VRAM TrainScratch mb={mb} K={mk}] baseline_768bb16={:.2} MiB | lean_default={:.2} MiB | delta={:+.2} MiB",
+                base as f64 / (1024.0 * 1024.0),
+                now as f64 / (1024.0 * 1024.0),
+                -saved_mib,
+            );
+            if sc.coda_cross && sc.coda_absorbed && sc.ffn_f16_mode == FfnF16Mode::All && sc.bf16_branch {
+                assert!(now < base, "lean TrainScratch should use less VRAM than 768bb16 baseline");
+            }
+        }
+        {
+            let isc = InferScratch::new(&env, 768).unwrap();
+            let base = baseline_infer_bytes(768);
+            let now = isc.vram_bytes();
+            println!(
+                "[VRAM InferScratch b=768] baseline_768bb16={:.2} MiB | lean_default={:.2} MiB | delta={:+.2} MiB",
+                base as f64 / (1024.0 * 1024.0),
+                now as f64 / (1024.0 * 1024.0),
+                (now as f64 - base as f64) / (1024.0 * 1024.0),
+            );
+            if isc.ffn_f16_enabled && isc.bf16_branch {
+                assert!(now < base, "lean InferScratch should use less VRAM than 768bb16 baseline");
+            }
+        }
+
+        // Exact Lanczos ln(Gamma(z)) for Beta(alpha, beta) log-pdf (PPO starting ratio drift).
+        fn ln_gamma(z: f64) -> f64 {
+            const C: [f64; 9] = [
+                0.99999999999980993,
+                676.5203681218851,
+                -1259.1392167224028,
+                771.32342877765313,
+                -176.61502916214059,
+                12.507343278686905,
+                -0.13857109526572012,
+                9.9843695780195716e-6,
+                1.5056327351493116e-7,
+            ];
+            let z = z - 1.0;
+            let mut x = C[0];
+            for (i, &c) in C.iter().enumerate().skip(1) {
+                x += c / (z + i as f64);
+            }
+            let t = z + 7.5;
+            0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
+        }
+        let softplus = |v: f32| -> f64 {
+            let x = v as f64;
+            if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
+        };
+        let sigmoid = |v: f32| -> f64 {
+            let x = v as f64;
+            if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) }
+        };
+        let joint_logp = |logits: &[f32], u_cont: &[f64; 6], y_bin: &[bool; 5]| -> f64 {
+            let mut lp = 0.0f64;
+            for i in 0..6 {
+                let a = softplus(logits[2 * i]) + 1.0;
+                let b = softplus(logits[2 * i + 1]) + 1.0;
+                let u = u_cont[i];
+                let ln_beta = ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b);
+                lp += (a - 1.0) * u.ln() + (b - 1.0) * (1.0 - u).ln() - ln_beta;
+            }
+            for j in 0..5 {
+                let p = sigmoid(logits[12 + j]).clamp(1e-7, 1.0 - 1e-7);
+                lp += if y_bin[j] { p.ln() } else { (1.0 - p).ln() };
+            }
+            lp
+        };
+        let eval_kl_ratio = |p_logits: &[f32], q_logits: &[f32], b: usize| -> (f64, f64, f64, f64) {
+            let mut r_rng = SplitMix64::new(7777);
+            let mut max_dr = 0.0f64;
+            let mut mean_dr = 0.0f64;
+            let mut mean_kl = 0.0f64;
+            let mut max_logit = 0.0f64;
+            for bi in 0..b {
+                let p = &p_logits[bi * ACTOR_OUT..(bi + 1) * ACTOR_OUT];
+                let q = &q_logits[bi * ACTOR_OUT..(bi + 1) * ACTOR_OUT];
+                for k in 0..ACTOR_OUT {
+                    max_logit = max_logit.max((p[k] - q[k]).abs() as f64);
+                }
+                let mut u = [0.5f64; 6];
+                for ui in &mut u { *ui = 0.05 + 0.90 * (r_rng.next_f32() as f64); }
+                let mut yb = [false; 5];
+                for ybi in &mut yb { *ybi = r_rng.next_f32() > 0.5; }
+                let d_lp = joint_logp(p, &u, &yb) - joint_logp(q, &u, &yb);
+                let dr = (d_lp.exp() - 1.0).abs();
+                mean_dr += dr;
+                max_dr = max_dr.max(dr);
+                // Exact binary Bernoulli KL + continuous Beta mean/concentration KL proxy.
+                let mut kl = 0.0f64;
+                for i in 0..6 {
+                    let a0 = softplus(q[2 * i]) + 1.0;
+                    let b0 = softplus(q[2 * i + 1]) + 1.0;
+                    let a1 = softplus(p[2 * i]) + 1.0;
+                    let b1 = softplus(p[2 * i + 1]) + 1.0;
+                    let dm = a1 / (a1 + b1) - a0 / (a0 + b0);
+                    let ds = (a1 + b1).ln() - (a0 + b0).ln();
+                    kl += 0.5 * (dm * dm * 4.0 + ds * ds * 0.25);
+                }
+                for j in 0..5 {
+                    let p0 = sigmoid(q[12 + j]).clamp(1e-7, 1.0 - 1e-7);
+                    let p1 = sigmoid(p[12 + j]).clamp(1e-7, 1.0 - 1e-7);
+                    kl += p1 * (p1 / p0).ln() + (1.0 - p1) * ((1.0 - p1) / (1.0 - p0)).ln();
+                }
+                mean_kl += kl;
+            }
+            (mean_dr / b as f64, max_dr, mean_kl / b as f64, max_logit)
+        };
+
+        let mut rng = SplitMix64::new(314159);
+        let b = 256usize;
+        let mut x_h = vec![0.0f32; b * N_TOKENS * ENC_IN_DIM];
+        let mut ty_h = vec![0u32; b * N_TOKENS];
+        let mut mk_h = vec![0u32; b * N_TOKENS];
+        for bi in 0..b {
+            let p = bi % 10;
+            let len = if p < 2 { 17 } else if p < 9 { 19 } else { 21 };
+            for t in 0..len {
+                mk_h[bi * N_TOKENS + t] = 1;
+                ty_h[bi * N_TOKENS + t] = (t % 7) as u32;
+                for f in 0..ENC_IN_DIM {
+                    x_h[(bi * N_TOKENS + t) * ENC_IN_DIM + f] = (rng.next_f32() - 0.5) * 0.8;
+                }
+            }
+        }
+        let batch = BrainInputBatch {
+            batch_size: b,
+            x_in: env.stream.clone_htod(&x_h).unwrap(),
+            entity_types: env.stream.clone_htod(&ty_h).unwrap(),
+            valid_mask: env.stream.clone_htod(&mk_h).unwrap(),
+            z_prev: env.stream.clone_htod(&(0..b * D_MODEL).map(|_| (rng.next_f32() - 0.5) * 0.2).collect::<Vec<_>>()).unwrap(),
+            dt_e: env.stream.clone_htod(&vec![8.0f32 / 120.0; b]).unwrap(),
+            mirror_flags: vec![false; b],
+        };
+        let dag = env.stream.clone_htod(&(0..b * ACTOR_OUT).map(|_| (rng.next_f32() - 0.5) * 1e-3).collect::<Vec<_>>()).unwrap();
+        let dcp = env.stream.clone_htod(&(0..b * CRITIC_BINS).map(|_| (rng.next_f32() - 0.5) * 1e-3).collect::<Vec<_>>()).unwrap();
+        let hg = BrainHeadGradients {
+            d_actor_h: None,
+            d_actor_g: Some(&dag),
+            d_critic_proxy_logits: Some(&dcp),
+            d_critic_canon_logits: None,
+            d_veto_ponder: None,
+            d_h_ego_extra: None,
+            d_z_t_extra: None,
+            actor_h_trunk_scale: None,
+            critic_trunk_scale: Some(0.25),
+            wm_trunk_scale: None,
+        };
+
+        let check_brain = |tag: &str, br: &mut GpuBrain| {
+            br.precision = PrecisionMode::F32Strict;
+            let tr = br.forward(&env, &kernels, &batch, LoopControl::fixed(2)).unwrap();
+            let ag_f32 = env.stream.clone_dtoh(&tr.actor_g_out).unwrap();
+            drop(tr);
+
+            br.precision = PrecisionMode::Bf16TensorCore;
+            let mut merged = MergedLoopWeights::new(&env).unwrap();
+            merged.refresh_from_brain(&env, &kernels, br, 2).unwrap();
+            let mut isc = InferScratch::new(&env, b).unwrap();
+            let mut sc = TrainScratch::new(&env, b, 2).unwrap();
+
+            br.forward_infer_merged(&env, &kernels, &merged, &batch, 2, true, &mut isc).unwrap();
+            let ag_inf1 = env.stream.clone_dtoh(&isc.actor_g_out).unwrap();
+            let vp_inf = env.stream.clone_dtoh(&isc.v_proxy).unwrap();
+            br.forward_infer_merged(&env, &kernels, &merged, &batch, 2, true, &mut isc).unwrap();
+            let ag_inf2 = env.stream.clone_dtoh(&isc.actor_g_out).unwrap();
+            assert_eq!(ag_inf1, ag_inf2, "{tag}: InferScratch not bit-deterministic!");
+
+            br.params.zero_grad(&env, &br.ops).unwrap();
+            br.forward_train_scratch(&env, &kernels, &batch, 2, &mut sc).unwrap();
+            br.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+            let ag_tr1 = env.stream.clone_dtoh(&sc.actor_g.out).unwrap();
+            let g_tr1 = env.stream.clone_dtoh(&br.params.grad_f32).unwrap();
+
+            br.params.zero_grad(&env, &br.ops).unwrap();
+            br.forward_train_scratch(&env, &kernels, &batch, 2, &mut sc).unwrap();
+            br.backward_train_scratch(&env, &kernels, &batch, &mut sc, &hg, false).unwrap();
+            let ag_tr2 = env.stream.clone_dtoh(&sc.actor_g.out).unwrap();
+            let g_tr2 = env.stream.clone_dtoh(&br.params.grad_f32).unwrap();
+            assert_eq!(ag_tr1, ag_tr2, "{tag}: TrainScratch forward not bit-deterministic!");
+            assert_eq!(g_tr1, g_tr2, "{tag}: TrainScratch backward not bit-deterministic!");
+            assert!(g_tr1.iter().all(|v| v.is_finite()), "{tag}: non-finite gradient!");
+
+            // Compute critic proxy expected value from TrainScratch logits to compare with rollout.
+            let mut vp_tr_dev = env.alloc_f32(b).unwrap();
+            br.ops.hl_gauss_critic_fwd_bwd(
+                &env, &sc.critic_proxy.out, None, &mut vp_tr_dev, None, None, b,
+                CRITIC_BINS, CRITIC_V_MIN, CRITIC_V_MAX, CRITIC_SIGMA, 1.0,
+            ).unwrap();
+            let vp_tr = env.stream.clone_dtoh(&vp_tr_dev).unwrap();
+            let vp_max_diff = vp_tr.iter().zip(&vp_inf).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+
+            let (mean_dr_rt, max_dr_rt, kl_rt, max_l_rt) = eval_kl_ratio(&ag_tr1, &ag_inf1, b);
+            let (mean_dr_f32, max_dr_f32, kl_f32, max_l_f32) = eval_kl_ratio(&ag_tr1, &ag_f32, b);
+            println!(
+                "[PPO-DRIFT {tag:16}] train-vs-rollout: mean|r-1|={mean_dr_rt:.3e} max|r-1|={max_dr_rt:.3e} kl={kl_rt:.3e} max_logit={max_l_rt:.3e} max|dv|={vp_max_diff:.3e} | train-vs-f32: mean|r-1|={mean_dr_f32:.3e} max|r-1|={max_dr_f32:.3e} kl={kl_f32:.3e} max_logit={max_l_f32:.3e} | BIT-EXACT"
+            );
+            // Rollout (MergedLoopWeights, BF16 CfC) vs train (F32 CfC) ratio drift must be << PPO clip (0.2).
+            assert!(mean_dr_rt < 0.02 && max_dr_rt < 0.15 && kl_rt < 1e-3, "{tag}: rollout/train PPO drift too high");
+            assert!(kl_f32 < 2e-2, "{tag}: train vs F32Strict KL too high: {kl_f32}");
+        };
+
+        let mut rand_br = GpuBrain::new_random(&env, &kernels, 9001, PrecisionMode::Bf16TensorCore).unwrap();
+        check_brain("rand_b256", &mut rand_br);
+        drop(rand_br);
+        for &(tag, p) in &[
+            ("ckpt_stable_i080", "/home/yes/mech/thrive/checkpoints/anchor_s3_fp32_stable_i0080.thrv"),
+            ("ckpt_s3_i0360", "/home/yes/mech/thrive/checkpoints/anchor_s3_i0360.thrv"),
+        ] {
+            let path = std::path::Path::new(p);
+            if path.exists() {
+                let (params, _) = crate::checkpoint::load_bf16_checkpoint(&env, &kernels, path).unwrap();
+                let mut cb = GpuBrain::from_params(&env, params, PrecisionMode::Bf16TensorCore).unwrap();
+                check_brain(tag, &mut cb);
+            }
+        }
     }
 }

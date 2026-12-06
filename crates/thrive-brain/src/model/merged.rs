@@ -47,14 +47,14 @@ impl MergedLoopWeights {
         (q0..k0, k0..v0, v0..o0, o0..o0 + Self::O_LEN)
     }
 
-    /// Recompute `W_eff = W_base + B @ A` for passes `0..k_max_needed` (`<= K_MAX`) in `< 0.2 ms`.
+    /// Recompute `W_eff = bf16(W_base + B @ A)` in exact FP32 for passes `0..k_max_needed` (`<= K_MAX`).
     pub fn refresh_from_weights(
         &mut self,
         env: &CudaEnv,
         kernels: &KernelBank,
         layout: &crate::params::BrainLayout,
         w_f32: &CudaSlice<f32>,
-        w_bf16: &CudaSlice<half::bf16>,
+        _w_bf16: &CudaSlice<half::bf16>,
         k_max_needed: usize,
     ) -> Result<()> {
         let k_lim = k_max_needed.clamp(1, K_MAX);
@@ -76,9 +76,9 @@ impl MergedLoopWeights {
                     let len = out_d * in_d;
                     env.stream
                         .memcpy_dtod(&w_f32.slice(w_s.range()), &mut tmp_f32.slice_mut(0..len))?;
-                    let b_m = w_bf16.slice(b_s.range());
-                    let a_m = w_bf16.slice(a_s.range());
-                    env.gemm_bf16_to_f32(
+                    let b_m = w_f32.slice(b_s.range());
+                    let a_m = w_f32.slice(a_s.range());
+                    env.gemm_f32_strict(
                         false,
                         false,
                         out_d,
@@ -104,21 +104,44 @@ impl MergedLoopWeights {
         Ok(())
     }
 
+    /// Recompute `W_eff = bf16(W_base + B @ A)` using the exact same single-launch FP32 kernel as
+    /// [`TrainScratch`] (`1` launch per layer instead of `12`, bit-identical `W_eff` for PPO).
     pub fn refresh_from_brain(
         &mut self,
         env: &CudaEnv,
-        kernels: &KernelBank,
+        _kernels: &KernelBank,
         brain: &GpuBrain,
         k_max_needed: usize,
     ) -> Result<()> {
-        self.refresh_from_weights(
-            env,
-            kernels,
-            &brain.params.layout,
-            &brain.params.w_f32,
-            &brain.params.w_bf16,
-            k_max_needed,
-        )
+        let k_lim = k_max_needed.clamp(1, K_MAX);
+        let layout = &brain.params.layout;
+        let w = &brain.params.w_f32;
+        for k in 0..k_lim {
+            for layer in 0..2 {
+                let blk = &layout.loop_blocks[layer];
+                let l = &layout.lora[k][layer];
+                let base = (k * 2 + layer) * Self::PER_BLOCK;
+                let mut dst = self.buf_bf16.slice_mut(base..(base + Self::PER_BLOCK));
+                brain.ops.lora_merge_layer_to_bf16(
+                    env,
+                    &w.slice(blk.w_q.range()),
+                    &w.slice(l.q_a.range()),
+                    &w.slice(l.q_b.range()),
+                    &w.slice(blk.w_k.range()),
+                    &w.slice(l.k_a.range()),
+                    &w.slice(l.k_b.range()),
+                    &w.slice(blk.w_v.range()),
+                    &w.slice(l.v_a.range()),
+                    &w.slice(l.v_b.range()),
+                    &w.slice(blk.w_o.range()),
+                    &w.slice(l.o_a.range()),
+                    &w.slice(l.o_b.range()),
+                    &mut dst,
+                    LORA_RANK,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn refresh_from_snapshot(

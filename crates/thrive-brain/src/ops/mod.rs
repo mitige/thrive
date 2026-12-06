@@ -5,10 +5,14 @@ use anyhow::Result;
 use cudarc::driver::CudaFunction;
 use thrive_cuda::CudaEnv;
 
+mod compact;
 mod elementwise;
 mod entity;
+mod ffn_f16;
 mod fused;
 mod routing;
+
+pub use compact::COMPACT_BWD_RPB;
 
 pub const BRAIN_OPS_CU: &str = include_str!("../kernels/brain_ops.cu");
 
@@ -65,6 +69,51 @@ pub struct BrainOps {
     fused_add_resid_mask_f32: CudaFunction,
     gather_ego_mask_u32: CudaFunction,
     fused_add_ego_resid_mask_f32: CudaFunction,
+    compact_valid_tokens_u32: CudaFunction,
+    fused_entity_encode_compact_fwd: CudaFunction,
+    entity_type_rmsnorm_bwd_dx_compact_f32: CudaFunction,
+    entity_type_rmsnorm_bwd_dw_bucketed_f32: CudaFunction,
+    entity_encode_bwd_params_bucketed_f32: CudaFunction,
+    pool_concat_cfc_in_ragged_f32: CudaFunction,
+    pool_concat_cfc_in_bwd_ragged_f32: CudaFunction,
+    broadcast_add_compact_f32: CudaFunction,
+    broadcast_add_bwd_dz_ragged_f32: CudaFunction,
+    gather_ego_compact_f32_bf16: CudaFunction,
+    scatter_add_ego_compact_f32: CudaFunction,
+    extract_ego_concat_compact_f32: CudaFunction,
+    extract_ego_concat_compact_bwd_f32: CudaFunction,
+    lora_merge_layer_to_bf16: CudaFunction,
+    lora_fold_dw_db_f32: CudaFunction,
+    fused_post_to_next_in_compact_f32: CudaFunction,
+    fused_post_to_next_in_compact_bf16_raw: CudaFunction,
+    fused_rmsnorm_resid_compact_f32: CudaFunction,
+    fused_rmsnorm_resid_compact_bf16_raw: CudaFunction,
+    fused_rmsnorm_to_bf16_compact: CudaFunction,
+    fused_inkling_to_norm_bf16_compact: CudaFunction,
+    fused_glm_write_bias_compact_fwd: CudaFunction,
+    fused_glm_write_bias_compact_bf16_fwd: CudaFunction,
+    rmsnorm_bwd_256_to_bf16_f32: CudaFunction,
+    rmsnorm_bwd_256_to_bf16_bf16_x: CudaFunction,
+    rmsnorm_bwd_256_add_resid_f32: CudaFunction,
+    rmsnorm_bwd_256_add_ego_resid_f32: CudaFunction,
+    fused_glm_write_bias_bwd_256_to_bf16: CudaFunction,
+    fused_glm_write_bias_bwd_256_bf16_to_bf16: CudaFunction,
+    fused_inkling_bwd_256: CudaFunction,
+    fused_attn_post_to_ffn_in_train_bf16_raw: CudaFunction,
+    fused_rmsnorm_resid_mask_train_bf16_raw: CudaFunction,
+    f32_to_f16_sat_vec: CudaFunction,
+    max_abs_f32_stage1: CudaFunction,
+    pow2_scale_stage2: CudaFunction,
+    swiglu_fwd_paired_f16: CudaFunction,
+    swiglu_bwd_paired_f16: CudaFunction,
+    fused_post_to_next_in_compact_f32_to_f16: CudaFunction,
+    fused_post_to_next_in_compact_bf16_to_f16: CudaFunction,
+    fused_post_to_next_in_compact_f16_raw: CudaFunction,
+    fused_rmsnorm_resid_compact_f16_raw: CudaFunction,
+    rmsnorm_bwd_256_to_f16_f16_x_dyn: CudaFunction,
+    rmsnorm_bwd_256_add_resid_f16_dy_dyn: CudaFunction,
+    accum_dev_scaled_f32: CudaFunction,
+    accum_dev_scaled_f16_to_f32: CudaFunction,
 }
 
 impl BrainOps {
@@ -109,6 +158,73 @@ impl BrainOps {
             fused_add_resid_mask_f32: m.load_function("fused_add_resid_mask_f32")?,
             gather_ego_mask_u32: m.load_function("gather_ego_mask_u32")?,
             fused_add_ego_resid_mask_f32: m.load_function("fused_add_ego_resid_mask_f32")?,
+            compact_valid_tokens_u32: m.load_function("compact_valid_tokens_u32")?,
+            fused_entity_encode_compact_fwd: m.load_function("fused_entity_encode_compact_fwd")?,
+            entity_type_rmsnorm_bwd_dx_compact_f32: m
+                .load_function("entity_type_rmsnorm_bwd_dx_compact_f32")?,
+            entity_type_rmsnorm_bwd_dw_bucketed_f32: m
+                .load_function("entity_type_rmsnorm_bwd_dw_bucketed_f32")?,
+            entity_encode_bwd_params_bucketed_f32: m
+                .load_function("entity_encode_bwd_params_bucketed_f32")?,
+            pool_concat_cfc_in_ragged_f32: m.load_function("pool_concat_cfc_in_ragged_f32")?,
+            pool_concat_cfc_in_bwd_ragged_f32: m
+                .load_function("pool_concat_cfc_in_bwd_ragged_f32")?,
+            broadcast_add_compact_f32: m.load_function("broadcast_add_compact_f32")?,
+            broadcast_add_bwd_dz_ragged_f32: m.load_function("broadcast_add_bwd_dz_ragged_f32")?,
+            gather_ego_compact_f32_bf16: m.load_function("gather_ego_compact_f32_bf16")?,
+            scatter_add_ego_compact_f32: m.load_function("scatter_add_ego_compact_f32")?,
+            extract_ego_concat_compact_f32: m.load_function("extract_ego_concat_compact_f32")?,
+            extract_ego_concat_compact_bwd_f32: m
+                .load_function("extract_ego_concat_compact_bwd_f32")?,
+            lora_merge_layer_to_bf16: m.load_function("lora_merge_layer_to_bf16")?,
+            lora_fold_dw_db_f32: m.load_function("lora_fold_dw_db_f32")?,
+            fused_post_to_next_in_compact_f32: m
+                .load_function("fused_post_to_next_in_compact_f32")?,
+            fused_post_to_next_in_compact_bf16_raw: m
+                .load_function("fused_post_to_next_in_compact_bf16_raw")?,
+            fused_rmsnorm_resid_compact_f32: m.load_function("fused_rmsnorm_resid_compact_f32")?,
+            fused_rmsnorm_resid_compact_bf16_raw: m
+                .load_function("fused_rmsnorm_resid_compact_bf16_raw")?,
+            fused_rmsnorm_to_bf16_compact: m.load_function("fused_rmsnorm_to_bf16_compact")?,
+            fused_inkling_to_norm_bf16_compact: m
+                .load_function("fused_inkling_to_norm_bf16_compact")?,
+            fused_glm_write_bias_compact_fwd: m
+                .load_function("fused_glm_write_bias_compact_fwd")?,
+            fused_glm_write_bias_compact_bf16_fwd: m
+                .load_function("fused_glm_write_bias_compact_bf16_fwd")?,
+            rmsnorm_bwd_256_to_bf16_f32: m.load_function("rmsnorm_bwd_256_to_bf16_f32")?,
+            rmsnorm_bwd_256_to_bf16_bf16_x: m.load_function("rmsnorm_bwd_256_to_bf16_bf16_x")?,
+            rmsnorm_bwd_256_add_resid_f32: m.load_function("rmsnorm_bwd_256_add_resid_f32")?,
+            rmsnorm_bwd_256_add_ego_resid_f32: m
+                .load_function("rmsnorm_bwd_256_add_ego_resid_f32")?,
+            fused_glm_write_bias_bwd_256_to_bf16: m
+                .load_function("fused_glm_write_bias_bwd_256_to_bf16")?,
+            fused_glm_write_bias_bwd_256_bf16_to_bf16: m
+                .load_function("fused_glm_write_bias_bwd_256_bf16_to_bf16")?,
+            fused_inkling_bwd_256: m.load_function("fused_inkling_bwd_256")?,
+            fused_attn_post_to_ffn_in_train_bf16_raw: m
+                .load_function("fused_attn_post_to_ffn_in_train_bf16_raw")?,
+            fused_rmsnorm_resid_mask_train_bf16_raw: m
+                .load_function("fused_rmsnorm_resid_mask_train_bf16_raw")?,
+            f32_to_f16_sat_vec: m.load_function("f32_to_f16_sat_vec")?,
+            max_abs_f32_stage1: m.load_function("max_abs_f32_stage1")?,
+            pow2_scale_stage2: m.load_function("pow2_scale_stage2")?,
+            swiglu_fwd_paired_f16: m.load_function("swiglu_fwd_paired_f16")?,
+            swiglu_bwd_paired_f16: m.load_function("swiglu_bwd_paired_f16")?,
+            fused_post_to_next_in_compact_f32_to_f16: m
+                .load_function("fused_post_to_next_in_compact_f32_to_f16")?,
+            fused_post_to_next_in_compact_bf16_to_f16: m
+                .load_function("fused_post_to_next_in_compact_bf16_to_f16")?,
+            fused_post_to_next_in_compact_f16_raw: m
+                .load_function("fused_post_to_next_in_compact_f16_raw")?,
+            fused_rmsnorm_resid_compact_f16_raw: m
+                .load_function("fused_rmsnorm_resid_compact_f16_raw")?,
+            rmsnorm_bwd_256_to_f16_f16_x_dyn: m
+                .load_function("rmsnorm_bwd_256_to_f16_f16_x_dyn")?,
+            rmsnorm_bwd_256_add_resid_f16_dy_dyn: m
+                .load_function("rmsnorm_bwd_256_add_resid_f16_dy_dyn")?,
+            accum_dev_scaled_f32: m.load_function("accum_dev_scaled_f32")?,
+            accum_dev_scaled_f16_to_f32: m.load_function("accum_dev_scaled_f16_to_f32")?,
         })
     }
 }

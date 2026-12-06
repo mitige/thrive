@@ -1854,4 +1854,544 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_entity_fa2_bf16_ragged_matches_dense() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 CUDA init");
+        let bank = KernelBank::new(&env).expect("KernelBank init");
+        let b = 7usize;
+        let h_q = 8usize;
+        let h_kv = 4usize;
+        let dh = 32usize;
+        let scale = 1.0f32 / (dh as f32).sqrt();
+        // Covers len = 0, 1, 7, 16 (short_seq boundary), 17 (first >16), 25, 32 (full) -> sum=98, pad=128.
+        let lens = [0usize, 1, 7, 16, 17, 25, 32];
+        let mut mask_dense = vec![0u32; b * 32];
+        let mut sample_offsets = vec![0u32; b + 1];
+        let mut map_orig: Vec<usize> = Vec::new();
+        for (bi, &len) in lens.iter().enumerate() {
+            sample_offsets[bi] = map_orig.len() as u32;
+            // Spread valid tokens non-contiguously inside [0..32) to test true permutation independence.
+            let mut placed = 0usize;
+            for t in 0..32 {
+                let pick = if len == 32 {
+                    true
+                } else if len == 0 {
+                    false
+                } else {
+                    ((t * 11 + bi * 5) % 32) < len
+                };
+                if pick && placed < len {
+                    mask_dense[bi * 32 + t] = 1;
+                    map_orig.push(bi * 32 + t);
+                    placed += 1;
+                }
+            }
+            assert_eq!(placed, len);
+        }
+        let n_valid = map_orig.len();
+        sample_offsets[b] = n_valid as u32;
+        let rows_pad = n_valid.div_ceil(32) * 32;
+        assert!(rows_pad > n_valid, "test exercises non-empty alignment tail");
+
+        let q_f = to_f32(&det_vec(b * 32 * h_q * dh, 41001, 0.5));
+        let k_f = to_f32(&det_vec(b * 32 * h_kv * dh, 41002, 0.5));
+        let v_f = to_f32(&det_vec(b * 32 * h_kv * dh, 41003, 0.5));
+        let do_f = to_f32(&det_vec(b * 32 * h_q * dh, 41004, 0.5));
+        let q_bf: Vec<bf16> = q_f.iter().map(|&x| bf16::from_f32(x)).collect();
+        let k_bf: Vec<bf16> = k_f.iter().map(|&x| bf16::from_f32(x)).collect();
+        let v_bf: Vec<bf16> = v_f.iter().map(|&x| bf16::from_f32(x)).collect();
+        let do_bf: Vec<bf16> = do_f.iter().map(|&x| bf16::from_f32(x)).collect();
+
+        let nan_bf = bf16::from_bits(0x7fc0);
+        let mut q_rag = vec![nan_bf; rows_pad * h_q * dh];
+        let mut k_rag = vec![nan_bf; rows_pad * h_kv * dh];
+        let mut v_rag = vec![nan_bf; rows_pad * h_kv * dh];
+        let mut do_rag = vec![nan_bf; rows_pad * h_q * dh];
+        for (r, &orig) in map_orig.iter().enumerate() {
+            q_rag[r * h_q * dh..(r + 1) * h_q * dh]
+                .copy_from_slice(&q_bf[orig * h_q * dh..(orig + 1) * h_q * dh]);
+            do_rag[r * h_q * dh..(r + 1) * h_q * dh]
+                .copy_from_slice(&do_bf[orig * h_q * dh..(orig + 1) * h_q * dh]);
+            k_rag[r * h_kv * dh..(r + 1) * h_kv * dh]
+                .copy_from_slice(&k_bf[orig * h_kv * dh..(orig + 1) * h_kv * dh]);
+            v_rag[r * h_kv * dh..(r + 1) * h_kv * dh]
+                .copy_from_slice(&v_bf[orig * h_kv * dh..(orig + 1) * h_kv * dh]);
+        }
+
+        let q_d = env.stream.clone_htod(&q_bf).unwrap();
+        let k_d = env.stream.clone_htod(&k_bf).unwrap();
+        let v_d = env.stream.clone_htod(&v_bf).unwrap();
+        let do_d = env.stream.clone_htod(&do_bf).unwrap();
+        let mask_d = env.stream.clone_htod(&mask_dense).unwrap();
+        let mut o_dense_d = env.alloc_bf16(b * 32 * h_q * dh).unwrap();
+        let mut lse_dense_d = env.alloc_f32(b * h_q * 32).unwrap();
+        let mut dq_dense_d = env.alloc_bf16(b * 32 * h_q * dh).unwrap();
+        let mut dk_dense_d = env.alloc_bf16(b * 32 * h_kv * dh).unwrap();
+        let mut dv_dense_d = env.alloc_bf16(b * 32 * h_kv * dh).unwrap();
+
+        bank.entity_fa2_fwd_bf16(
+            &env, &q_d, &k_d, &v_d, &mask_d, &mut o_dense_d, &mut lse_dense_d, None, b, h_q, h_kv,
+            scale,
+        )
+        .unwrap();
+        bank.entity_fa2_bwd_dq_dkdv_bf16(
+            &env,
+            &q_d,
+            &k_d,
+            &v_d,
+            &o_dense_d,
+            &do_d,
+            &lse_dense_d,
+            &mask_d,
+            &mut dq_dense_d,
+            &mut dk_dense_d,
+            &mut dv_dense_d,
+            b,
+            h_q,
+            h_kv,
+            scale,
+        )
+        .unwrap();
+
+        let qr_d = env.stream.clone_htod(&q_rag).unwrap();
+        let kr_d = env.stream.clone_htod(&k_rag).unwrap();
+        let vr_d = env.stream.clone_htod(&v_rag).unwrap();
+        let dor_d = env.stream.clone_htod(&do_rag).unwrap();
+        let off_d = env.stream.clone_htod(&sample_offsets).unwrap();
+        let mut or_d = env.stream.clone_htod(&vec![nan_bf; rows_pad * h_q * dh]).unwrap();
+        let mut lser_d = env.stream.clone_htod(&vec![f32::NAN; b * h_q * 32]).unwrap();
+        let mut dqr_d = env.stream.clone_htod(&vec![nan_bf; rows_pad * h_q * dh]).unwrap();
+        let mut dkr_d = env.stream.clone_htod(&vec![nan_bf; rows_pad * h_kv * dh]).unwrap();
+        let mut dvr_d = env.stream.clone_htod(&vec![nan_bf; rows_pad * h_kv * dh]).unwrap();
+
+        bank.entity_fa2_fwd_bf16_ragged(
+            &env, &qr_d, &kr_d, &vr_d, &off_d, &mut or_d, &mut lser_d, b, h_q, h_kv, n_valid,
+            rows_pad, scale,
+        )
+        .unwrap();
+        bank.entity_fa2_bwd_dq_dkdv_bf16_ragged(
+            &env, &qr_d, &kr_d, &vr_d, &or_d, &dor_d, &lser_d, &off_d, &mut dqr_d, &mut dkr_d,
+            &mut dvr_d, b, h_q, h_kv, n_valid, rows_pad, scale,
+        )
+        .unwrap();
+        env.sync().unwrap();
+
+        let o_dense = env.stream.clone_dtoh(&o_dense_d).unwrap();
+        let dq_dense = env.stream.clone_dtoh(&dq_dense_d).unwrap();
+        let dk_dense = env.stream.clone_dtoh(&dk_dense_d).unwrap();
+        let dv_dense = env.stream.clone_dtoh(&dv_dense_d).unwrap();
+        let or_h = env.stream.clone_dtoh(&or_d).unwrap();
+        let dqr_h = env.stream.clone_dtoh(&dqr_d).unwrap();
+        let dkr_h = env.stream.clone_dtoh(&dkr_d).unwrap();
+        let dvr_h = env.stream.clone_dtoh(&dvr_d).unwrap();
+
+        let mut o_max = 0.0f32;
+        let mut dq_max = 0.0f32;
+        let mut dk_max = 0.0f32;
+        let mut dv_max = 0.0f32;
+        for (r, &orig) in map_orig.iter().enumerate() {
+            for c in 0..(h_q * dh) {
+                let ov = or_h[r * h_q * dh + c].to_f32();
+                let dqv = dqr_h[r * h_q * dh + c].to_f32();
+                assert!(ov.is_finite() && dqv.is_finite());
+                o_max = o_max.max((ov - o_dense[orig * h_q * dh + c].to_f32()).abs());
+                dq_max = dq_max.max((dqv - dq_dense[orig * h_q * dh + c].to_f32()).abs());
+            }
+            for c in 0..(h_kv * dh) {
+                let dkv = dkr_h[r * h_kv * dh + c].to_f32();
+                let dvv = dvr_h[r * h_kv * dh + c].to_f32();
+                assert!(dkv.is_finite() && dvv.is_finite());
+                dk_max = dk_max.max((dkv - dk_dense[orig * h_kv * dh + c].to_f32()).abs());
+                dv_max = dv_max.max((dvv - dv_dense[orig * h_kv * dh + c].to_f32()).abs());
+            }
+        }
+        // Tail rows [n_valid, rows_pad) must be strictly zeroed (no NaNs).
+        assert!(or_h[n_valid * h_q * dh..].iter().all(|v| v.to_bits() == 0));
+        assert!(dqr_h[n_valid * h_q * dh..].iter().all(|v| v.to_bits() == 0));
+        assert!(dkr_h[n_valid * h_kv * dh..].iter().all(|v| v.to_bits() == 0));
+        assert!(dvr_h[n_valid * h_kv * dh..].iter().all(|v| v.to_bits() == 0));
+        assert!(
+            o_max < 2e-2 && dq_max < 2e-2 && dk_max < 2e-2 && dv_max < 2e-2,
+            "ragged FA2 mismatch: o={o_max:.3e} dq={dq_max:.3e} dk={dk_max:.3e} dv={dv_max:.3e}"
+        );
+
+        // Bit-determinism check.
+        let mut or2 = env.stream.clone_htod(&vec![nan_bf; rows_pad * h_q * dh]).unwrap();
+        let mut lser2 = env.alloc_f32(b * h_q * 32).unwrap();
+        let mut dqr2 = env.alloc_bf16(rows_pad * h_q * dh).unwrap();
+        let mut dkr2 = env.alloc_bf16(rows_pad * h_kv * dh).unwrap();
+        let mut dvr2 = env.alloc_bf16(rows_pad * h_kv * dh).unwrap();
+        bank.entity_fa2_fwd_bf16_ragged(
+            &env, &qr_d, &kr_d, &vr_d, &off_d, &mut or2, &mut lser2, b, h_q, h_kv, n_valid,
+            rows_pad, scale,
+        )
+        .unwrap();
+        bank.entity_fa2_bwd_dq_dkdv_bf16_ragged(
+            &env, &qr_d, &kr_d, &vr_d, &or2, &dor_d, &lser2, &off_d, &mut dqr2, &mut dkr2,
+            &mut dvr2, b, h_q, h_kv, n_valid, rows_pad, scale,
+        )
+        .unwrap();
+        env.sync().unwrap();
+        assert_eq!(
+            or_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            env.stream.clone_dtoh(&or2).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            dkr_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            env.stream.clone_dtoh(&dkr2).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        println!(
+            "[ragged FA2 vs dense] o_max={o_max:.3e} dq_max={dq_max:.3e} dk_max={dk_max:.3e} dv_max={dv_max:.3e} | tail=0 | deterministic"
+        );
+    }
+
+    #[test]
+    fn test_entity_xattn_ego_ragged_and_absorbed_match_dense() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 CUDA init");
+        let bank = KernelBank::new(&env).expect("KernelBank init");
+        let b = 8usize;
+        let h_q = 8usize;
+        let h_kv = 4usize;
+        let dh = 32usize;
+        let d = 256usize;
+        let d_kv = h_kv * dh; // 128
+        let scale = 1.0f32 / (dh as f32).sqrt();
+        // Mix lengths incl. 0, 1, 16, 19, 32 and ego_mask = 0 even when len > 0!
+        let specs = [
+            (0usize, false),
+            (1, true),
+            (5, false), // non-empty sample with masked ego token
+            (16, true),
+            (17, true),
+            (19, true),
+            (23, false),
+            (32, true),
+        ];
+        let mut mask_dense = vec![0u32; b * 32];
+        let mut sample_offsets = vec![0u32; b + 1];
+        let mut ego_mask = vec![0u32; b];
+        let mut map_orig: Vec<usize> = Vec::new();
+        for (bi, &(len, ego_ok)) in specs.iter().enumerate() {
+            sample_offsets[bi] = map_orig.len() as u32;
+            ego_mask[bi] = u32::from(ego_ok);
+            let mut placed = 0usize;
+            if ego_ok && len > 0 {
+                mask_dense[bi * 32] = 1;
+                map_orig.push(bi * 32);
+                placed = 1;
+            }
+            for t in 1..32 {
+                if placed < len {
+                    mask_dense[bi * 32 + t] = 1;
+                    map_orig.push(bi * 32 + t);
+                    placed += 1;
+                }
+            }
+            assert_eq!(placed, len);
+        }
+        let n_valid = map_orig.len();
+        sample_offsets[b] = n_valid as u32;
+        let rows_pad = n_valid.div_ceil(32) * 32;
+
+        let x_f = to_f32(&det_vec(b * 32 * d, 42001, 0.35));
+        let q_f = to_f32(&det_vec(b * d, 42002, 0.35));
+        let wk_f = to_f32(&det_vec(d_kv * d, 42003, 0.12));
+        let wv_f = to_f32(&det_vec(d_kv * d, 42004, 0.12));
+        let do_f = to_f32(&det_vec(b * d, 42005, 0.35));
+
+        let x_bf: Vec<bf16> = x_f.iter().map(|&v| bf16::from_f32(v)).collect();
+        let q_bf: Vec<bf16> = q_f.iter().map(|&v| bf16::from_f32(v)).collect();
+        let wk_bf: Vec<bf16> = wk_f.iter().map(|&v| bf16::from_f32(v)).collect();
+        let wv_bf: Vec<bf16> = wv_f.iter().map(|&v| bf16::from_f32(v)).collect();
+        let do_bf: Vec<bf16> = do_f.iter().map(|&v| bf16::from_f32(v)).collect();
+
+        let mut x_rag = vec![bf16::from_f32(0.0); rows_pad * d];
+        for (r, &orig) in map_orig.iter().enumerate() {
+            x_rag[r * d..(r + 1) * d].copy_from_slice(&x_bf[orig * d..(orig + 1) * d]);
+        }
+
+        let x_d = env.stream.clone_htod(&x_bf).unwrap();
+        let xr_d = env.stream.clone_htod(&x_rag).unwrap();
+        let q_d = env.stream.clone_htod(&q_bf).unwrap();
+        let wk_d = env.stream.clone_htod(&wk_bf).unwrap();
+        let wv_d = env.stream.clone_htod(&wv_bf).unwrap();
+        let do_d = env.stream.clone_htod(&do_bf).unwrap();
+        let mask_d = env.stream.clone_htod(&mask_dense).unwrap();
+        let off_d = env.stream.clone_htod(&sample_offsets).unwrap();
+        let em_d = env.stream.clone_htod(&ego_mask).unwrap();
+
+        // Dense reference path: K = X @ W_k^T, V = X @ W_v^T, entity_xattn_ego_{fwd,bwd}_bf16
+        let mut k_d = env.alloc_bf16(b * 32 * d_kv).unwrap();
+        let mut v_d = env.alloc_bf16(b * 32 * d_kv).unwrap();
+        env.gemm_bf16(false, true, b * 32, d_kv, d, 1.0, &x_d, &wk_d, 0.0, &mut k_d).unwrap();
+        env.gemm_bf16(false, true, b * 32, d_kv, d, 1.0, &x_d, &wv_d, 0.0, &mut v_d).unwrap();
+        let mut o_ref_d = env.alloc_bf16(b * d).unwrap();
+        let mut p_ref_d = env.alloc_f32(b * h_q * 32).unwrap();
+        let mut dq_ref_d = env.alloc_bf16(b * d).unwrap();
+        let mut dk_ref_d = env.alloc_bf16(b * 32 * d_kv).unwrap();
+        let mut dv_ref_d = env.alloc_bf16(b * 32 * d_kv).unwrap();
+        bank.entity_xattn_ego_fwd_bf16(
+            &env, &q_d, &k_d, &v_d, &mask_d, &mut o_ref_d, &mut p_ref_d, b, h_q, h_kv, 0, scale,
+        )
+        .unwrap();
+        bank.entity_xattn_ego_bwd_bf16(
+            &env, &q_d, &k_d, &v_d, &p_ref_d, &do_d, &mut dq_ref_d, &mut dk_ref_d, &mut dv_ref_d,
+            b, h_q, h_kv, scale,
+        )
+        .unwrap();
+        let mut dx_ref_d = env.alloc_f32(b * 32 * d).unwrap();
+        let mut dwk_ref_d = env.alloc_f32(d_kv * d).unwrap();
+        let mut dwv_ref_d = env.alloc_f32(d_kv * d).unwrap();
+        env.gemm_bf16_to_f32(false, false, b * 32, d, d_kv, 1.0, &dk_ref_d, &wk_d, 0.0, &mut dx_ref_d).unwrap();
+        env.gemm_bf16_to_f32(false, false, b * 32, d, d_kv, 1.0, &dv_ref_d, &wv_d, 1.0, &mut dx_ref_d).unwrap();
+        env.gemm_bf16_to_f32(true, false, d_kv, d, b * 32, 1.0, &dk_ref_d, &x_d, 0.0, &mut dwk_ref_d).unwrap();
+        env.gemm_bf16_to_f32(true, false, d_kv, d, b * 32, 1.0, &dv_ref_d, &x_d, 0.0, &mut dwv_ref_d).unwrap();
+
+        // 1) Standard ragged ego cross-attention.
+        let mut kr_d = env.alloc_bf16(rows_pad * d_kv).unwrap();
+        let mut vr_d = env.alloc_bf16(rows_pad * d_kv).unwrap();
+        env.gemm_bf16(false, true, rows_pad, d_kv, d, 1.0, &xr_d, &wk_d, 0.0, &mut kr_d).unwrap();
+        env.gemm_bf16(false, true, rows_pad, d_kv, d, 1.0, &xr_d, &wv_d, 0.0, &mut vr_d).unwrap();
+        let nan_bf = bf16::from_bits(0x7fc0);
+        let mut o_std_d = env.stream.clone_htod(&vec![nan_bf; b * d]).unwrap();
+        let mut p_std_d = env.stream.clone_htod(&vec![f32::NAN; b * h_q * 32]).unwrap();
+        let mut dq_std_d = env.stream.clone_htod(&vec![nan_bf; b * d]).unwrap();
+        let mut dk_std_d = env.stream.clone_htod(&vec![nan_bf; rows_pad * d_kv]).unwrap();
+        let mut dv_std_d = env.stream.clone_htod(&vec![nan_bf; rows_pad * d_kv]).unwrap();
+        bank.entity_xattn_ego_fwd_bf16_ragged(
+            &env, &q_d, &kr_d, &vr_d, &off_d, &em_d, &mut o_std_d, &mut p_std_d, b, h_q, h_kv,
+            scale,
+        )
+        .unwrap();
+        bank.entity_xattn_ego_bwd_bf16_ragged(
+            &env, &q_d, &kr_d, &vr_d, &p_std_d, &do_d, &off_d, &em_d, &mut dq_std_d, &mut dk_std_d,
+            &mut dv_std_d, b, h_q, h_kv, n_valid, rows_pad, scale,
+        )
+        .unwrap();
+
+        // 2) Weight-absorbed ragged ego cross-attention (2 batched GEMMs per g in 0..2).
+        let mut q_abs_d = env.alloc_bf16(b * h_q * d).unwrap();
+        let mut mixed_d = env.stream.clone_htod(&vec![nan_bf; b * h_q * d]).unwrap();
+        let mut p_abs_d = env.stream.clone_htod(&vec![f32::NAN; b * h_q * 32]).unwrap();
+        let mut o_abs_d = env.alloc_bf16(b * d).unwrap();
+        let mut d_mixed_d = env.alloc_bf16(b * h_q * d).unwrap();
+        let mut d_q_abs_d = env.stream.clone_htod(&vec![nan_bf; b * h_q * d]).unwrap();
+        let mut dx_abs_d = env.stream.clone_htod(&vec![f32::NAN; rows_pad * d]).unwrap();
+        let mut dq_abs_d = env.alloc_bf16(b * d).unwrap();
+        let mut dwk_abs_d = env.alloc_f32(d_kv * d).unwrap();
+        let mut dwv_abs_d = env.alloc_f32(d_kv * d).unwrap();
+        for g in 0..2usize {
+            let q_sl = q_d.slice((g * dh)..);
+            let mut qa_sl = q_abs_d.slice_mut((g * d)..);
+            env.gemm_strided_batched_bf16_ld(
+                h_kv, false, false, b, d, dh, 1.0,
+                &q_sl, d, 2 * dh,
+                &wk_d, d, dh * d,
+                0.0,
+                &mut qa_sl, h_q * d, 2 * d,
+            ).unwrap();
+        }
+        bank.entity_xattn_ego_absorbed_fwd_bf16_ragged(
+            &env, &q_abs_d, &xr_d, &off_d, &em_d, &mut mixed_d, &mut p_abs_d, b, scale,
+        )
+        .unwrap();
+        for g in 0..2usize {
+            let mx_sl = mixed_d.slice((g * d)..);
+            let mut o_sl = o_abs_d.slice_mut((g * dh)..);
+            env.gemm_strided_batched_bf16_ld(
+                h_kv, false, true, b, dh, d, 1.0,
+                &mx_sl, h_q * d, 2 * d,
+                &wv_d, d, dh * d,
+                0.0,
+                &mut o_sl, d, 2 * dh,
+            ).unwrap();
+        }
+        // Backward: d_mixed = dO @ W_v, absorbed bwd -> (d_q_abs, d_X), dQ = d_q_abs @ W_k^T,
+        // dW_k = sum_g Q_g^T @ d_q_abs_g, dW_v = sum_g dO_g^T @ mixed_g.
+        for g in 0..2usize {
+            let do_sl = do_d.slice((g * dh)..);
+            let mut dmx_sl = d_mixed_d.slice_mut((g * d)..);
+            env.gemm_strided_batched_bf16_ld(
+                h_kv, false, false, b, d, dh, 1.0,
+                &do_sl, d, 2 * dh,
+                &wv_d, d, dh * d,
+                0.0,
+                &mut dmx_sl, h_q * d, 2 * d,
+            ).unwrap();
+        }
+        bank.entity_xattn_ego_absorbed_bwd_bf16_ragged(
+            &env, &q_abs_d, &xr_d, &p_abs_d, &d_mixed_d, &off_d, &em_d, &mut d_q_abs_d,
+            &mut dx_abs_d, b, n_valid, rows_pad, scale,
+        )
+        .unwrap();
+        for g in 0..2usize {
+            let beta = if g == 0 { 0.0 } else { 1.0 };
+            let dqa_sl = d_q_abs_d.slice((g * d)..);
+            let mut dq_sl = dq_abs_d.slice_mut((g * dh)..);
+            env.gemm_strided_batched_bf16_ld(
+                h_kv, false, true, b, dh, d, 1.0,
+                &dqa_sl, h_q * d, 2 * d,
+                &wk_d, d, dh * d,
+                0.0,
+                &mut dq_sl, d, 2 * dh,
+            ).unwrap();
+            let q_sl = q_d.slice((g * dh)..);
+            env.gemm_strided_batched_bf16_to_f32_ld(
+                h_kv, true, false, dh, d, b, 1.0,
+                &q_sl, d, 2 * dh,
+                &dqa_sl, h_q * d, 2 * d,
+                beta,
+                &mut dwk_abs_d, d, dh * d,
+            ).unwrap();
+            let do_sl = do_d.slice((g * dh)..);
+            let mx_sl = mixed_d.slice((g * d)..);
+            env.gemm_strided_batched_bf16_to_f32_ld(
+                h_kv, true, false, dh, d, b, 1.0,
+                &do_sl, d, 2 * dh,
+                &mx_sl, h_q * d, 2 * d,
+                beta,
+                &mut dwv_abs_d, d, dh * d,
+            ).unwrap();
+        }
+        env.sync().unwrap();
+
+        let cos = |a: &[f32], c: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nc) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(c.iter()) {
+                assert!(x.is_finite() && y.is_finite());
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nc += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nc.sqrt()).max(1e-30)
+        };
+        let to_vec = |v: Vec<bf16>| -> Vec<f32> { v.into_iter().map(|x| x.to_f32()).collect() };
+        let o_ref = to_vec(env.stream.clone_dtoh(&o_ref_d).unwrap());
+        let o_std = to_vec(env.stream.clone_dtoh(&o_std_d).unwrap());
+        let o_abs = to_vec(env.stream.clone_dtoh(&o_abs_d).unwrap());
+        let dq_ref = to_vec(env.stream.clone_dtoh(&dq_ref_d).unwrap());
+        let dq_std = to_vec(env.stream.clone_dtoh(&dq_std_d).unwrap());
+        let dq_abs = to_vec(env.stream.clone_dtoh(&dq_abs_d).unwrap());
+        let dk_std = env.stream.clone_dtoh(&dk_std_d).unwrap();
+        let dv_std = env.stream.clone_dtoh(&dv_std_d).unwrap();
+        assert!(dk_std[n_valid * d_kv..].iter().all(|v| v.to_bits() == 0));
+        assert!(dv_std[n_valid * d_kv..].iter().all(|v| v.to_bits() == 0));
+
+        let dx_ref_full = env.stream.clone_dtoh(&dx_ref_d).unwrap();
+        let dx_abs_full = env.stream.clone_dtoh(&dx_abs_d).unwrap();
+        assert!(dx_abs_full[n_valid * d..].iter().all(|&v| v == 0.0));
+        let mut dx_ref = Vec::with_capacity(n_valid * d);
+        for &orig in &map_orig {
+            dx_ref.extend_from_slice(&dx_ref_full[orig * d..(orig + 1) * d]);
+        }
+        let dwk_ref = env.stream.clone_dtoh(&dwk_ref_d).unwrap();
+        let dwk_abs = env.stream.clone_dtoh(&dwk_abs_d).unwrap();
+        let dwv_ref = env.stream.clone_dtoh(&dwv_ref_d).unwrap();
+        let dwv_abs = env.stream.clone_dtoh(&dwv_abs_d).unwrap();
+
+        assert!(cos(&o_std, &o_ref) > 0.99999);
+        assert!(cos(&dq_std, &dq_ref) > 0.99999);
+        let co = cos(&o_abs, &o_ref);
+        let cdq = cos(&dq_abs, &dq_ref);
+        let cdx = cos(&dx_abs_full[..n_valid * d], &dx_ref);
+        let cwk = cos(&dwk_abs, &dwk_ref);
+        let cwv = cos(&dwv_abs, &dwv_ref);
+        println!(
+            "[xattn ego absorbed vs dense] cos O={co:.6} dQ={cdq:.6} dX={cdx:.6} dWk={cwk:.6} dWv={cwv:.6}"
+        );
+        assert!(co > 0.9998 && cdq > 0.9995 && cdx > 0.9995 && cwk > 0.9995 && cwv > 0.9995);
+        // Masked ego rows must produce exact zeros.
+        for (bi, &(len, ego_ok)) in specs.iter().enumerate() {
+            if !ego_ok || len == 0 {
+                assert!(o_std[bi * d..(bi + 1) * d].iter().all(|&v| v == 0.0));
+                assert!(o_abs[bi * d..(bi + 1) * d].iter().all(|&v| v == 0.0));
+                assert!(dq_std[bi * d..(bi + 1) * d].iter().all(|&v| v == 0.0));
+                assert!(dq_abs[bi * d..(bi + 1) * d].iter().all(|&v| v == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn test_swiglu_paired_bf16_and_vec_casts() {
+        let env = CudaEnv::new_required(0).expect("RTX 3060 CUDA init");
+        let bank = KernelBank::new(&env).expect("KernelBank init");
+        let (rows, d_ff) = (137usize, 768usize);
+        let u: Vec<bf16> = to_f32(&det_vec(rows * d_ff, 43001, 1.5))
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
+        let v: Vec<bf16> = to_f32(&det_vec(rows * d_ff, 43002, 1.5))
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
+        let dy: Vec<bf16> = to_f32(&det_vec(rows * d_ff, 43003, 1.0))
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
+        let mut uv = vec![bf16::from_f32(0.0); rows * 2 * d_ff];
+        for r in 0..rows {
+            uv[r * 2 * d_ff..r * 2 * d_ff + d_ff].copy_from_slice(&u[r * d_ff..(r + 1) * d_ff]);
+            uv[r * 2 * d_ff + d_ff..(r + 1) * 2 * d_ff]
+                .copy_from_slice(&v[r * d_ff..(r + 1) * d_ff]);
+        }
+        let u_d = env.stream.clone_htod(&u).unwrap();
+        let v_d = env.stream.clone_htod(&v).unwrap();
+        let uv_d = env.stream.clone_htod(&uv).unwrap();
+        let dy_d = env.stream.clone_htod(&dy).unwrap();
+        let mut y_ref = env.alloc_bf16(rows * d_ff).unwrap();
+        let mut y_new = env.alloc_bf16(rows * d_ff).unwrap();
+        let mut du_ref = env.alloc_bf16(rows * d_ff).unwrap();
+        let mut dv_ref = env.alloc_bf16(rows * d_ff).unwrap();
+        let mut duv_new = env.alloc_bf16(rows * 2 * d_ff).unwrap();
+        bank.swiglu_fwd_bf16(&env, &u_d, &v_d, &mut y_ref, rows * d_ff).unwrap();
+        bank.swiglu_fwd_paired_bf16(&env, &uv_d, &mut y_new, rows, d_ff).unwrap();
+        bank.swiglu_bwd_bf16(&env, &dy_d, &u_d, &v_d, &mut du_ref, &mut dv_ref, rows * d_ff)
+            .unwrap();
+        bank.swiglu_bwd_paired_bf16(&env, &dy_d, &uv_d, &mut duv_new, rows, d_ff).unwrap();
+        env.sync().unwrap();
+        assert_eq!(
+            env.stream.clone_dtoh(&y_ref).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            env.stream.clone_dtoh(&y_new).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        let dur = env.stream.clone_dtoh(&du_ref).unwrap();
+        let dvr = env.stream.clone_dtoh(&dv_ref).unwrap();
+        let duvn = env.stream.clone_dtoh(&duv_new).unwrap();
+        for r in 0..rows {
+            for c in 0..d_ff {
+                assert_eq!(dur[r * d_ff + c].to_bits(), duvn[r * 2 * d_ff + c].to_bits());
+                assert_eq!(dvr[r * d_ff + c].to_bits(), duvn[r * 2 * d_ff + d_ff + c].to_bits());
+            }
+        }
+
+        // Vectorized f32_to_bf16 / bf16_to_f32 including odd lengths and unaligned slice offsets.
+        for &n in &[1usize, 3, 4, 5, 7, 15, 16, 1029] {
+            let src = to_f32(&det_vec(n, 43100 + n as u64, 3.0));
+            let src_d = env.stream.clone_htod(&src).unwrap();
+            let mut mid_d = env.alloc_bf16(n).unwrap();
+            let mut back_d = env.alloc_f32(n).unwrap();
+            bank.f32_to_bf16(&env, &src_d, &mut mid_d, n).unwrap();
+            bank.bf16_to_f32(&env, &mid_d, &mut back_d, n).unwrap();
+            env.sync().unwrap();
+            let mid = env.stream.clone_dtoh(&mid_d).unwrap();
+            let back = env.stream.clone_dtoh(&back_d).unwrap();
+            for i in 0..n {
+                let exp = bf16::from_f32(src[i]);
+                assert_eq!(mid[i].to_bits(), exp.to_bits(), "f32_to_bf16 mismatch n={n} i={i}");
+                assert_eq!(back[i].to_bits(), exp.to_f32().to_bits(), "bf16_to_f32 mismatch n={n} i={i}");
+            }
+        }
+        // Unaligned sub-slice offset (+1 element) exercises scalar fallback path.
+        let src = to_f32(&det_vec(33, 43999, 2.0));
+        let src_d = env.stream.clone_htod(&src).unwrap();
+        let mut mid_d = env.alloc_bf16(33).unwrap();
+        let mut back_d = env.alloc_f32(33).unwrap();
+        bank.f32_to_bf16(&env, &src_d.slice(1..), &mut mid_d.slice_mut(1..), 32).unwrap();
+        bank.bf16_to_f32(&env, &mid_d.slice(1..), &mut back_d.slice_mut(1..), 32).unwrap();
+        env.sync().unwrap();
+        let back = env.stream.clone_dtoh(&back_d).unwrap();
+        for i in 1..33 {
+            assert_eq!(back[i].to_bits(), bf16::from_f32(src[i]).to_f32().to_bits());
+        }
+    }
+
 }

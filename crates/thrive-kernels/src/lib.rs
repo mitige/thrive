@@ -70,10 +70,16 @@ pub struct KernelBank {
     // 1. Entity FlashAttention-2 (SM 8.6 PTX BF16 + FP32 exact)
     entity_fa2_fwd_bf16: CudaFunction,
     entity_fa2_bwd_dq_dkdv_bf16: CudaFunction,
+    entity_fa2_fwd_bf16_ragged: CudaFunction,
+    entity_fa2_bwd_dq_dkdv_bf16_ragged: CudaFunction,
     entity_fa2_fwd_f32: CudaFunction,
     entity_fa2_bwd_dq_dkdv_f32: CudaFunction,
     entity_xattn_ego_fwd_bf16: CudaFunction,
     entity_xattn_ego_bwd_bf16: CudaFunction,
+    entity_xattn_ego_absorbed_fwd_bf16_ragged: CudaFunction,
+    entity_xattn_ego_absorbed_bwd_bf16_ragged: CudaFunction,
+    entity_xattn_ego_fwd_bf16_ragged: CudaFunction,
+    entity_xattn_ego_bwd_bf16_ragged: CudaFunction,
 
     /// Block shape `(columns, row lanes)` of the `RMSNorm` dW column reduction, packed as
     /// `columns << 16 | lanes`. See [`KernelBank::set_rmsnorm_dw_tile`].
@@ -112,6 +118,8 @@ pub struct KernelBank {
     swiglu_bwd_f32: CudaFunction,
     swiglu_fwd_bf16: CudaFunction,
     swiglu_bwd_bf16: CudaFunction,
+    swiglu_fwd_paired_bf16: CudaFunction,
+    swiglu_bwd_paired_bf16: CudaFunction,
     f32_to_bf16: CudaFunction,
     bf16_to_f32: CudaFunction,
     add_residual_scaled_f32: CudaFunction,
@@ -174,10 +182,21 @@ impl KernelBank {
         Ok(Self {
             entity_fa2_fwd_bf16: m_attn.load_function("entity_fa2_fwd_bf16")?,
             entity_fa2_bwd_dq_dkdv_bf16: m_attn.load_function("entity_fa2_bwd_dq_dkdv_bf16")?,
+            entity_fa2_fwd_bf16_ragged: m_attn.load_function("entity_fa2_fwd_bf16_ragged")?,
+            entity_fa2_bwd_dq_dkdv_bf16_ragged: m_attn
+                .load_function("entity_fa2_bwd_dq_dkdv_bf16_ragged")?,
             entity_fa2_fwd_f32: m_attn.load_function("entity_fa2_fwd_f32")?,
             entity_fa2_bwd_dq_dkdv_f32: m_attn.load_function("entity_fa2_bwd_dq_dkdv_f32")?,
             entity_xattn_ego_fwd_bf16: m_xattn.load_function("entity_xattn_ego_fwd_bf16")?,
             entity_xattn_ego_bwd_bf16: m_xattn.load_function("entity_xattn_ego_bwd_bf16")?,
+            entity_xattn_ego_absorbed_fwd_bf16_ragged: m_xattn
+                .load_function("entity_xattn_ego_absorbed_fwd_bf16_ragged")?,
+            entity_xattn_ego_absorbed_bwd_bf16_ragged: m_xattn
+                .load_function("entity_xattn_ego_absorbed_bwd_bf16_ragged")?,
+            entity_xattn_ego_fwd_bf16_ragged: m_xattn
+                .load_function("entity_xattn_ego_fwd_bf16_ragged")?,
+            entity_xattn_ego_bwd_bf16_ragged: m_xattn
+                .load_function("entity_xattn_ego_bwd_bf16_ragged")?,
             rmsnorm_dw_tile: std::sync::atomic::AtomicU32::new((16 << 16) | 64),
 
             cfc_step_fwd: m_cfc.load_function("cfc_step_fwd")?,
@@ -208,6 +227,8 @@ impl KernelBank {
             swiglu_bwd_f32: m_cfc.load_function("swiglu_bwd_f32")?,
             swiglu_fwd_bf16: m_cfc.load_function("swiglu_fwd_bf16")?,
             swiglu_bwd_bf16: m_cfc.load_function("swiglu_bwd_bf16")?,
+            swiglu_fwd_paired_bf16: m_cfc.load_function("swiglu_fwd_paired_bf16")?,
+            swiglu_bwd_paired_bf16: m_cfc.load_function("swiglu_bwd_paired_bf16")?,
             f32_to_bf16: m_cfc.load_function("f32_to_bf16")?,
             bf16_to_f32: m_cfc.load_function("bf16_to_f32")?,
             add_residual_scaled_f32: m_cfc.load_function("add_residual_scaled_f32")?,
@@ -527,6 +548,458 @@ impl KernelBank {
                 .arg(&bi)
                 .arg(&hqi)
                 .arg(&hkvi)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Ragged (valid-token-compacted) SM 8.6 Tensor-Core BF16 Entity FlashAttention-2 forward.
+    /// Reads/writes compact `[rows_pad, H, 32]` directly via `sample_offsets[B + 1]` (each `len <= 32`)
+    /// and zeroes alignment-tail rows `[n_valid, rows_pad)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn entity_fa2_fwd_bf16_ragged<
+        Q: DevicePtr<bf16>,
+        K: DevicePtr<bf16>,
+        V: DevicePtr<bf16>,
+        S: DevicePtr<u32>,
+        O: DevicePtrMut<bf16>,
+        L: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        q: &Q,
+        k: &K,
+        v: &V,
+        sample_offsets: &S,
+        o: &mut O,
+        lse: &mut L,
+        b: usize,
+        h_q: usize,
+        h_kv: usize,
+        n_valid: usize,
+        rows_pad: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        ensure!(
+            h_kv > 0 && h_q > 0 && h_q % h_kv == 0,
+            "entity_fa2_fwd_bf16_ragged: invalid GQA heads H_q={h_q}, H_kv={h_kv}"
+        );
+        ensure!(
+            rows_pad >= n_valid,
+            "entity_fa2_fwd_bf16_ragged: rows_pad ({rows_pad}) < n_valid ({n_valid})"
+        );
+        let group = h_q / h_kv;
+        let g_parallel = group.min(4);
+        let cfg = LaunchConfig {
+            grid_dim: ((b * h_kv) as u32, 1, 1),
+            block_dim: ((64 * g_parallel) as u32, 1, 1),
+            shared_mem_bytes: ((2 + g_parallel) * 32 * 40 * 2) as u32,
+        };
+        let (bi, hqi, hkvi, nvi, rpi) = (
+            b as i32,
+            h_q as i32,
+            h_kv as i32,
+            n_valid as i32,
+            rows_pad as i32,
+        );
+        let (qp, _gq) = q.device_ptr(&env.stream);
+        let (kp, _gk) = k.device_ptr(&env.stream);
+        let (vp, _gv) = v.device_ptr(&env.stream);
+        let (sp, _gs) = sample_offsets.device_ptr(&env.stream);
+        let (op, _go) = o.device_ptr_mut(&env.stream);
+        let (lp, _gl) = lse.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.entity_fa2_fwd_bf16_ragged)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&sp)
+                .arg(&op)
+                .arg(&lp)
+                .arg(&bi)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&nvi)
+                .arg(&rpi)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Ragged SM 8.6 Tensor-Core BF16 Entity FlashAttention-2 fused backward (`dQ + dK + dV`).
+    /// Zeroes alignment-tail rows `[n_valid, rows_pad)` in `dQ`, `dK`, `dV`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn entity_fa2_bwd_dq_dkdv_bf16_ragged<
+        Q: DevicePtr<bf16>,
+        K: DevicePtr<bf16>,
+        V: DevicePtr<bf16>,
+        O: DevicePtr<bf16>,
+        DO: DevicePtr<bf16>,
+        L: DevicePtr<f32>,
+        S: DevicePtr<u32>,
+        DQ: DevicePtrMut<bf16>,
+        DK: DevicePtrMut<bf16>,
+        DV: DevicePtrMut<bf16>,
+    >(
+        &self,
+        env: &CudaEnv,
+        q: &Q,
+        k: &K,
+        v: &V,
+        o: &O,
+        do_: &DO,
+        lse: &L,
+        sample_offsets: &S,
+        dq: &mut DQ,
+        dk: &mut DK,
+        dv: &mut DV,
+        b: usize,
+        h_q: usize,
+        h_kv: usize,
+        n_valid: usize,
+        rows_pad: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        ensure!(
+            h_kv > 0 && h_q > 0 && h_q % h_kv == 0,
+            "entity_fa2_bwd_dq_dkdv_bf16_ragged: invalid GQA heads H_q={h_q}, H_kv={h_kv}"
+        );
+        ensure!(
+            rows_pad >= n_valid,
+            "entity_fa2_bwd_dq_dkdv_bf16_ragged: rows_pad ({rows_pad}) < n_valid ({n_valid})"
+        );
+        let cfg = LaunchConfig {
+            grid_dim: ((b * h_kv) as u32, 1, 1),
+            block_dim: (64, 1, 1),
+            shared_mem_bytes: 6 * 32 * 40 * 2 + 2 * 32 * 4,
+        };
+        let (bi, hqi, hkvi, nvi, rpi) = (
+            b as i32,
+            h_q as i32,
+            h_kv as i32,
+            n_valid as i32,
+            rows_pad as i32,
+        );
+        let (qp, _gq) = q.device_ptr(&env.stream);
+        let (kp, _gk) = k.device_ptr(&env.stream);
+        let (vp, _gv) = v.device_ptr(&env.stream);
+        let (op, _go) = o.device_ptr(&env.stream);
+        let (dop, _gdo) = do_.device_ptr(&env.stream);
+        let (lp, _gl) = lse.device_ptr(&env.stream);
+        let (sp, _gs) = sample_offsets.device_ptr(&env.stream);
+        let (dqp, _gdq) = dq.device_ptr_mut(&env.stream);
+        let (dkp, _gdk) = dk.device_ptr_mut(&env.stream);
+        let (dvp, _gdv) = dv.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.entity_fa2_bwd_dq_dkdv_bf16_ragged)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&op)
+                .arg(&dop)
+                .arg(&lp)
+                .arg(&sp)
+                .arg(&dqp)
+                .arg(&dkp)
+                .arg(&dvp)
+                .arg(&bi)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&nvi)
+                .arg(&rpi)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Weight-absorbed ragged ego-query cross-attention forward (`H_q = 8, D = 256`, `len <= 32`).
+    /// Eliminates materializing `[rows, D_kv]` keys and values:
+    /// `scores[b, hq, j] = scale * (q_abs[b, hq] . X[r_start + j])`,
+    /// `mixed[b, hq] = sum_j P[b, hq, j] * X[r_start + j]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn entity_xattn_ego_absorbed_fwd_bf16_ragged<
+        QA: DevicePtr<bf16>,
+        X: DevicePtr<bf16>,
+        S: DevicePtr<u32>,
+        EM: DevicePtr<u32>,
+        MX: DevicePtrMut<bf16>,
+        P: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        q_abs: &QA,
+        x: &X,
+        sample_offsets: &S,
+        ego_mask: &EM,
+        mixed: &mut MX,
+        probs: &mut P,
+        b: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (b as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let bi = b as i32;
+        let (qap, _gqa) = q_abs.device_ptr(&env.stream);
+        let (xp, _gx) = x.device_ptr(&env.stream);
+        let (sp, _gs) = sample_offsets.device_ptr(&env.stream);
+        let (emp, _gem) = ego_mask.device_ptr(&env.stream);
+        let (mxp, _gmx) = mixed.device_ptr_mut(&env.stream);
+        let (pp, _gp) = probs.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.entity_xattn_ego_absorbed_fwd_bf16_ragged)
+                .arg(&qap)
+                .arg(&xp)
+                .arg(&sp)
+                .arg(&emp)
+                .arg(&mxp)
+                .arg(&pp)
+                .arg(&bi)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Exact backward of [`Self::entity_xattn_ego_absorbed_fwd_bf16_ragged`].
+    /// Overwrites `d_q_abs [B, 8, 256]` (BF16) and `d_x [rows_pad, 256]` (FP32, zeroing tail).
+    #[allow(clippy::too_many_arguments)]
+    pub fn entity_xattn_ego_absorbed_bwd_bf16_ragged<
+        QA: DevicePtr<bf16>,
+        X: DevicePtr<bf16>,
+        P: DevicePtr<f32>,
+        DMX: DevicePtr<bf16>,
+        S: DevicePtr<u32>,
+        EM: DevicePtr<u32>,
+        DQA: DevicePtrMut<bf16>,
+        DX: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        q_abs: &QA,
+        x: &X,
+        probs: &P,
+        d_mixed: &DMX,
+        sample_offsets: &S,
+        ego_mask: &EM,
+        d_q_abs: &mut DQA,
+        d_x: &mut DX,
+        b: usize,
+        n_valid: usize,
+        rows_pad: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        ensure!(
+            rows_pad >= n_valid,
+            "entity_xattn_ego_absorbed_bwd_bf16_ragged: rows_pad ({rows_pad}) < n_valid ({n_valid})"
+        );
+        let cfg = LaunchConfig {
+            grid_dim: (b as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (bi, nvi, rpi) = (b as i32, n_valid as i32, rows_pad as i32);
+        let (qap, _gqa) = q_abs.device_ptr(&env.stream);
+        let (xp, _gx) = x.device_ptr(&env.stream);
+        let (pp, _gp) = probs.device_ptr(&env.stream);
+        let (dmxp, _gdmx) = d_mixed.device_ptr(&env.stream);
+        let (sp, _gs) = sample_offsets.device_ptr(&env.stream);
+        let (emp, _gem) = ego_mask.device_ptr(&env.stream);
+        let (dqap, _gdqa) = d_q_abs.device_ptr_mut(&env.stream);
+        let (dxp, _gdx) = d_x.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.entity_xattn_ego_absorbed_bwd_bf16_ragged)
+                .arg(&qap)
+                .arg(&xp)
+                .arg(&pp)
+                .arg(&dmxp)
+                .arg(&sp)
+                .arg(&emp)
+                .arg(&dqap)
+                .arg(&dxp)
+                .arg(&bi)
+                .arg(&nvi)
+                .arg(&rpi)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Ragged standard ego-query cross-attention forward (`Dh = 32`, GQA).
+    #[allow(clippy::too_many_arguments)]
+    pub fn entity_xattn_ego_fwd_bf16_ragged<
+        Q: DevicePtr<bf16>,
+        K: DevicePtr<bf16>,
+        V: DevicePtr<bf16>,
+        S: DevicePtr<u32>,
+        EM: DevicePtr<u32>,
+        O: DevicePtrMut<bf16>,
+        P: DevicePtrMut<f32>,
+    >(
+        &self,
+        env: &CudaEnv,
+        q: &Q,
+        k: &K,
+        v: &V,
+        sample_offsets: &S,
+        ego_mask: &EM,
+        o: &mut O,
+        probs: &mut P,
+        b: usize,
+        h_q: usize,
+        h_kv: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        ensure!(
+            h_kv > 0 && h_q > 0 && h_q % h_kv == 0 && h_q <= 32,
+            "entity_xattn_ego_fwd_bf16_ragged: invalid GQA heads H_q={h_q}, H_kv={h_kv}"
+        );
+        let cfg = LaunchConfig {
+            grid_dim: (b as u32, 1, 1),
+            block_dim: ((32 * h_q) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (bi, hqi, hkvi) = (b as i32, h_q as i32, h_kv as i32);
+        let (qp, _gq) = q.device_ptr(&env.stream);
+        let (kp, _gk) = k.device_ptr(&env.stream);
+        let (vp, _gv) = v.device_ptr(&env.stream);
+        let (sp, _gs) = sample_offsets.device_ptr(&env.stream);
+        let (emp, _gem) = ego_mask.device_ptr(&env.stream);
+        let (op, _go) = o.device_ptr_mut(&env.stream);
+        let (pp, _gp) = probs.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.entity_xattn_ego_fwd_bf16_ragged)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&sp)
+                .arg(&emp)
+                .arg(&op)
+                .arg(&pp)
+                .arg(&bi)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&scale)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Exact backward of [`Self::entity_xattn_ego_fwd_bf16_ragged`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn entity_xattn_ego_bwd_bf16_ragged<
+        Q: DevicePtr<bf16>,
+        K: DevicePtr<bf16>,
+        V: DevicePtr<bf16>,
+        P: DevicePtr<f32>,
+        DO: DevicePtr<bf16>,
+        S: DevicePtr<u32>,
+        EM: DevicePtr<u32>,
+        DQ: DevicePtrMut<bf16>,
+        DK: DevicePtrMut<bf16>,
+        DV: DevicePtrMut<bf16>,
+    >(
+        &self,
+        env: &CudaEnv,
+        q: &Q,
+        k: &K,
+        v: &V,
+        probs: &P,
+        do_: &DO,
+        sample_offsets: &S,
+        ego_mask: &EM,
+        dq: &mut DQ,
+        dk: &mut DK,
+        dv: &mut DV,
+        b: usize,
+        h_q: usize,
+        h_kv: usize,
+        n_valid: usize,
+        rows_pad: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if b == 0 {
+            return Ok(());
+        }
+        ensure!(
+            h_kv > 0 && h_q > 0 && h_q % h_kv == 0,
+            "entity_xattn_ego_bwd_bf16_ragged: invalid GQA heads H_q={h_q}, H_kv={h_kv}"
+        );
+        let group = h_q / h_kv;
+        ensure!(
+            matches!(group, 1 | 2 | 4 | 8),
+            "entity_xattn_ego_bwd_bf16_ragged: GQA group {group} must be 1, 2, 4 or 8"
+        );
+        ensure!(
+            rows_pad >= n_valid,
+            "entity_xattn_ego_bwd_bf16_ragged: rows_pad ({rows_pad}) < n_valid ({n_valid})"
+        );
+        let cfg = LaunchConfig {
+            grid_dim: ((b * h_kv) as u32, 1, 1),
+            block_dim: ((32 * group) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (bi, hqi, hkvi, nvi, rpi) = (
+            b as i32,
+            h_q as i32,
+            h_kv as i32,
+            n_valid as i32,
+            rows_pad as i32,
+        );
+        let (qp, _gq) = q.device_ptr(&env.stream);
+        let (kp, _gk) = k.device_ptr(&env.stream);
+        let (vp, _gv) = v.device_ptr(&env.stream);
+        let (pp, _gp) = probs.device_ptr(&env.stream);
+        let (dop, _gdo) = do_.device_ptr(&env.stream);
+        let (sp, _gs) = sample_offsets.device_ptr(&env.stream);
+        let (emp, _gem) = ego_mask.device_ptr(&env.stream);
+        let (dqp, _gdq) = dq.device_ptr_mut(&env.stream);
+        let (dkp, _gdk) = dk.device_ptr_mut(&env.stream);
+        let (dvp, _gdv) = dv.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.entity_xattn_ego_bwd_bf16_ragged)
+                .arg(&qp)
+                .arg(&kp)
+                .arg(&vp)
+                .arg(&pp)
+                .arg(&dop)
+                .arg(&sp)
+                .arg(&emp)
+                .arg(&dqp)
+                .arg(&dkp)
+                .arg(&dvp)
+                .arg(&bi)
+                .arg(&hqi)
+                .arg(&hkvi)
+                .arg(&nvi)
+                .arg(&rpi)
                 .arg(&scale)
                 .launch(cfg)?;
         }
@@ -1490,6 +1963,38 @@ impl KernelBank {
         Ok(())
     }
 
+    /// Deterministic column-sum reduction: `dw[c] += sum_{b=0..n_blocks} partials[b * d + c]`.
+    pub fn rmsnorm_dw_reduce<P: DevicePtr<f32>, DW: DevicePtrMut<f32>>(
+        &self,
+        env: &CudaEnv,
+        partials: &P,
+        dw: &mut DW,
+        n_blocks: usize,
+        d: usize,
+    ) -> Result<()> {
+        if n_blocks == 0 || d == 0 {
+            return Ok(());
+        }
+        let (pp, _gp) = partials.device_ptr(&env.stream);
+        let (dwp, _gdw) = dw.device_ptr_mut(&env.stream);
+        let (nbi, di) = (n_blocks as i32, d as i32);
+        let cfg = LaunchConfig {
+            grid_dim: (d.div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            env.stream
+                .launch_builder(&self.rmsnorm_dw_reduce_f32)
+                .arg(&pp)
+                .arg(&dwp)
+                .arg(&nbi)
+                .arg(&di)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
     /// `RMSNorm` backward (FP32, deterministic column reduction, accumulates into `dw`).
     #[allow(clippy::too_many_arguments)]
     pub fn rmsnorm_bwd<
@@ -1844,7 +2349,80 @@ impl KernelBank {
         Ok(())
     }
 
-    /// Convert FP32 buffer to BF16 using SM 8.6 PTX `cvt.rn.bf16.f32`.
+    /// Paired (fused gate+up) `SwiGLU` forward (BF16): `uv` is `[rows, 2 * d_ff]`, `y` is `[rows, d_ff]`.
+    pub fn swiglu_fwd_paired_bf16<UV: DevicePtr<bf16>, Y: DevicePtrMut<bf16>>(
+        &self,
+        env: &CudaEnv,
+        uv: &UV,
+        y: &mut Y,
+        rows: usize,
+        d_ff: usize,
+    ) -> Result<()> {
+        if rows == 0 || d_ff == 0 {
+            return Ok(());
+        }
+        let block = 256u32;
+        let cfg = LaunchConfig {
+            grid_dim: (grid_1d(d_ff, block), rows.min(65535) as u32, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (ri, di) = (rows as i32, d_ff as i32);
+        let (uvp, _guv) = uv.device_ptr(&env.stream);
+        let (yp, _gy) = y.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.swiglu_fwd_paired_bf16)
+                .arg(&uvp)
+                .arg(&yp)
+                .arg(&ri)
+                .arg(&di)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Paired (fused gate+up) `SwiGLU` backward (BF16): `uv` and `duv` are `[rows, 2 * d_ff]`.
+    pub fn swiglu_bwd_paired_bf16<
+        DY: DevicePtr<bf16>,
+        UV: DevicePtr<bf16>,
+        DUV: DevicePtrMut<bf16>,
+    >(
+        &self,
+        env: &CudaEnv,
+        dy: &DY,
+        uv: &UV,
+        duv: &mut DUV,
+        rows: usize,
+        d_ff: usize,
+    ) -> Result<()> {
+        if rows == 0 || d_ff == 0 {
+            return Ok(());
+        }
+        let block = 256u32;
+        let cfg = LaunchConfig {
+            grid_dim: (grid_1d(d_ff, block), rows.min(65535) as u32, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (ri, di) = (rows as i32, d_ff as i32);
+        let (dyp, _gdy) = dy.device_ptr(&env.stream);
+        let (uvp, _guv) = uv.device_ptr(&env.stream);
+        let (duvp, _gduv) = duv.device_ptr_mut(&env.stream);
+        unsafe {
+            env.stream
+                .launch_builder(&self.swiglu_bwd_paired_bf16)
+                .arg(&dyp)
+                .arg(&uvp)
+                .arg(&duvp)
+                .arg(&ri)
+                .arg(&di)
+                .launch(cfg)?;
+        }
+        Ok(())
+    }
+
+    /// Convert FP32 buffer to BF16 using vectorized SM 8.6 PTX `cvt.rn.bf16x2.f32`.
     pub fn f32_to_bf16<S: DevicePtr<f32>, D: DevicePtrMut<bf16>>(
         &self,
         env: &CudaEnv,
@@ -1857,7 +2435,7 @@ impl KernelBank {
         }
         let block = 256u32;
         let cfg = LaunchConfig {
-            grid_dim: (grid_1d(n, block), 1, 1),
+            grid_dim: (grid_1d(n.div_ceil(4), block), 1, 1),
             block_dim: (block, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -1875,7 +2453,7 @@ impl KernelBank {
         Ok(())
     }
 
-    /// Convert BF16 buffer to FP32.
+    /// Convert BF16 buffer to FP32 (vectorized 4 elements/thread when aligned).
     pub fn bf16_to_f32<S: DevicePtr<bf16>, D: DevicePtrMut<f32>>(
         &self,
         env: &CudaEnv,
@@ -1888,7 +2466,7 @@ impl KernelBank {
         }
         let block = 256u32;
         let cfg = LaunchConfig {
-            grid_dim: (grid_1d(n, block), 1, 1),
+            grid_dim: (grid_1d(n.div_ceil(4), block), 1, 1),
             block_dim: (block, 1, 1),
             shared_mem_bytes: 0,
         };

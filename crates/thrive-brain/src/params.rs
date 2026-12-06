@@ -73,6 +73,23 @@ pub struct TransformerBlockLayout {
     pub norm_ffn_out: ParamSlice,  // [256]
 }
 
+impl TransformerBlockLayout {
+    /// Contiguous parameter range covering `[w_gate; w_up]` (`[2 * D_FF, D_MODEL]`).
+    #[inline]
+    pub fn w_gate_up_range(&self) -> std::ops::Range<usize> {
+        debug_assert_eq!(self.w_gate.offset + self.w_gate.len, self.w_up.offset);
+        self.w_gate.offset..(self.w_up.offset + self.w_up.len)
+    }
+
+    /// Contiguous parameter range covering `[w_gate; w_up; w_down]` (`3 * D_FF * D_MODEL`).
+    #[inline]
+    pub fn w_ffn_all_range(&self) -> std::ops::Range<usize> {
+        debug_assert_eq!(self.w_gate.offset + self.w_gate.len, self.w_up.offset);
+        debug_assert_eq!(self.w_up.offset + self.w_up.len, self.w_down.offset);
+        self.w_gate.offset..(self.w_down.offset + self.w_down.len)
+    }
+}
+
 /// Per-pass, per-layer `LoRA` bank (`r = 16`) on `Q, K, V, O`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct PassLayerLoraLayout {

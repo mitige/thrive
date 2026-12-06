@@ -16,7 +16,7 @@ use cudarc::driver::{
     PinnedHostSlice, sys as cu_sys,
 };
 use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts};
-use half::bf16;
+use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -678,9 +678,145 @@ impl CudaEnv {
         c: &mut C,
         stride_c: usize,
     ) -> Result<()> {
+        self.gemm_strided_batched_bf16_ld(
+            batch_size, trans_a, trans_b, m, n, k, alpha, a, 0, stride_a, b, 0, stride_b, beta, c,
+            0, stride_c,
+        )
+    }
+
+    /// Row-strided + batch-strided `BF16 -> BF16` Tensor-Core GEMM (FP32 accumulate).
+    /// `*_row_stride == 0` uses the natural contiguous row length (before `trans_*`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_strided_batched_bf16_ld<
+        A: DevicePtr<bf16>,
+        B: DevicePtr<bf16>,
+        C: DevicePtrMut<bf16>,
+    >(
+        &self,
+        batch_size: usize,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &A,
+        a_row_stride: usize,
+        stride_a: usize,
+        b: &B,
+        b_row_stride: usize,
+        stride_b: usize,
+        beta: f32,
+        c: &mut C,
+        c_row_stride: usize,
+        stride_c: usize,
+    ) -> Result<()> {
         if batch_size == 0 || m == 0 || n == 0 {
             return Ok(());
         }
+        let (a_ptr, _ga) = a.device_ptr(&self.stream);
+        let (b_ptr, _gb) = b.device_ptr(&self.stream);
+        let (c_ptr, _gc) = c.device_ptr_mut(&self.stream);
+        self.gemm_strided_batched_bf16_raw(
+            batch_size,
+            trans_a,
+            trans_b,
+            m,
+            n,
+            k,
+            alpha,
+            a_ptr,
+            a_row_stride,
+            stride_a,
+            b_ptr,
+            b_row_stride,
+            stride_b,
+            beta,
+            c_ptr,
+            c_row_stride,
+            stride_c,
+            cublas_sys::cudaDataType_t::CUDA_R_16BF,
+        )
+        .map_err(|e| anyhow!("cuBLAS GemmStridedBatchedEx BF16->BF16 failed: {e}"))
+    }
+
+    /// Row-strided + batch-strided `BF16 -> F32` Tensor-Core GEMM (FP32 accumulate).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_strided_batched_bf16_to_f32_ld<
+        A: DevicePtr<bf16>,
+        B: DevicePtr<bf16>,
+        C: DevicePtrMut<f32>,
+    >(
+        &self,
+        batch_size: usize,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &A,
+        a_row_stride: usize,
+        stride_a: usize,
+        b: &B,
+        b_row_stride: usize,
+        stride_b: usize,
+        beta: f32,
+        c: &mut C,
+        c_row_stride: usize,
+        stride_c: usize,
+    ) -> Result<()> {
+        if batch_size == 0 || m == 0 || n == 0 {
+            return Ok(());
+        }
+        let (a_ptr, _ga) = a.device_ptr(&self.stream);
+        let (b_ptr, _gb) = b.device_ptr(&self.stream);
+        let (c_ptr, _gc) = c.device_ptr_mut(&self.stream);
+        self.gemm_strided_batched_bf16_raw(
+            batch_size,
+            trans_a,
+            trans_b,
+            m,
+            n,
+            k,
+            alpha,
+            a_ptr,
+            a_row_stride,
+            stride_a,
+            b_ptr,
+            b_row_stride,
+            stride_b,
+            beta,
+            c_ptr,
+            c_row_stride,
+            stride_c,
+            cublas_sys::cudaDataType_t::CUDA_R_32F,
+        )
+        .map_err(|e| anyhow!("cuBLAS GemmStridedBatchedEx BF16->F32 failed: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_strided_batched_bf16_raw(
+        &self,
+        batch_size: usize,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a_ptr: u64,
+        a_row_stride: usize,
+        stride_a: usize,
+        b_ptr: u64,
+        b_row_stride: usize,
+        stride_b: usize,
+        beta: f32,
+        c_ptr: u64,
+        c_row_stride: usize,
+        stride_c: usize,
+        c_type: cublas_sys::cudaDataType_t,
+    ) -> Result<()> {
         let op_b = if trans_b {
             cublas_sys::cublasOperation_t::CUBLAS_OP_T
         } else {
@@ -691,13 +827,21 @@ impl CudaEnv {
         } else {
             cublas_sys::cublasOperation_t::CUBLAS_OP_N
         };
-        let ldb = if trans_b { k } else { n } as i32;
-        let lda = if trans_a { m } else { k } as i32;
-        let ldc = n as i32;
-
-        let (a_ptr, _ga) = a.device_ptr(&self.stream);
-        let (b_ptr, _gb) = b.device_ptr(&self.stream);
-        let (c_ptr, _gc) = c.device_ptr_mut(&self.stream);
+        let ldb_min = if trans_b { k } else { n };
+        let lda_min = if trans_a { m } else { k };
+        let ldc_min = n;
+        let pick = |stride: usize, min: usize, name: &str| -> Result<i32> {
+            if stride == 0 {
+                return Ok(min as i32);
+            }
+            if stride < min {
+                return Err(anyhow!("row stride of {name} ({stride}) < min ({min})"));
+            }
+            i32::try_from(stride).map_err(|_| anyhow!("row stride of {name} ({stride}) exceeds i32"))
+        };
+        let lda = pick(a_row_stride, lda_min, "A")?;
+        let ldb = pick(b_row_stride, ldb_min, "B")?;
+        let ldc = pick(c_row_stride, ldc_min, "C")?;
         unsafe {
             cublas_result::gemm_strided_batched_ex(
                 *self.blas.handle(),
@@ -717,7 +861,7 @@ impl CudaEnv {
                 stride_a as i64,
                 (&beta) as *const f32 as *const c_void,
                 c_ptr as *mut c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_16BF,
+                c_type,
                 ldc,
                 stride_c as i64,
                 batch_size as i32,
@@ -725,7 +869,7 @@ impl CudaEnv {
                 cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
             )
         }
-        .map_err(|e| anyhow!("cuBLAS GemmStridedBatchedEx BF16->BF16 failed: {e:?}"))
+        .map_err(|e| anyhow!("{e:?}"))
     }
 
     pub fn sync(&self) -> Result<()> {
@@ -768,6 +912,226 @@ impl CudaEnv {
         self.tracked_alloc_bytes
             .fetch_add((len * 2) as u64, Ordering::Relaxed);
         Ok(s)
+    }
+
+    pub fn alloc_f16(&self, len: usize) -> Result<CudaSlice<f16>> {
+        self.check_vram_cap_amortized((len * 2) as u64)?;
+        let s = self
+            .stream
+            .alloc_zeros::<f16>(len)
+            .context("alloc_zeros f16 failed")?;
+        self.tracked_alloc_bytes
+            .fetch_add((len * 2) as u64, Ordering::Relaxed);
+        Ok(s)
+    }
+
+    pub fn alloc_f16_uninit(&self, len: usize) -> Result<CudaSlice<f16>> {
+        self.check_vram_cap_amortized((len * 2) as u64)?;
+        let s = unsafe { self.stream.alloc::<f16>(len) }.context("alloc f16 failed")?;
+        self.tracked_alloc_bytes
+            .fetch_add((len * 2) as u64, Ordering::Relaxed);
+        Ok(s)
+    }
+
+    /// SM 8.6 full-rate GeForce FP16 Tensor-Core GEMM with FP16 accumulation (`CUBLAS_COMPUTE_16F`,
+    /// 51.2 TFLOPS vs 25.5 TFLOPS for FP32-accum on RTX 3060 GA106).
+    /// Note: `alpha` and `beta` are passed as IEEE `f16` scalars as required by `CUBLAS_COMPUTE_16F`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f16_acc16<A: DevicePtr<f16>, B: DevicePtr<f16>, C: DevicePtrMut<f16>>(
+        &self,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &A,
+        b: &B,
+        beta: f32,
+        c: &mut C,
+    ) -> Result<()> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let op_b = if trans_b {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_T
+        } else {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_N
+        };
+        let op_a = if trans_a {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_T
+        } else {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_N
+        };
+        let ldb = if trans_b { k } else { n } as i32;
+        let lda = if trans_a { m } else { k } as i32;
+        let ldc = n as i32;
+        let a_h = f16::from_f32(alpha).to_bits();
+        let b_h = f16::from_f32(beta).to_bits();
+        let (a_ptr, _ga) = a.device_ptr(&self.stream);
+        let (b_ptr, _gb) = b.device_ptr(&self.stream);
+        let (c_ptr, _gc) = c.device_ptr_mut(&self.stream);
+        unsafe {
+            cublas_result::gemm_ex(
+                *self.blas.handle(),
+                op_b,
+                op_a,
+                n as i32,
+                m as i32,
+                k as i32,
+                (&a_h) as *const u16 as *const c_void,
+                b_ptr as *const c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                ldb,
+                a_ptr as *const c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                lda,
+                (&b_h) as *const u16 as *const c_void,
+                c_ptr as *mut c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                ldc,
+                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_16F,
+                cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        }
+        .map_err(|e| anyhow!("cuBLAS GemmEx F16->F16 (16F acc) failed: {e:?}"))
+    }
+
+    /// Strided batched SM 8.6 FP16 Tensor-Core GEMM with FP16 accumulation (`CUBLAS_COMPUTE_16F`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_strided_batched_f16_acc16_ld<
+        A: DevicePtr<f16>,
+        B: DevicePtr<f16>,
+        C: DevicePtrMut<f16>,
+    >(
+        &self,
+        batch_size: usize,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &A,
+        a_row_stride: usize,
+        stride_a: usize,
+        b: &B,
+        b_row_stride: usize,
+        stride_b: usize,
+        beta: f32,
+        c: &mut C,
+        c_row_stride: usize,
+        stride_c: usize,
+    ) -> Result<()> {
+        if batch_size == 0 || m == 0 || n == 0 {
+            return Ok(());
+        }
+        let op_b = if trans_b {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_T
+        } else {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_N
+        };
+        let op_a = if trans_a {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_T
+        } else {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_N
+        };
+        let lda = if a_row_stride == 0 { if trans_a { m } else { k } } else { a_row_stride } as i32;
+        let ldb = if b_row_stride == 0 { if trans_b { k } else { n } } else { b_row_stride } as i32;
+        let ldc = if c_row_stride == 0 { n } else { c_row_stride } as i32;
+        let a_h = f16::from_f32(alpha).to_bits();
+        let b_h = f16::from_f32(beta).to_bits();
+        let (a_ptr, _ga) = a.device_ptr(&self.stream);
+        let (b_ptr, _gb) = b.device_ptr(&self.stream);
+        let (c_ptr, _gc) = c.device_ptr_mut(&self.stream);
+        unsafe {
+            cublas_result::gemm_strided_batched_ex(
+                *self.blas.handle(),
+                op_b,
+                op_a,
+                n as i32,
+                m as i32,
+                k as i32,
+                (&a_h) as *const u16 as *const c_void,
+                b_ptr as *const c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                ldb,
+                stride_b as i64,
+                a_ptr as *const c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                lda,
+                stride_a as i64,
+                (&b_h) as *const u16 as *const c_void,
+                c_ptr as *mut c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                ldc,
+                stride_c as i64,
+                batch_size as i32,
+                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_16F,
+                cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        }
+        .map_err(|e| anyhow!("cuBLAS GemmStridedBatchedEx F16->F16 (16F acc) failed: {e:?}"))
+    }
+
+    /// FP16 Tensor-Core GEMM with strict FP32 accumulation (`CUBLAS_COMPUTE_32F`, ideal for `dW`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f16_to_f32<A: DevicePtr<f16>, B: DevicePtr<f16>, C: DevicePtrMut<f32>>(
+        &self,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: &A,
+        b: &B,
+        beta: f32,
+        c: &mut C,
+    ) -> Result<()> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let op_b = if trans_b {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_T
+        } else {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_N
+        };
+        let op_a = if trans_a {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_T
+        } else {
+            cublas_sys::cublasOperation_t::CUBLAS_OP_N
+        };
+        let ldb = if trans_b { k } else { n } as i32;
+        let lda = if trans_a { m } else { k } as i32;
+        let ldc = n as i32;
+        let (a_ptr, _ga) = a.device_ptr(&self.stream);
+        let (b_ptr, _gb) = b.device_ptr(&self.stream);
+        let (c_ptr, _gc) = c.device_ptr_mut(&self.stream);
+        unsafe {
+            cublas_result::gemm_ex(
+                *self.blas.handle(),
+                op_b,
+                op_a,
+                n as i32,
+                m as i32,
+                k as i32,
+                (&alpha) as *const f32 as *const c_void,
+                b_ptr as *const c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                ldb,
+                a_ptr as *const c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_16F,
+                lda,
+                (&beta) as *const f32 as *const c_void,
+                c_ptr as *mut c_void,
+                cublas_sys::cudaDataType_t::CUDA_R_32F,
+                ldc,
+                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        }
+        .map_err(|e| anyhow!("cuBLAS GemmEx F16->F32 failed: {e:?}"))
     }
 
     pub fn alloc_u32(&self, len: usize) -> Result<CudaSlice<u32>> {
@@ -897,5 +1261,130 @@ extern "C" __global__ void thrive_r00_add(const float* a, const float* b, float*
         let tflops = 2.0 * (bm as f64) * (bn as f64) * (bk as f64) / dt / 1e12;
         println!("[R01] cublasGemmEx BF16 2048^3: {:.3} ms ({:.2} TFLOPS)", dt * 1e3, tflops);
         assert!(tflops > 5.0, "unexpectedly low BF16 TFLOPS: {tflops:.2}");
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_sm86_bf16_vs_f16_acc16_shapes() {
+        let env = CudaEnv::new_required(0).expect("CUDA init");
+        // Verify f16_acc16 correctness first!
+        let (cm, cn, ck) = (64, 96, 256);
+        let ah: Vec<f16> = (0..cm * ck).map(|i| f16::from_f32((i as f32 * 0.17).sin() * 0.3)).collect();
+        let bh: Vec<f16> = (0..ck * cn).map(|i| f16::from_f32((i as f32 * 0.31).cos() * 0.3)).collect();
+        let ad = env.stream.clone_htod(&ah).unwrap();
+        let bd = env.stream.clone_htod(&bh).unwrap();
+        let mut cd = env.alloc_f16(cm * cn).unwrap();
+        env.gemm_f16_acc16(false, false, cm, cn, ck, 1.0, &ad, &bd, 0.0, &mut cd).unwrap();
+        let cg = env.stream.clone_dtoh(&cd).unwrap();
+        let mut max_e = 0.0f32;
+        for i in 0..cm {
+            for j in 0..cn {
+                let mut acc = 0.0f64;
+                for p in 0..ck {
+                    acc += ah[i * ck + p].to_f32() as f64 * bh[p * cn + j].to_f32() as f64;
+                }
+                max_e = max_e.max((acc as f32 - cg[i * cn + j].to_f32()).abs());
+            }
+        }
+        println!("[f16_acc16 check 64x96x256] max_err={max_e:.4e}");
+        assert!(max_e < 0.02, "f16_acc16 err={max_e}");
+
+        let shapes: &[(&str, bool, bool, usize, usize, usize)] = &[
+            ("2048^3", false, false, 2048, 2048, 2048),
+            ("fwd_q_o (4864)", false, true, 4864, 256, 256),
+            ("fwd_kv  (4864)", false, true, 4864, 128, 256),
+            ("fwd_gu  (4864)", false, true, 4864, 1536, 256),
+            ("fwd_dn  (4864)", false, true, 4864, 256, 768),
+            ("dx_dn   (4864)", false, false, 4864, 768, 256),
+            ("dx_gu   (4864)", false, false, 4864, 256, 1536),
+            ("dw_gu   (4864)", true, false, 1536, 256, 4864),
+            ("fwd_gu  (7232)", false, true, 7232, 1536, 256),
+            ("fwd_dn  (7232)", false, true, 7232, 256, 768),
+            ("dx_gu   (7232)", false, false, 7232, 256, 1536),
+            ("dw_gu   (7232)", true, false, 1536, 256, 7232),
+            ("dw_dn   (7232)", true, false, 256, 768, 7232),
+        ];
+        let median = |v: &mut [f64]| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        for &(name, ta, tb, m, n, k) in shapes {
+            let a_bf = env.alloc_bf16(m * k).unwrap();
+            let b_bf = env.alloc_bf16(k * n).unwrap();
+            let mut c_bf = env.alloc_bf16(m * n).unwrap();
+            let mut c_f32 = env.alloc_f32(m * n).unwrap();
+            let a_f16 = env.alloc_f16(m * k).unwrap();
+            let b_f16 = env.alloc_f16(k * n).unwrap();
+            let mut c_f16 = env.alloc_f16(m * n).unwrap();
+            let flops = 2.0 * m as f64 * n as f64 * k as f64;
+            let (mut t_bf, mut t_bf32, mut t_f16) = (vec![], vec![], vec![]);
+            for _ in 0..3 {
+                env.gemm_bf16(ta, tb, m, n, k, 1.0, &a_bf, &b_bf, 0.0, &mut c_bf).unwrap();
+                env.gemm_bf16_to_f32(ta, tb, m, n, k, 1.0, &a_bf, &b_bf, 0.0, &mut c_f32).unwrap();
+                env.gemm_f16_acc16(ta, tb, m, n, k, 1.0, &a_f16, &b_f16, 0.0, &mut c_f16).unwrap();
+            }
+            let reps = 25;
+            for _ in 0..7 {
+                env.sync().unwrap();
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    env.gemm_bf16(ta, tb, m, n, k, 1.0, &a_bf, &b_bf, 0.0, &mut c_bf).unwrap();
+                }
+                env.sync().unwrap();
+                t_bf.push(t0.elapsed().as_secs_f64() * 1e3 / reps as f64);
+
+                let t1 = std::time::Instant::now();
+                for _ in 0..reps {
+                    env.gemm_bf16_to_f32(ta, tb, m, n, k, 1.0, &a_bf, &b_bf, 0.0, &mut c_f32).unwrap();
+                }
+                env.sync().unwrap();
+                t_bf32.push(t1.elapsed().as_secs_f64() * 1e3 / reps as f64);
+
+                let t2 = std::time::Instant::now();
+                for _ in 0..reps {
+                    env.gemm_f16_acc16(ta, tb, m, n, k, 1.0, &a_f16, &b_f16, 0.0, &mut c_f16).unwrap();
+                }
+                env.sync().unwrap();
+                t_f16.push(t2.elapsed().as_secs_f64() * 1e3 / reps as f64);
+            }
+            let mb = median(&mut t_bf);
+            let mb32 = median(&mut t_bf32);
+            let mf = median(&mut t_f16);
+            println!(
+                "[{name:14}] bf16={mb:.4}ms ({:5.1}T) | bf16->f32={mb32:.4}ms ({:5.1}T) | f16_acc16={mf:.4}ms ({:5.1}T) | ratio vs bf16={:.2}x vs f32={:.2}x",
+                flops / (mb * 1e9), flops / (mb32 * 1e9), flops / (mf * 1e9), mb / mf, mb32 / mf
+            );
+        }
+        // Also test Split-K batched f16_acc16 for dw_gu (1536x256, K=7168 = 28 * 256)!
+        let (m, n, chunk_k, chunks) = (1536usize, 256usize, 256usize, 28usize);
+        let a_f16 = env.alloc_f16(chunks * chunk_k * m).unwrap();
+        let b_f16 = env.alloc_f16(chunks * chunk_k * n).unwrap();
+        let mut c_split = env.alloc_f16(chunks * m * n).unwrap();
+        let mut c_f32 = env.alloc_f32(m * n).unwrap();
+        let (mut ts_32, mut ts_16) = (vec![], vec![]);
+        for _ in 0..7 {
+            env.sync().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..25 {
+                env.gemm_f16_to_f32(true, false, m, n, chunks * chunk_k, 1.0, &a_f16, &b_f16, 1.0, &mut c_f32).unwrap();
+            }
+            env.sync().unwrap();
+            ts_32.push(t0.elapsed().as_secs_f64() * 1e3 / 25.0);
+            let t1 = std::time::Instant::now();
+            for _ in 0..25 {
+                env.gemm_strided_batched_f16_acc16_ld(
+                    chunks, true, false, m, n, chunk_k, 1.0,
+                    &a_f16, m, chunk_k * m,
+                    &b_f16, n, chunk_k * n,
+                    0.0,
+                    &mut c_split, n, m * n,
+                ).unwrap();
+            }
+            env.sync().unwrap();
+            ts_16.push(t1.elapsed().as_secs_f64() * 1e3 / 25.0);
+        }
+        let m32 = median(&mut ts_32);
+        let m16 = median(&mut ts_16);
+        println!("[dw_gu Split-K 28x256] f16->f32={m32:.4}ms | batched_f16_acc16={m16:.4}ms | ratio={:.2}x", m32 / m16);
     }
 }

@@ -20,16 +20,15 @@ use crate::params::{
 };
 
 mod backward;
+mod compact_idx;
 mod forward;
 mod merged;
 mod train_scratch;
+mod train_scratch_fast;
 
 pub use forward::InferScratch;
 pub use merged::MergedLoopWeights;
-pub use train_scratch::TrainScratch;
-
-/// Index of the ego token inside every `[B, N_TOKENS, D]` tensor (`thrive_obs::IDX_EGO`).
-pub(crate) const EGO_TOKEN: usize = 0;
+pub use train_scratch::{FfnF16Mode, TrainScratch};
 
 /// Whether the coda block runs as ego-query cross-attention.
 ///
@@ -45,6 +44,46 @@ pub fn coda_cross_attention_default() -> bool {
             std::env::var("THRIVE_CODA_SELF_ATTN").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
         )
+    })
+}
+
+/// Whether ego-query coda cross-attention uses weight absorption (`q_abs = q @ W_K`,
+/// `mixed = softmax(q_abs @ X^T) @ X`, `o = mixed @ W_V^T`, inspired by DeepSeek MLA and
+/// NitroLearn `_look_once`). On by default; `THRIVE_CODA_NO_ABSORB=1` selects standard ragged K/V.
+pub fn coda_absorbed_default() -> bool {
+    static DEFAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        !matches!(
+            std::env::var("THRIVE_CODA_NO_ABSORB").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        )
+    })
+}
+
+/// Default SM 8.6 full-rate `FP16`-accum (`CUBLAS_COMPUTE_16F`, 51.2 TFLOPS) SwiGLU FFN mode.
+///
+/// - Default: [`FfnF16Mode::All`] (zero-sync exact power-of-two dynamic gradient scaling on `dX`
+///   and `dW`; beats legacy BF16 cosine vs strict FP32 on mature S3 checkpoints while keeping ALL
+///   accumulated residual streams strictly IEEE FP32).
+/// - `THRIVE_FFN_DW_F32=1`: [`FfnF16Mode::FwdDx`] (keeps `CUBLAS_COMPUTE_32F` for FFN `dW`).
+/// - `THRIVE_FFN_BF16=1`: [`FfnF16Mode::Off`] (also disables `bf16_branch` so 7-bit BF16
+///   `ffn_down` rounding is never enabled by fallback).
+pub fn ffn_f16_default() -> FfnF16Mode {
+    static DEFAULT: std::sync::OnceLock<FfnF16Mode> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| {
+        let is_set = |k: &str| {
+            matches!(
+                std::env::var(k).as_deref(),
+                Ok("1") | Ok("true") | Ok("TRUE")
+            )
+        };
+        if is_set("THRIVE_FFN_BF16") {
+            FfnF16Mode::Off
+        } else if is_set("THRIVE_FFN_DW_F32") {
+            FfnF16Mode::FwdDx
+        } else {
+            FfnF16Mode::All
+        }
     })
 }
 
