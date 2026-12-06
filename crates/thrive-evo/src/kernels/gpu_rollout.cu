@@ -1554,11 +1554,12 @@ extern "C" __global__ void ro_actor_reg_and_tether(
     }
 
     // Pure masked symmetric Shannon Bernoulli entropy floor on legal core motor buttons
-    // [jump, boost] (handbrake omitted so weak-advantage hb never drifts to 0.5!), plus a one-sided
-    // anti-dead-logit floor on active-camera buttons [ball_cam_toggle, look_back] only when z < -4.2
-    // (p < 1.5%, waking logits killed by prior -0.06 saccade penalty without forcing toggles above ~1.5%):
+    // [jump, boost] (handbrake omitted so weak-advantage hb never drifts to 0.5!), plus gentle
+    // one-sided anti-dead-logit floors (only active when logits are deeply pinned, zero pull above
+    // threshold): jump z < -3.2 (p ~ 3.9% min exploration to break 1.4% ground saddle), active-camera
+    // [ball_cam_toggle, look_back] z < -4.6 (p ~ 1.0% min to prevent re-freezing at 0 toggles/min):
     if (conc_k > 0.0f && ent_scale > 0.0f) {
-        const double bk_tbl[3] = { 0.0030, 0.0012, 0.0 };
+        const double bk_tbl[3] = { 0.0030, 0.0015, 0.0 };
         double es = (double)ent_scale;
         for (int j = 0; j < 3; ++j) {
             if (bk_tbl[j] <= 0.0 || bin_mask[b * ACTOR_BIN + j] == 0u) continue;
@@ -1567,11 +1568,17 @@ extern "C" __global__ void ro_actor_reg_and_tether(
             double pg = sigmoid_d(zg);
             dg[12 + j] += (float)((double)grad_scale_g * bk * zg * pg * (1.0 - pg));
         }
+        if (bin_mask[b * ACTOR_BIN + 0] != 0u) {
+            double zj = (double)ag[12 + 0];
+            if (zj < -3.2) {
+                dg[12 + 0] += (float)((double)grad_scale_g * 0.005 * es * (zj + 3.2));
+            }
+        }
         for (int j = 3; j < 5; ++j) {
             if (bin_mask[b * ACTOR_BIN + j] == 0u) continue;
             double zg = (double)ag[12 + j];
-            if (zg < -4.2) {
-                dg[12 + j] += (float)((double)grad_scale_g * 0.008 * es * (zg + 4.2));
+            if (zg < -4.6) {
+                dg[12 + j] += (float)((double)grad_scale_g * 0.004 * es * (zg + 4.6));
             }
         }
     }

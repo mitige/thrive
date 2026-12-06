@@ -86,3 +86,13 @@ Limitations: replicated inputs are quantized and update at only ~5–14 Hz, so i
   - `pluto-v1-1s`: `0.0% (31:255) → 3.1% (2W-62L, 40:225)` (+39 goal diff).
 - **Honest `verify-g1` (zero label leak, disjoint arena-grouped 80/20):** `wm_cos` jumped **`0.8696 → 0.8833 (zero-shot) → 0.9380`** (`0.002` below `0.94`), `mirror` `0.845` (`0.005` below `0.85`), `ks5_data_shuf = 0.251` (exact `0.25` chance), `pred_std_min = 0.0652`, `vs_sup = 100.0%`.
 - **Remaining kinematics bottleneck exposed by all-car eval:** `jmp = 1.7%`, `bst = 10.2%`, `hb = 35.5–36.3%` (up from `25.9%`), `|pit| = 0.05`, `car_cam = 0.0%`. Next: rebalance `SlaterWeights` passive dense background (`+0.012 → +0.0028/step`, keeping all 5 exact classes active and lifting `aerial` `2.4×`), add fading `S3`-only first-man speed/boost/flip/wavedash tempo + anti-straight-line-handbrake drag + `420 uu` takeoff bridge + one-sided anti-dead-logit floor (`z < -4.2`) for `ball_cam_toggle`/`look_back`, validate 40 iters, pass `G1`, and launch long `B=512` `S3` scaling.
+
+### Post-`5f238da` 40-iter tempo + Slater validation (`slater_tempo_v1`, `lr=1.0e-4`, `ent=0.0025`, +3.17M ev → `83.24M` ev)
+- Promoted anchor: `checkpoints/anchor_s3_tempo_i0040.thrv` (weights sha `bd67e279c5b20869…`, parent `937fc9513769a7da…`, unbroken lineage).
+- **Wall / VRAM:** `620.5 s` train (`r=2.2 s, u=11.2 s`), peak `5,919 MiB` VRAM. Mean `rg` dropped `+0.018 → +0.008`, critic `EV` climbed `+0.70 → +0.73–0.79`, `hist-S3` in-run slice goals **`133:111`** (`+22` goals).
+- **Active vision woke up cleanly for the first time:** `car_cam` went **`0.0% → 9.6%–12.9%` (`2.4–3.4 toggles/min`)** (vs measured human replay `15.0%` car-cam / `85%` ball-cam) while holding **`100.0%` (`40W-0L`, `296:46`)** vs `supersonic-tactical` on 300 s 2v2!
+- **Handbrake reduced:** `35.5%–36.3% → 25.8%–28.7%` (`-8 to -10 pp` in 40 iters, moving toward human `9.0%`). `SlaterspeedAerial` raw reward rose `+44%` (`3.4 → 4.9/1k`).
+- **Dusk:** `ep_replayed=32, organs=4, intentions=3, ccs=0.397` (`KS-1` rollback worked when triggered at i40).
+- **Offline `128×120 s` H2H (seed `43794`):** `48.0%` vs `anchor_s3_postfix_i0040` (`61W-1D-66L`, `200:217`, CI `[39.6%, 56.6%]`), `47.7%` vs `anchor_s3_fp32_ab_i0040` (`61W-67L`, `205:232`).
+- **Honest `verify-g1` (zero label leak):** `wm_cos = 0.9396` (`0.0004` below `0.94`), `mirror = 0.8483` (`0.0017` below `0.85`), `ks5_data_shuf = 0.2493`, `pred_std_min = 0.0683`, `vs_sup = 100.0%`.
+- Next: added a gentle one-sided dead-logit floor for `jump` (`z < -3.2`, breaking the `1.4%` saddle toward `~4–8%`) and tightened camera floor `-4.2 → -4.6`, then launched scaled `B=512, T=64, mb=384` `S3` training (`s3_scale_v1`, 120 iters = `+12.7M` decision events / `+101.6M` 120 Hz agent-ticks).
