@@ -9,7 +9,7 @@
 use crate::gpu_pipeline::world_to_render_scene;
 use crate::jobs::JobRunner;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thrive_math::{SplitMix64, Vec3};
 use thrive_sim::{CarControls, EventSimWorld, MatchPhase, SimOutcomeEvent, Team};
@@ -36,12 +36,29 @@ const BOUNCE_LOG_MIN_SPEED: f32 = 300.0;
 /// Consecutive contact frames of one car within this window count as one touch.
 const TOUCH_DEBOUNCE_S: f64 = 0.15;
 
+/// Verified checkpoint lineage metadata surfaced by a live [`BrainPolicy`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadedCheckpointInfo {
+    pub sha256: String,
+    pub stage: String,
+    pub total_events: u64,
+}
+
 /// Learned controller for every car of the world (implemented on the GPU in `cmd::ui`).
 pub trait BrainPolicy: Send {
     /// Fills `out[i]` for `world.cars[i]`.
     fn decide(&mut self, world: &EventSimWorld, out: &mut [CarControls]) -> anyhow::Result<()>;
     /// Forgets recurrent state (world rebuilt or kickoff).
     fn reset(&mut self);
+    /// Metadata for the currently loaded checkpoint (if known).
+    fn info(&self) -> Option<LoadedCheckpointInfo> {
+        None
+    }
+    /// Hot-swaps weights in-place from `checkpoint` without rebuilding the CUDA context.
+    /// On error, implementations must keep their previously loaded weights intact.
+    fn reload(&mut self, _checkpoint: &Path) -> anyhow::Result<LoadedCheckpointInfo> {
+        anyhow::bail!("in-place checkpoint reload unsupported by this policy")
+    }
 }
 
 pub struct Sandbox {
@@ -57,6 +74,11 @@ pub struct Sandbox {
     pub intents_applied: u64,
     pub checkpoint: Option<PathBuf>,
     pub checkpoint_sha256: Option<String>,
+    pub active_checkpoint_label: String,
+    pub active_checkpoint_stage: String,
+    pub active_checkpoint_events: u64,
+    pub auto_follow_latest: bool,
+    pending_checkpoint_load: Option<PathBuf>,
     /// Physics steps executed since start (for rate readouts).
     pub steps_total: u64,
     /// Unified ML job runner (injected by `cmd::ui`; `None` in CPU-only tests).
@@ -82,6 +104,24 @@ impl Sandbox {
         let mut world = EventSimWorld::new_standard_match(cars_per_team(team_format));
         world.setup_kickoff(0);
         let n = world.cars.len();
+        let initial_info = brain.as_deref().and_then(BrainPolicy::info);
+        let initial_sha = initial_info
+            .as_ref()
+            .map(|i| i.sha256.clone())
+            .filter(|s| !s.is_empty());
+        let initial_stage = initial_info
+            .as_ref()
+            .map(|i| i.stage.to_lowercase())
+            .unwrap_or_default();
+        let initial_events = initial_info.as_ref().map_or(0, |i| i.total_events);
+        let initial_label = if brain.is_some() {
+            checkpoint
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         Self {
             world,
             team_format,
@@ -94,7 +134,12 @@ impl Sandbox {
             active_trap: PlantedTrap::None,
             intents_applied: 0,
             checkpoint,
-            checkpoint_sha256: None,
+            checkpoint_sha256: initial_sha,
+            active_checkpoint_label: initial_label,
+            active_checkpoint_stage: initial_stage,
+            active_checkpoint_events: initial_events,
+            auto_follow_latest: true,
+            pending_checkpoint_load: None,
             steps_total: 0,
             jobs: None,
             brain,
@@ -114,6 +159,65 @@ impl Sandbox {
 
     pub fn brain_available(&self) -> bool {
         self.brain.is_some()
+    }
+
+    pub fn set_active_checkpoint_label(&mut self, label: impl Into<String>) {
+        self.active_checkpoint_label = label.into();
+    }
+
+    pub fn take_pending_checkpoint_load(&mut self) -> Option<PathBuf> {
+        self.pending_checkpoint_load.take()
+    }
+
+    /// Hot-reloads `path` into the live brain in-place (or constructs a brain via `loader` if none
+    /// was loaded yet). On failure, the previously active brain, policy, and checkpoint stay intact.
+    pub fn hot_reload_checkpoint<F>(
+        &mut self,
+        path: &Path,
+        label: String,
+        verb: &str,
+        force_brain_policy: bool,
+        loader: F,
+    ) -> anyhow::Result<LoadedCheckpointInfo>
+    where
+        F: FnOnce(&Path) -> anyhow::Result<Box<dyn BrainPolicy>>,
+    {
+        let info = if let Some(brain) = self.brain.as_mut() {
+            brain.reload(path)?
+        } else {
+            let new_brain = loader(path)?;
+            let info = new_brain.info().unwrap_or_default();
+            self.brain = Some(new_brain);
+            info
+        };
+        let same_weights = !info.sha256.is_empty()
+            && self.checkpoint_sha256.as_deref() == Some(info.sha256.as_str());
+        self.checkpoint = Some(path.to_path_buf());
+        self.checkpoint_sha256 = (!info.sha256.is_empty()).then(|| info.sha256.clone());
+        self.active_checkpoint_label = label.clone();
+        self.active_checkpoint_stage = info.stage.to_lowercase();
+        self.active_checkpoint_events = info.total_events;
+        if force_brain_policy || self.policy == ControlPolicy::Chase {
+            self.policy = ControlPolicy::Brain;
+        }
+        let short_sha = &info.sha256[..info.sha256.len().min(8)];
+        let note = if same_weights {
+            format!("{verb}: {label} (same weights sha {short_sha})")
+        } else if info.total_events >= 1_000_000 {
+            format!(
+                "{verb}: {label} ({}, {:.1}m ev, sha {short_sha})",
+                info.stage.to_lowercase(),
+                info.total_events as f64 / 1_000_000.0,
+            )
+        } else {
+            format!(
+                "{verb}: {label} ({}, {} ev, sha {short_sha})",
+                info.stage.to_lowercase(),
+                info.total_events,
+            )
+        };
+        self.log(SimEventKind::Control, note);
+        Ok(info)
     }
 
     /// Injects the unified ML job runner so training / dusk / bridge / trap intents
@@ -393,13 +497,13 @@ impl Sandbox {
                 if let Some(runner) = &self.jobs {
                     runner.apply_intent(&UiIntent::SelectCheckpoint(path.clone()));
                 }
-                // The selected checkpoint becomes the sha-256 verify target; the sandbox
-                // brain itself stays as launched (no GPU hot-swap on the host thread).
-                self.checkpoint = Some(PathBuf::from(&path));
+                let pb = PathBuf::from(&path);
+                self.checkpoint = Some(pb.clone());
                 self.checkpoint_sha256 = None;
+                self.pending_checkpoint_load = Some(pb);
                 self.log(
                     SimEventKind::Control,
-                    format!("checkpoint selected: {path} (jobs + verify target)"),
+                    format!("checkpoint selected: {path} (hot-reloading live brain)"),
                 );
             }
             // Presentation-only: the UI owns these; nothing to simulate.
@@ -673,6 +777,10 @@ impl Sandbox {
             unlimited_boost: self.world.unlimited_boost,
             policy: self.policy,
             brain_available: self.brain.is_some(),
+            active_checkpoint: self.active_checkpoint_label.clone(),
+            active_checkpoint_stage: self.active_checkpoint_stage.clone(),
+            active_checkpoint_events: self.active_checkpoint_events,
+            auto_follow_latest: self.auto_follow_latest,
             ball_speed: self.world.ball.vel.length(),
             ball_height: self.world.ball.pos.z,
             cars,
@@ -864,5 +972,84 @@ mod tests {
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hot_reload_activates_brain_and_keeps_previous_on_error() {
+        struct MockBrain {
+            info: LoadedCheckpointInfo,
+            fail_next: bool,
+            reloads: usize,
+        }
+        impl BrainPolicy for MockBrain {
+            fn decide(&mut self, _: &EventSimWorld, _: &mut [CarControls]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn reset(&mut self) {}
+            fn info(&self) -> Option<LoadedCheckpointInfo> {
+                Some(self.info.clone())
+            }
+            fn reload(&mut self, p: &Path) -> anyhow::Result<LoadedCheckpointInfo> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    anyhow::bail!("simulated partial write");
+                }
+                self.reloads += 1;
+                self.info = LoadedCheckpointInfo {
+                    sha256: format!("sha_{}_{}", self.reloads, p.file_name().unwrap().to_string_lossy()),
+                    stage: "S3".into(),
+                    total_events: 160_500_000,
+                };
+                Ok(self.info.clone())
+            }
+        }
+
+        // Starts with no brain (Chase), auto-upgrades to Brain when first checkpoint appears.
+        let mut sb = Sandbox::new(None, None);
+        assert_eq!(sb.policy, ControlPolicy::Chase);
+        let first = PathBuf::from("checkpoints/runs/v3/i0040.thrv");
+        sb.hot_reload_checkpoint(&first, "runs/v3/i0040.thrv".into(), "auto-loaded", false, |_| {
+            Ok(Box::new(MockBrain {
+                info: LoadedCheckpointInfo {
+                    sha256: "aaaa1111bbbb2222".into(),
+                    stage: "S3".into(),
+                    total_events: 128_700_000,
+                },
+                fail_next: true,
+                reloads: 0,
+            }))
+        })
+        .unwrap();
+        assert_eq!(sb.policy, ControlPolicy::Brain);
+        assert_eq!(sb.active_checkpoint_label, "runs/v3/i0040.thrv");
+        assert_eq!(sb.checkpoint_sha256.as_deref(), Some("aaaa1111bbbb2222"));
+
+        // Transient error keeps the existing working brain & metadata untouched.
+        let bad = PathBuf::from("checkpoints/runs/v3/i0080.thrv");
+        assert!(
+            sb.hot_reload_checkpoint(&bad, "runs/v3/i0080.thrv".into(), "auto-loaded", false, |_| {
+                unreachable!("loader must not be called when brain is already alive")
+            })
+            .is_err()
+        );
+        assert!(sb.brain_available());
+        assert_eq!(sb.policy, ControlPolicy::Brain);
+        assert_eq!(sb.active_checkpoint_label, "runs/v3/i0040.thrv");
+        assert_eq!(sb.checkpoint_sha256.as_deref(), Some("aaaa1111bbbb2222"));
+
+        // Subsequent reload succeeds in-place without calling `loader`.
+        let next = PathBuf::from("checkpoints/runs/v3/i0400.thrv");
+        sb.hot_reload_checkpoint(&next, "runs/v3/i0400.thrv".into(), "auto-loaded", false, |_| {
+            unreachable!("in-place reload reuses existing brain")
+        })
+        .unwrap();
+        let mut snap = UiSnapshot::training();
+        sb.fill_snapshot(&mut snap, 0.0);
+        assert_eq!(snap.sandbox.active_checkpoint, "runs/v3/i0400.thrv");
+        assert_eq!(snap.sandbox.active_checkpoint_events, 160_500_000);
+        assert_eq!(snap.sandbox.active_checkpoint_stage, "s3");
+        assert!(snap.sandbox.auto_follow_latest);
+        assert!(snap.system.checkpoint_verified);
+        assert_eq!(snap.system.checkpoint_sha256, "sha_1_i0400.thrv");
     }
 }

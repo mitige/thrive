@@ -442,6 +442,7 @@ fn panel_arena<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) ->
             t,
         ));
 
+    let sb = &s.snapshot.sandbox;
     col()
         .w(inner_w)
         .gap(8.0)
@@ -461,6 +462,34 @@ fn panel_arena<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) ->
         .child(slot_row)
         .child(fmt_row)
         .child(metrics)
+        .child(kv_row("checkpoint", &format_active_ckpt(sb), t))
+}
+
+fn format_active_ckpt(sb: &crate::SandboxTelemetry) -> String {
+    if sb.active_checkpoint.is_empty() {
+        return if sb.auto_follow_latest {
+            "waiting for latest".into()
+        } else {
+            "none".into()
+        };
+    }
+    let trimmed = sb
+        .active_checkpoint
+        .trim_start_matches("checkpoints/")
+        .trim_start_matches("runs/")
+        .trim_end_matches(".thrv");
+    let mode = if sb.auto_follow_latest { "auto" } else { "pinned" };
+    if sb.active_checkpoint_events >= 1_000_000 {
+        format!(
+            "{}  {:.1}m ev  {mode}",
+            lc(trimmed),
+            sb.active_checkpoint_events as f64 / 1_000_000.0
+        )
+    } else if sb.active_checkpoint_events > 0 {
+        format!("{}  {} ev  {mode}", lc(trimmed), sb.active_checkpoint_events)
+    } else {
+        format!("{}  {mode}", lc(trimmed))
+    }
 }
 
 // ---------------------------------------------------------------- Panel 2: choice
@@ -1483,6 +1512,7 @@ fn panel_sandbox<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) 
         .child(hairline(t))
         .child(caption("control", t))
         .child(policy_row)
+        .child(kv_row("checkpoint", &format_active_ckpt(sb), t))
         .child(gravity)
         .child(grav_row)
         .child(boost_row)
@@ -1966,12 +1996,21 @@ fn panel_train<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) ->
     if jobs.checkpoints.is_empty() {
         ckpts = ckpts.child(caption("no checkpoints found", t));
     }
-    let selected_ck = s.job_options.get("checkpoint").cloned().unwrap_or_default();
+    let active_ck = &s.snapshot.sandbox.active_checkpoint;
+    let selected_ck = s
+        .job_options
+        .get("checkpoint")
+        .filter(|v| !v.is_empty())
+        .cloned()
+        .unwrap_or_else(|| active_ck.clone());
     for (i, entry) in jobs.checkpoints.iter().enumerate() {
+        let is_selected = entry.path == selected_ck
+            || entry.name == selected_ck
+            || (!active_ck.is_empty() && entry.name == *active_ck);
         ckpts = ckpts.child(checkpoint_row::<S>(
             format!("ckpt-row-{i}"),
             entry,
-            entry.path == selected_ck,
+            is_selected,
             t,
         ));
     }
@@ -2071,11 +2110,15 @@ fn panel_eval<S: UiHostState>(s: &ThriveUiState, inner_w: f32, t: MonoTheme) -> 
     if jobs.checkpoints.is_empty() {
         ckpts = ckpts.child(caption("no checkpoints found", t));
     }
+    let active_ck = &s.snapshot.sandbox.active_checkpoint;
     for (i, entry) in jobs.checkpoints.iter().enumerate() {
+        let is_selected = entry.path == selected_ck
+            || entry.name == selected_ck
+            || (!active_ck.is_empty() && entry.name == *active_ck);
         ckpts = ckpts.child(checkpoint_row::<S>(
             format!("eval-ckpt-{i}"),
             entry,
-            entry.path == selected_ck,
+            is_selected,
             t,
         ));
     }

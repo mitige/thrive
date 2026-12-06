@@ -271,12 +271,15 @@ enum Command {
         #[arg(long, default_value_t = false)]
         self_test: bool,
     },
-    /// Launch the sober monochrome lowercase Rune desktop UI (`thrive-ui`) with live telemetry + optional checkpoint 3D exhibition.
+    /// Launch the sober monochrome lowercase Rune desktop UI (`thrive-ui`) with live telemetry + auto-refreshing latest checkpoint 3D exhibition.
     Ui {
         #[arg(long)]
         checkpoint: Option<PathBuf>,
         #[arg(long, default_value = "results/live_telemetry.json")]
         telemetry: PathBuf,
+        /// Keep `--checkpoint` pinned instead of automatically hot-reloading newer checkpoints as training writes them.
+        #[arg(long, default_value_t = false)]
+        pin: bool,
     },
 }
 
@@ -529,6 +532,7 @@ fn main() -> Result<()> {
         Command::Ui {
             checkpoint,
             telemetry,
-        } => cmd::ui::run_ui_cmd(checkpoint, telemetry),
+            pin,
+        } => cmd::ui::run_ui_cmd(checkpoint, telemetry, pin),
     }
 }

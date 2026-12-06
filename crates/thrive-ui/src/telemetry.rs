@@ -334,6 +334,14 @@ pub struct SandboxTelemetry {
     pub unlimited_boost: bool,
     pub policy: ControlPolicy,
     pub brain_available: bool,
+    /// Relative path/name of the checkpoint currently driving the live brain (empty if none).
+    pub active_checkpoint: String,
+    /// Stage label of the active checkpoint (e.g. `"s3"`).
+    pub active_checkpoint_stage: String,
+    /// Cumulative training decision events of the active checkpoint.
+    pub active_checkpoint_events: u64,
+    /// `true` when the host automatically hot-reloads the newest complete checkpoint on disk.
+    pub auto_follow_latest: bool,
     pub ball_speed: f32,
     pub ball_height: f32,
     pub cars: Vec<CarTelemetry>,
@@ -356,6 +364,10 @@ impl Default for SandboxTelemetry {
             unlimited_boost: false,
             policy: ControlPolicy::Chase,
             brain_available: false,
+            active_checkpoint: String::new(),
+            active_checkpoint_stage: String::new(),
+            active_checkpoint_events: 0,
+            auto_follow_latest: true,
             ball_speed: 0.0,
             ball_height: 0.0,
             cars: Vec::new(),

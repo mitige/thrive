@@ -7,7 +7,7 @@
 
 use crate::jobs::{JobRunner, scan_checkpoints, scan_gate_reports, scan_research_files};
 use crate::paths::{checkpoints_dir, results_dir};
-use crate::sandbox::{BrainPolicy, Sandbox};
+use crate::sandbox::{BrainPolicy, LoadedCheckpointInfo, Sandbox};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thrive_brain::{
     ACTOR_OUT, BrainInputBatch, D_MODEL, GpuBrain, InferScratch, MergedLoopWeights, PrecisionMode,
     decode_actor_output, load_bf16_checkpoint,
@@ -27,7 +27,7 @@ use thrive_obs::{ObsContext, build_canonical_observation};
 use thrive_sim::{CarControls, EventSimWorld};
 use thrive_ui::{
     BoundedLatestSlot, CheckpointEntry, GateReport, JobOptionsHandle, JobPhase, SimEventKind,
-    UiIntentQueue, UiSnapshot, run_desktop_ui_with_job_options,
+    UiIntent, UiIntentQueue, UiSnapshot, run_desktop_ui_with_job_options,
 };
 
 /// Host loop period (sim stepping + intent draining).
@@ -35,15 +35,19 @@ const HOST_TICK: Duration = Duration::from_millis(8);
 /// Snapshot publish period (the UI polls every 33 ms).
 const PUBLISH_EVERY: Duration = Duration::from_millis(33);
 const GPU_POLL_EVERY: Duration = Duration::from_secs(2);
-/// Read-only scan period (checkpoints / research tree / gate badges).
+/// Read-only scan + latest-checkpoint auto-refresh period.
 const SCAN_EVERY: Duration = Duration::from_secs(2);
+/// Minimum file size for a complete 6.205M-param BF16 `.thrv` checkpoint (~12.41 MB).
+const MIN_COMPLETE_CKPT_BYTES: u64 = 12_000_000;
+/// Wait until a freshly written `.thrv` is at least this old (or unchanged across 2 scans).
+const CKPT_STABLE_AGE: Duration = Duration::from_millis(1500);
 /// Largest batch the brain scratch is sized for (3v3).
 const BRAIN_MAX_CARS: usize = 6;
 /// Recurrent refinement passes per decision.
 const BRAIN_K_PASSES: usize = 2;
 
 // =========================================================================
-// GPU brain policy
+// GPU brain policy (supports zero-context-rebuild in-place weight reload)
 // =========================================================================
 
 struct GpuBrainPolicy {
@@ -54,6 +58,7 @@ struct GpuBrainPolicy {
     scratch: InferScratch,
     z: Vec<f32>,
     rng: SplitMix64,
+    info: LoadedCheckpointInfo,
 }
 
 impl GpuBrainPolicy {
@@ -62,12 +67,17 @@ impl GpuBrainPolicy {
         let kernels = KernelBank::new(&env).context("kernel bank")?;
         let mut brain = GpuBrain::new_random(&env, &kernels, 0x0123, PrecisionMode::Bf16TensorCore)
             .context("brain allocation")?;
-        let (params, _) = load_bf16_checkpoint(&env, &kernels, checkpoint)
+        let (params, meta) = load_bf16_checkpoint(&env, &kernels, checkpoint)
             .with_context(|| format!("loading {}", checkpoint.display()))?;
         brain.params = params;
         let mut merged = MergedLoopWeights::new(&env)?;
         merged.refresh_from_brain(&env, &kernels, &brain, BRAIN_K_PASSES)?;
         let scratch = InferScratch::new(&env, BRAIN_MAX_CARS)?;
+        let info = LoadedCheckpointInfo {
+            sha256: meta.weights_sha256,
+            stage: meta.stage,
+            total_events: meta.total_events,
+        };
         Ok(Self {
             env,
             kernels,
@@ -76,6 +86,7 @@ impl GpuBrainPolicy {
             scratch,
             z: Vec::new(),
             rng: SplitMix64::new(0x0000_0077),
+            info,
         })
     }
 }
@@ -123,6 +134,201 @@ impl BrainPolicy for GpuBrainPolicy {
     fn reset(&mut self) {
         self.z.iter_mut().for_each(|v| *v = 0.0);
     }
+
+    fn info(&self) -> Option<LoadedCheckpointInfo> {
+        Some(self.info.clone())
+    }
+
+    fn reload(&mut self, checkpoint: &Path) -> Result<LoadedCheckpointInfo> {
+        // Load into a fresh param struct first so any transient I/O/truncation error leaves
+        // `self.brain.params` and `self.merged` untouched.
+        let (params, meta) = load_bf16_checkpoint(&self.env, &self.kernels, checkpoint)
+            .with_context(|| format!("hot-reloading {}", checkpoint.display()))?;
+        let next_info = LoadedCheckpointInfo {
+            sha256: meta.weights_sha256,
+            stage: meta.stage,
+            total_events: meta.total_events,
+        };
+        if !next_info.sha256.is_empty() && next_info.sha256 == self.info.sha256 {
+            self.info = next_info.clone();
+            return Ok(next_info);
+        }
+        self.brain.params = params;
+        self.merged
+            .refresh_from_brain(&self.env, &self.kernels, &self.brain, BRAIN_K_PASSES)?;
+        self.z.iter_mut().for_each(|v| *v = 0.0);
+        self.info = next_info.clone();
+        Ok(next_info)
+    }
+}
+
+// =========================================================================
+// Live newest-checkpoint watcher (recursive, write-stability guarded)
+// =========================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckpointSig {
+    pub path: PathBuf,
+    pub mtime: SystemTime,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CheckpointCandidate {
+    pub path: PathBuf,
+    pub label: String,
+    pub sig: CheckpointSig,
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn checkpoint_label(root: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return rel.display().to_string();
+    }
+    let c_root = canonical_or_raw(root);
+    let c_path = canonical_or_raw(path);
+    c_path
+        .strip_prefix(&c_root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+fn checkpoint_sig(path: &Path) -> Option<CheckpointSig> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(CheckpointSig {
+        path: canonical_or_raw(path),
+        mtime: meta.modified().unwrap_or(UNIX_EPOCH),
+        bytes: meta.len(),
+    })
+}
+
+fn find_newest_complete_checkpoint(root: &Path, min_bytes: u64) -> Option<CheckpointCandidate> {
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        min_bytes: u64,
+        best: &mut Option<(SystemTime, u64, PathBuf)>,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            let name_s = fname.to_string_lossy();
+            if name_s.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                walk(&path, depth + 1, min_bytes, best);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("thrv") {
+                continue;
+            }
+            let bytes = meta.len();
+            if bytes < min_bytes {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            let replace = match best {
+                None => true,
+                Some((bm, bb, bp)) => (mtime, bytes, &path) > (*bm, *bb, bp),
+            };
+            if replace {
+                *best = Some((mtime, bytes, path));
+            }
+        }
+    }
+    let mut best = None;
+    walk(root, 0, min_bytes, &mut best);
+    let (mtime, bytes, path) = best?;
+    let label = checkpoint_label(root, &path);
+    let sig = CheckpointSig {
+        path: canonical_or_raw(&path),
+        mtime,
+        bytes,
+    };
+    Some(CheckpointCandidate { path, label, sig })
+}
+
+/// Polls `checkpoints/` recursively and emits a [`CheckpointCandidate`] whenever a strictly
+/// different or freshly overwritten complete `.thrv` file has stabilized on disk.
+pub(crate) struct LatestCheckpointWatcher {
+    min_bytes: u64,
+    stable_age: Duration,
+    loaded: Option<CheckpointSig>,
+    pending: Option<CheckpointSig>,
+    failed: Option<CheckpointSig>,
+}
+
+impl LatestCheckpointWatcher {
+    pub(crate) fn new(min_bytes: u64, stable_age: Duration) -> Self {
+        Self {
+            min_bytes,
+            stable_age,
+            loaded: None,
+            pending: None,
+            failed: None,
+        }
+    }
+
+    pub(crate) fn latest_now(&self, root: &Path) -> Option<CheckpointCandidate> {
+        find_newest_complete_checkpoint(root, self.min_bytes)
+    }
+
+    pub(crate) fn mark_loaded(&mut self, sig: CheckpointSig) {
+        self.loaded = Some(sig);
+        self.pending = None;
+        self.failed = None;
+    }
+
+    pub(crate) fn mark_failed(&mut self, sig: CheckpointSig) {
+        self.failed = Some(sig);
+        self.pending = None;
+    }
+
+    pub(crate) fn poll(&mut self, root: &Path, now: SystemTime) -> Option<CheckpointCandidate> {
+        let cand = find_newest_complete_checkpoint(root, self.min_bytes)?;
+        if self.loaded.as_ref() == Some(&cand.sig) || self.failed.as_ref() == Some(&cand.sig) {
+            self.pending = None;
+            return None;
+        }
+        let old_enough = now
+            .duration_since(cand.sig.mtime)
+            .map(|age| age >= self.stable_age)
+            .unwrap_or(false);
+        let seen_twice = self.pending.as_ref() == Some(&cand.sig);
+        if !old_enough && !seen_twice {
+            self.pending = Some(cand.sig);
+            return None;
+        }
+        self.pending = None;
+        Some(cand)
+    }
+}
+
+fn sync_selected_checkpoint(
+    job_options: &JobOptionsHandle,
+    runner: &JobRunner,
+    display_path: &str,
+) {
+    job_options
+        .lock()
+        .insert("checkpoint".into(), display_path.to_owned());
+    runner.apply_intent(&UiIntent::SelectCheckpoint(display_path.to_owned()));
 }
 
 // =========================================================================
@@ -222,7 +428,11 @@ impl TelemetryFile {
 // Entry point
 // =========================================================================
 
-pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Result<()> {
+pub fn run_ui_cmd(
+    checkpoint: Option<PathBuf>,
+    telemetry_path: PathBuf,
+    pin_checkpoint: bool,
+) -> Result<()> {
     let mut tel = TelemetryFile {
         path: telemetry_path.clone(),
         mtime: None,
@@ -236,17 +446,70 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
     let job_options: JobOptionsHandle = Arc::new(Mutex::new(BTreeMap::new()));
     let runner = JobRunner::new(telemetry_path, Arc::clone(&job_options));
 
-    let brain: Option<Box<dyn BrainPolicy>> = checkpoint.as_deref().and_then(|ckpt| {
+    let ckpt_root = checkpoints_dir();
+    let mut watcher = LatestCheckpointWatcher::new(MIN_COMPLETE_CKPT_BYTES, CKPT_STABLE_AGE);
+    let newest_on_disk = watcher.latest_now(&ckpt_root);
+    let mut auto_promoted_from_older = false;
+    let initial_ckpt: Option<PathBuf> = if pin_checkpoint {
+        checkpoint
+    } else {
+        match (checkpoint, newest_on_disk) {
+            (None, Some(c)) => Some(c.path),
+            (None, None) => None,
+            (Some(req), Some(c)) => {
+                let req_sig = checkpoint_sig(&req);
+                let use_newest = match req_sig {
+                    None => true,
+                    Some(rs) => {
+                        rs.path != c.sig.path && (c.sig.mtime, c.sig.bytes) >= (rs.mtime, rs.bytes)
+                    }
+                };
+                if use_newest {
+                    auto_promoted_from_older = true;
+                    Some(c.path)
+                } else {
+                    Some(req)
+                }
+            }
+            (Some(req), None) => Some(req),
+        }
+    };
+
+    let brain: Option<Box<dyn BrainPolicy>> = initial_ckpt.as_deref().and_then(|ckpt| {
         match GpuBrainPolicy::load(ckpt) {
             Ok(b) => Some(Box::new(b) as Box<dyn BrainPolicy>),
             Err(err) => {
-                eprintln!("thrive ui: brain unavailable ({err:#}); using scripted chase");
+                eprintln!("thrive ui: brain unavailable ({err:#}); waiting / scripted chase");
                 None
             }
         }
     });
-    let brain_error = checkpoint.is_some() && brain.is_none();
-    let mut sandbox = Sandbox::new(brain, checkpoint);
+    let brain_error = initial_ckpt.is_some() && brain.is_none();
+    let mut sandbox = Sandbox::new(brain, initial_ckpt.clone());
+    sandbox.auto_follow_latest = !pin_checkpoint;
+    if let Some(ref ckpt) = initial_ckpt
+        && sandbox.brain_available()
+    {
+        let label = checkpoint_label(&ckpt_root, ckpt);
+        sandbox.set_active_checkpoint_label(label.clone());
+        if let Some(sig) = checkpoint_sig(ckpt) {
+            watcher.mark_loaded(sig);
+        }
+        sync_selected_checkpoint(&job_options, &runner, &ckpt.display().to_string());
+        eprintln!(
+            "thrive ui: loaded {} ({}, {:.1}m ev, auto_follow={})",
+            label,
+            sandbox.active_checkpoint_stage,
+            sandbox.active_checkpoint_events as f64 / 1_000_000.0,
+            sandbox.auto_follow_latest,
+        );
+        if auto_promoted_from_older {
+            sandbox.log(
+                SimEventKind::Control,
+                format!("auto-selected newer checkpoint: {label}"),
+            );
+        }
+    }
     sandbox.attach_jobs(Arc::clone(&runner));
     sandbox.log(
         SimEventKind::Control,
@@ -255,11 +518,19 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
     sandbox.log(
         SimEventKind::Control,
         if sandbox.brain_available() {
-            "sandbox ready: brain policy loaded"
+            let mode = if sandbox.auto_follow_latest {
+                "auto-refreshing latest every 2s"
+            } else {
+                "pinned"
+            };
+            format!(
+                "sandbox ready: {} ({mode})",
+                sandbox.active_checkpoint_label
+            )
         } else if brain_error {
-            "sandbox ready: checkpoint failed to load, scripted chase"
+            "sandbox ready: checkpoint failed to load, auto-watching for latest".into()
         } else {
-            "sandbox ready: scripted chase (pass --checkpoint for the brain)"
+            "sandbox ready: waiting for first complete checkpoint (auto-refresh on)".into()
         },
     );
     if !has_trainer {
@@ -278,9 +549,21 @@ pub fn run_ui_cmd(checkpoint: Option<PathBuf>, telemetry_path: PathBuf) -> Resul
     let slot_bg = Arc::clone(&slot);
     let intents_bg = Arc::clone(&intents);
     let runner_bg = Arc::clone(&runner);
+    let opts_bg = Arc::clone(&job_options);
     std::thread::Builder::new()
         .name("thrive-ui-sandbox".into())
-        .spawn(move || host_loop(sandbox, tel, &slot_bg, &intents_bg, runner_bg))
+        .spawn(move || {
+            host_loop(
+                sandbox,
+                tel,
+                &slot_bg,
+                &intents_bg,
+                runner_bg,
+                opts_bg,
+                ckpt_root,
+                watcher,
+            )
+        })
         .context("failed to spawn sandbox thread")?;
 
     let result = run_desktop_ui_with_job_options(slot, intents, job_options);
@@ -311,12 +594,16 @@ impl HostScans {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn host_loop(
     mut sandbox: Sandbox,
     mut tel: TelemetryFile,
     slot: &BoundedLatestSlot<UiSnapshot>,
     intents: &UiIntentQueue,
     runner: Arc<JobRunner>,
+    job_options: JobOptionsHandle,
+    ckpt_root: PathBuf,
+    mut watcher: LatestCheckpointWatcher,
 ) {
     let gpu = spawn_gpu_monitor();
     let mut last = Instant::now();
@@ -341,6 +628,31 @@ fn host_loop(
             sandbox.apply_intent(intent);
             dirty = true;
         }
+        if let Some(chosen) = sandbox.take_pending_checkpoint_load() {
+            let label = checkpoint_label(&ckpt_root, &chosen);
+            let newest = watcher.latest_now(&ckpt_root);
+            let is_newest = newest
+                .as_ref()
+                .is_some_and(|c| canonical_or_raw(&chosen) == c.sig.path);
+            match sandbox.hot_reload_checkpoint(&chosen, label, "loaded", true, |p| {
+                GpuBrainPolicy::load(p).map(|b| Box::new(b) as Box<dyn BrainPolicy>)
+            }) {
+                Ok(_) => {
+                    sandbox.auto_follow_latest = is_newest;
+                    if let Some(sig) = checkpoint_sig(&chosen) {
+                        watcher.mark_loaded(sig);
+                    }
+                    sync_selected_checkpoint(&job_options, &runner, &chosen.display().to_string());
+                }
+                Err(err) => {
+                    sandbox.log(
+                        SimEventKind::Guard,
+                        format!("checkpoint reload failed ({err:#}): kept previous weights"),
+                    );
+                }
+            }
+            dirty = true;
+        }
         for (kind, text) in runner.drain_lines() {
             sandbox.log(kind, text);
             dirty = true;
@@ -352,6 +664,41 @@ fn host_loop(
             dirty = true;
         }
         if scans.tick() {
+            if sandbox.auto_follow_latest
+                && let Some(cand) = watcher.poll(&ckpt_root, SystemTime::now())
+            {
+                let path_str = cand.path.display().to_string();
+                match sandbox.hot_reload_checkpoint(
+                    &cand.path,
+                    cand.label.clone(),
+                    "auto-loaded latest",
+                    false,
+                    |p| GpuBrainPolicy::load(p).map(|b| Box::new(b) as Box<dyn BrainPolicy>),
+                ) {
+                    Ok(info) => {
+                        eprintln!(
+                            "thrive ui: auto-reloaded {} ({}, {:.1}m ev, sha {})",
+                            cand.label,
+                            info.stage.to_lowercase(),
+                            info.total_events as f64 / 1_000_000.0,
+                            &info.sha256[..info.sha256.len().min(8)],
+                        );
+                        watcher.mark_loaded(cand.sig);
+                        sync_selected_checkpoint(&job_options, &runner, &path_str);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "thrive ui: auto-reload {} failed ({err:#}); keeping previous weights",
+                            cand.label
+                        );
+                        sandbox.log(
+                            SimEventKind::Guard,
+                            format!("auto-reload deferred ({}): kept previous weights", cand.label),
+                        );
+                        watcher.mark_failed(cand.sig);
+                    }
+                }
+            }
             dirty = true;
         }
         busy_ms = busy_ms * 0.9 + tick_start.elapsed().as_secs_f32() * 1000.0 * 0.1;
@@ -413,7 +760,9 @@ fn host_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_nvidia_smi;
+    use super::{LatestCheckpointWatcher, parse_nvidia_smi};
+    use std::fs;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn parses_nvidia_smi_csv() {
@@ -424,5 +773,49 @@ mod tests {
         assert!((g.watts - 61.52).abs() < 1e-3);
         assert_eq!(g.temp_c, 44);
         assert!(parse_nvidia_smi("garbage").is_none());
+    }
+
+    #[test]
+    fn latest_checkpoint_watcher_tracks_nested_and_guards_partial_writes() {
+        let root = std::env::temp_dir().join(format!("thrive-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let run_dir = root.join("runs/s3_test");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let mut w = LatestCheckpointWatcher::new(16, Duration::from_secs(60));
+        // Ignore tiny partial file and non-.thrv temp files.
+        fs::write(run_dir.join("partial.thrv"), vec![1u8; 8]).unwrap();
+        fs::write(run_dir.join("writing.thrv.tmp"), vec![2u8; 64]).unwrap();
+        fs::write(run_dir.join(".hidden.thrv"), vec![3u8; 64]).unwrap();
+        assert!(w.poll(&root, SystemTime::now()).is_none());
+
+        // Fresh complete file requires two identical polls when newer than `stable_age`.
+        let ck1 = run_dir.join("rolling_s3_i0040.thrv");
+        fs::write(&ck1, vec![7u8; 32]).unwrap();
+        let now = SystemTime::now();
+        assert!(w.poll(&root, now).is_none(), "first fresh sighting waits for stability");
+        let c1 = w.poll(&root, now).expect("second unchanged sighting emits candidate");
+        assert_eq!(c1.label, "runs/s3_test/rolling_s3_i0040.thrv");
+        w.mark_loaded(c1.sig);
+        assert!(w.poll(&root, now + Duration::from_secs(120)).is_none(), "steady state does not reload");
+
+        // In-place overwrite with larger size triggers refresh immediately once aged past `stable_age`.
+        fs::write(&ck1, vec![9u8; 40]).unwrap();
+        let c1_upd = w
+            .poll(&root, SystemTime::now() + Duration::from_secs(120))
+            .expect("in-place overwrite refreshes");
+        assert_eq!(c1_upd.sig.bytes, 40);
+        w.mark_loaded(c1_upd.sig);
+
+        // Failed candidate does not loop-spam until a newer/changed file arrives.
+        let ck2 = run_dir.join("rolling_s3_i0080.thrv");
+        fs::write(&ck2, vec![5u8; 48]).unwrap();
+        let future = SystemTime::now() + Duration::from_secs(120);
+        let c2 = w.poll(&root, future).expect("newer file detected");
+        assert_eq!(c2.label, "runs/s3_test/rolling_s3_i0080.thrv");
+        w.mark_failed(c2.sig);
+        assert!(w.poll(&root, future).is_none(), "failed sig suppressed");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
