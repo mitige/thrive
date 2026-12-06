@@ -421,17 +421,15 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 float v_ball_goal = sign * 0.5f * (dot_og - dot_bg) / 2500.0f;
                 canon_r += 0.030f * clampf(v_ball_goal, -1.5f, 1.5f);
 
-                // 2. First-man closing speed & productive boost tempo (strictly is_first_man so 2nd man
-                //    never double-commits; fades to 0 in S4/S5 & T4!).
+                // 2. Gentle first-man closing speed (0.003, down from 0.012 + 0.015 blind boost-dump
+                //    bonus which paid +0.675 for emptying 100 boost straight at the ball and starved
+                //    thrive to bavg=8-11 vs SSL bosses' 24-42!). Strictly fades to 0 in S4/S5 & T4.
                 float v_to_b_now = 0.0f;
                 if (ball_d > 1.0f) {
                     v_to_b_now = ((cbx - cpx)*cvx + (cby - cpy)*cvy + (cbz - cpz)*cvz) / (ball_d * 2300.0f);
                 }
                 if (is_first_man && ball_d > 220.0f) {
-                    canon_r += 0.012f * clampf(v_to_b_now, -0.4f, 1.0f);
-                    if ((cfl & (1u << 10)) != 0u && v_to_b_now > 0.45f && cspd < 2250.0f) {
-                        canon_r += 0.015f;
-                    }
+                    canon_r += 0.003f * clampf(v_to_b_now, -0.4f, 1.0f);
                 }
 
                 // 3. Rising-edge movement flip / speedflip & clean wavedash recovery credit (breaks 1.7%
@@ -464,7 +462,7 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     } else if (lat_v < 450.0f && cspd > 350.0f) {
                         // Gentle drag guard against lazy wide-arc handbrake sliding (leaves sharp
                         // powerslide cuts lat_v >= 450, slow pivots, and wavedashes penalty-free!).
-                        canon_r -= 0.005f;
+                        canon_r -= 0.006f;
                     }
                 }
 
@@ -473,15 +471,17 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     canon_r -= 0.005f;
                 }
 
-                // 6. Pickup-ONLY bounded concave boost-pad credit (0.30 = 3.0% of +-10 goal for a
-                //    full 0->100 big pad; zero burn penalty, 0.0 in S4/S5 & T4). Calibrated against
-                //    verified opponent baselines (thrive bavg=14-15/bst=11% vs pluto 26/25%,
-                //    wolvot 25/39%, glaze-2s-147b 39/35%).
-                float pre_boost = prev_car_pvb[cidx * 7 + 6];
-                float d_bpot = sqrtf(clampf(cboost / 100.0f, 0.0f, 1.0f))
-                             - sqrtf(clampf(pre_boost / 100.0f, 0.0f, 1.0f));
-                if (d_bpot > 0.0f) {
-                    canon_r += 0.30f * d_bpot;
+                // 6. RLGym-standard concave pad-pickup-ONLY credit keyed strictly on real pad pickups
+                //    (`!prev_demo && boost_gain > 0.5f`, zero demo-respawn credit, zero burn penalty,
+                //    zero reward at full 100 boost; 0.85 = 8.5% of +-10 goal for 0->100 orb, +0.29 for
+                //    0->12 small pad). Strictly 0.0 in S4/S5 & ALL T4 trap audits!
+                if (!prev_demo && boost_gain > 0.5f) {
+                    float post_b = clampf(cboost, 0.0f, 100.0f);
+                    float pre_pad = clampf(post_b - boost_gain, 0.0f, 100.0f);
+                    float d_bpot = sqrtf(post_b / 100.0f) - sqrtf(pre_pad / 100.0f);
+                    if (d_bpot > 0.0f) {
+                        canon_r += 0.85f * d_bpot;
+                    }
                 }
             }
         }

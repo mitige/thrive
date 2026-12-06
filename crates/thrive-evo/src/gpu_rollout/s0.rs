@@ -324,7 +324,7 @@ fn train_and_audit_mirror_g1(
     // Scale `weight_decay` alongside `lr` because `NeuralSelfMirror::observe_and_update` applies
     // `1 - weight_decay` per sample directly (unscaled wd inflates effective regularization by
     // 1 / lr_mult at the end of cosine decay and shrinks the linear softmax weights toward zero).
-    const MIRROR_PASSES: usize = 36;
+    const MIRROR_PASSES: usize = 44;
     for pass in 0..MIRROR_PASSES {
         let t = pass as f32 / (MIRROR_PASSES.saturating_sub(1).max(1)) as f32;
         let cos_m = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());

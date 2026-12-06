@@ -1,0 +1,20 @@
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs supersonic-tactical :  98.4% (63W-0D-1L, goals 310:15, 95%CI [91.7%,99.7%]) | jmp=2.9% bst=12.3%(bavg=11,avl=27%,opp=16/17%) hb=18.5% |str|=0.32 |pit|=0.16 car_cam=4.8% tog=2.5/m | 13.6s
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs nyxcontinuos-test   : 100.0% (64W-0D-0L, goals 343:58, 95%CI [94.3%,100.0%]) | jmp=3.1% bst=14.0%(bavg=11,avl=33%,opp=37/10%) hb=16.5% |str|=0.29 |pit|=0.17 car_cam=3.9% tog=1.4/m | 15.6s
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs pluto-v1-1s         :   9.4% (6W-0D-58L, goals 62:187, 95%CI [4.4%,19.0%]) | jmp=2.9% bst=10.5%(bavg=11,avl=23%,opp=26/26%) hb=23.2% |str|=0.32 |pit|=0.18 car_cam=7.6% tog=2.9/m | 18.7s
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs wolvot-31           :   1.6% (1W-0D-63L, goals 40:211, 95%CI [0.3%,8.3%]) | jmp=3.0% bst=11.0%(bavg=11,avl=25%,opp=24/39%) hb=23.6% |str|=0.33 |pit|=0.18 car_cam=10.8% tog=4.2/m | 15.5s
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs kairo-pp            :   0.0% (0W-0D-64L, goals 20:309, 95%CI [0.0%,5.7%]) | jmp=2.8% bst=11.2%(bavg=11,avl=24%,opp=33/54%) hb=26.9% |str|=0.36 |pit|=0.17 car_cam=8.7% tog=4.5/m | 14.6s
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs nyx-399             :   0.0% (0W-0D-64L, goals 14:289, 95%CI [0.0%,5.7%]) | jmp=2.9% bst=11.2%(bavg=11,avl=24%,opp=42/50%) hb=26.8% |str|=0.35 |pit|=0.17 car_cam=8.2% tog=4.4/m | 14.4s
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs glaze-2s-147b       :   0.0% (0W-0D-64L, goals 29:315, 95%CI [0.0%,5.7%]) | jmp=3.1% bst=11.3%(bavg=11,avl=23%,opp=40/36%) hb=26.9% |str|=0.35 |pit|=0.17 car_cam=5.8% tog=3.3/m | 15.4s
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs mechanoid-latest    :   0.0% (0W-0D-64L, goals 10:327, 95%CI [0.0%,5.7%]) | jmp=3.0% bst=11.7%(bavg=13,avl=23%,opp=25/37%) hb=26.9% |str|=0.36 |pit|=0.17 car_cam=8.9% tog=4.8/m | 14.4s
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs requiem-v6-kx       :   0.0% (0W-0D-64L, goals 24:354, 95%CI [0.0%,5.7%]) | jmp=3.0% bst=12.4%(bavg=12,avl=25%,opp=33/29%) hb=26.6% |str|=0.34 |pit|=0.18 car_cam=8.1% tog=4.1/m | 15.6s
+=== eval-vs checkpoints/runs/s3_scale_v4/stage_final.thrv (stage=S3, sha=7fcf7807c0c240be.., ev=201713600) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs requv7-apex         :   0.0% (0W-0D-64L, goals 22:395, 95%CI [0.0%,5.7%]) | jmp=3.4% bst=13.0%(bavg=12,avl=26%,opp=37/28%) hb=26.6% |str|=0.33 |pit|=0.19 car_cam=6.2% tog=3.3/m | 15.6s
