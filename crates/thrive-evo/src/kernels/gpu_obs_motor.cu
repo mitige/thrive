@@ -769,7 +769,9 @@ __device__ __forceinline__ void write_fourier_age(float age, float* out8) {
 
 __device__ __forceinline__ bool car_is_roof_stuck(V3 pos, V3 vel, M3 rot, unsigned int fl) {
     if ((fl & CF_ON_GROUND) || (fl & CF_IS_FLIPPING)) return false;
-    if (rot.c2.z >= 0.08f || fabsf(vel.z) >= 45.0f) return false;
+    if (rot.c2.z >= -0.5f || fabsf(vel.z) >= 45.0f) return false;
+    float roll_now = atan2f(rot.c1.z, rot.c2.z);
+    if (fabsf(roll_now) <= 2.8f) return false;
     float eff_z = fabsf(rot.c0.z) * OCT_HX + fabsf(rot.c1.z) * OCT_HY + fabsf(rot.c2.z) * OCT_HZ;
     V3 obb_c = vadd(pos, m3_mul_v(rot, v3(OCT_OFF_X, OCT_OFF_Y, OCT_OFF_Z)));
     return obb_c.z <= eff_z + 4.5f;

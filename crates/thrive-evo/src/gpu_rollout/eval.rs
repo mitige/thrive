@@ -49,6 +49,12 @@ pub struct GpuKinematicSummary {
     /// Exact executed boost button rate conditioned on holding `boost > 1.0` (`[0, 1]`).
     #[serde(default)]
     pub boost_when_avail_rate: f32,
+    /// Exact all-active-orange-opponent mean remaining boost (`[0, 100]`).
+    #[serde(default)]
+    pub opp_mean_boost: f32,
+    /// Exact all-active-orange-opponent executed boost button rate (`[0, 1]`).
+    #[serde(default)]
+    pub opp_boost_rate: f32,
     /// Subsampled per-step raw controls `[throttle, steer, pitch, yaw, roll, jump, boost, hb]`
     /// sampled uniformly across all active Blue cars & arenas over the match.
     pub control_trace: Vec<[f32; 8]>,
@@ -97,6 +103,7 @@ fn mirror_vm_antithetic_pairs(vm: &mut GpuVisionMotorBatch, m_pert: usize) -> Re
 
 struct KinAccum {
     blue_cars: Vec<i32>,
+    orange_cars: Vec<i32>,
     n_games: usize,
     ctrl_len: usize,
     scal_len: usize,
@@ -113,6 +120,9 @@ struct KinAccum {
     boost_sum: f64,
     boost_avail_cnt: u64,
     boost_pressed_avail_cnt: u64,
+    opp_boost_sum: f64,
+    opp_bst_cnt: u64,
+    opp_seen: u64,
     jmp_cnt: u64,
     bst_cnt: u64,
     hb_cnt: u64,
@@ -121,7 +131,13 @@ struct KinAccum {
 }
 
 impl KinAccum {
-    fn new(blue_cars: Vec<i32>, n_games: usize, reg_steps: usize, dt_pair: f32) -> Self {
+    fn new(
+        blue_cars: Vec<i32>,
+        orange_cars: Vec<i32>,
+        n_games: usize,
+        reg_steps: usize,
+        dt_pair: f32,
+    ) -> Self {
         let n_blue = blue_cars.len().max(1);
         let est_total = (reg_steps / 2).max(1).saturating_mul(n_blue);
         let mut stride = (est_total / 4000).max(1);
@@ -133,6 +149,7 @@ impl KinAccum {
         Self {
             prev_ctrl: vec![None; blue_cars.len()],
             blue_cars,
+            orange_cars,
             n_games,
             ctrl_len: n_games * MAX_CARS_PER_ARENA * 8,
             scal_len: n_games * MAX_CARS_PER_ARENA * 16,
@@ -148,6 +165,9 @@ impl KinAccum {
             boost_sum: 0.0,
             boost_avail_cnt: 0,
             boost_pressed_avail_cnt: 0,
+            opp_boost_sum: 0.0,
+            opp_bst_cnt: 0,
+            opp_seen: 0,
             jmp_cnt: 0,
             bst_cnt: 0,
             hb_cnt: 0,
@@ -207,6 +227,18 @@ impl KinAccum {
                     self.trace.push(arr);
                 }
                 self.seen += 1;
+            }
+            for &cidx_i in &self.orange_cars {
+                let cidx = cidx_i as usize;
+                let a = cidx / MAX_CARS_PER_ARENA;
+                if done_h[d_base + a] != 0 {
+                    continue;
+                }
+                self.opp_boost_sum += scal_h[s_base + cidx * 16].clamp(0.0, 100.0) as f64;
+                if ctrl_h[c_base + cidx * 8 + 6] > 0.5 {
+                    self.opp_bst_cnt += 1;
+                }
+                self.opp_seen += 1;
             }
         }
     }
@@ -356,7 +388,13 @@ pub fn gpu_eval_brain_vs_opponent(
             env.alloc_f32(stage_cap * scal_len)?,
             env.alloc_u32(stage_cap * n_games)?,
             0usize,
-            KinAccum::new(blue_cars_h.clone(), n_games, reg_steps, 2.0 * dt_ev),
+            KinAccum::new(
+                blue_cars_h.clone(),
+                orange_cars_h.clone(),
+                n_games,
+                reg_steps,
+                2.0 * dt_ev,
+            ),
         ))
     } else {
         None
@@ -579,6 +617,8 @@ pub fn gpu_eval_brain_vs_opponent(
             mean_abs_pitch: (acc.abs_pitch_sum / kn) as f32,
             mean_boost: (acc.boost_sum / kn) as f32,
             boost_when_avail_rate: (acc.boost_pressed_avail_cnt as f64 / acc.boost_avail_cnt.max(1) as f64) as f32,
+            opp_mean_boost: (acc.opp_boost_sum / acc.opp_seen.max(1) as f64) as f32,
+            opp_boost_rate: (acc.opp_bst_cnt as f64 / acc.opp_seen.max(1) as f64) as f32,
             control_trace: acc.trace,
         }
     } else {

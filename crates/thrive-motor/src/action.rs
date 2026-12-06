@@ -84,26 +84,33 @@ pub struct ActionMask {
     pub allow_handbrake: bool,
 }
 
-/// Detect whether the car is turtled on its roof or side on the floor (auto-flip eligible),
-/// matching `thrive-sim/src/car.rs` lines 518-530.
+/// Detect whether the car is turtled upside down on the floor (auto-flip eligible),
+/// matching `thrive-sim/src/car.rs` (`up.z < -0.5` and `|roll| > CAR_AUTOFLIP_ROLL_THRESH`).
 pub fn is_roof_stuck(car: &CarState) -> bool {
+    if car.on_ground || car.is_flipping || car.up().z >= -0.5 || car.vel.z.abs() >= 45.0 {
+        return false;
+    }
+    let roll_now = car.left().z.atan2(car.up().z);
+    if roll_now.abs() <= thrive_sim::CAR_AUTOFLIP_ROLL_THRESH {
+        return false;
+    }
     let obb = car.obb();
     let eff_z = obb.rot.col(0).z.abs() * obb.half_extents.x
         + obb.rot.col(1).z.abs() * obb.half_extents.y
         + obb.rot.col(2).z.abs() * obb.half_extents.z;
-    !car.on_ground
-        && !car.is_flipping
-        && car.up().z < 0.08
-        && obb.center.z <= eff_z + 4.5
-        && car.vel.z.abs() < 45.0
+    obb.center.z <= eff_z + 4.5
 }
 
 impl ActionMask {
     /// Compute exact legal action mask for `car`:
-    /// - `jump` is masked out when airborne, `!car.can_flip`, and not roof-stuck.
+    /// - `jump` is masked out when airborne, `!can_flip`, not holding jump, no flip reset, and not roof-stuck.
     /// - `boost` is masked out when `car.boost <= 0.05`.
     pub fn from_car(car: &CarState) -> Self {
-        let allow_jump = car.on_ground || car.can_flip || is_roof_stuck(car);
+        let allow_jump = car.on_ground
+            || car.can_flip
+            || car.is_holding_jump
+            || car.has_flip_reset
+            || is_roof_stuck(car);
         let allow_boost = car.boost > 0.05;
         Self {
             allow_jump,

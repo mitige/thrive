@@ -807,7 +807,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             clip_eps: 0.2,
             ent_coef: args.ent_coef * mind_ent_m,
             caps_t_coef: args.caps_t_coef * mind_caps_m,
-            wm_coef: 7.50,
+            wm_coef: 10.0,
             critic_coef: 0.50,
             bc_prior_coef: bc_now,
             ks_teacher_coef: ks_now,
@@ -1503,7 +1503,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                     let leader_w = pbt_minds[leader].weights_bf16.clone();
                     let child_g = pbt_minds[leader].genome.mutated(&priors, stage, &mut rng);
                     let jitter = |r: &mut SplitMix64, v: f32, lo: f32, hi: f32| -> f32 {
-                        let fac = if (r.next_u64() & 1) == 0 { 0.85 } else { 1.18 };
+                        let fac = if (r.next_u64() & 1) == 0 { 0.92 } else { 1.08 };
                         (v * fac).clamp(lo, hi)
                     };
                     let l_lr = pbt_minds[leader].lr_mult;
@@ -1511,9 +1511,9 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                     let l_caps = pbt_minds[leader].caps_mult;
                     pbt_minds[next_mind].weights_bf16 = leader_w;
                     pbt_minds[next_mind].genome = child_g;
-                    pbt_minds[next_mind].lr_mult = jitter(&mut rng, l_lr, 0.55, 1.55);
-                    pbt_minds[next_mind].ent_mult = jitter(&mut rng, l_ent, 0.45, 1.75);
-                    pbt_minds[next_mind].caps_mult = jitter(&mut rng, l_caps, 0.50, 1.60);
+                    pbt_minds[next_mind].lr_mult = jitter(&mut rng, l_lr, 0.72, 1.22);
+                    pbt_minds[next_mind].ent_mult = jitter(&mut rng, l_ent, 0.65, 1.25);
+                    pbt_minds[next_mind].caps_mult = jitter(&mut rng, l_caps, 0.75, 1.30);
                 }
                 active_mind = next_mind;
                 if weight_jumped {

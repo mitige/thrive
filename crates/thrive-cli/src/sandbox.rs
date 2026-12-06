@@ -12,6 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thrive_math::{SplitMix64, Vec3};
+use thrive_motor::{HybridActionIntent, MotorController, TimingMode};
 use thrive_sim::{CarControls, EventSimWorld, MatchPhase, SimOutcomeEvent, Team};
 use thrive_ui::{
     BallLaunch, CarTelemetry, ControlPolicy, GRAVITY_RANGE, MotorProfileMode, PlantedTrap,
@@ -27,10 +28,10 @@ pub const EVENT_RING_CAP: usize = 200;
 pub const MAX_STEPS_PER_TICK: usize = 30;
 /// Kickoff spawn variants exposed as "arenas" (`Arena::kickoff_spawn` uses `slot % 5`).
 pub const KICKOFF_VARIANTS: u16 = 5;
-/// Brain decisions every N physics steps (30 Hz at 120 Hz physics).
-pub const BRAIN_DECISION_STRIDE: u64 = 4;
-/// Elite motor profile: first-order low-pass time constant on analog axes.
-pub const ELITE_TAU_S: f64 = 0.1;
+/// Brain decisions every N physics steps (15 Hz at 120 Hz physics, matching GPU training & `thrive play`).
+pub const BRAIN_DECISION_STRIDE: u64 = 8;
+/// Cognitive decision interval in seconds (`8 / 120 = 66.67 ms`, 15 Hz).
+pub const BRAIN_DECISION_DT: f64 = BRAIN_DECISION_STRIDE as f64 * SIM_DT;
 /// Ball impacts below this speed are not logged (rolling contact noise).
 const BOUNCE_LOG_MIN_SPEED: f32 = 300.0;
 /// Consecutive contact frames of one car within this window count as one touch.
@@ -48,6 +49,21 @@ pub struct LoadedCheckpointInfo {
 pub trait BrainPolicy: Send {
     /// Fills `out[i]` for `world.cars[i]`.
     fn decide(&mut self, world: &EventSimWorld, out: &mut [CarControls]) -> anyhow::Result<()>;
+    /// Fills full [`HybridActionIntent`]s using live motor spline history and the active sensorimotor profile.
+    fn decide_with_context(
+        &mut self,
+        world: &EventSimWorld,
+        _motor_profile: MotorProfileMode,
+        _motor_splines: &[[f32; 11]],
+        out: &mut [HybridActionIntent],
+    ) -> anyhow::Result<()> {
+        let mut ctrls = vec![CarControls::default(); out.len()];
+        self.decide(world, &mut ctrls)?;
+        for (dst, c) in out.iter_mut().zip(ctrls) {
+            *dst = controls_to_intent(c);
+        }
+        Ok(())
+    }
     /// Forgets recurrent state (world rebuilt or kickoff).
     fn reset(&mut self);
     /// Metadata for the currently loaded checkpoint (if known).
@@ -88,6 +104,8 @@ pub struct Sandbox {
     accumulator: f64,
     tick: u64,
     raw: Vec<CarControls>,
+    intents: Vec<HybridActionIntent>,
+    motors: Vec<MotorController>,
     applied: Vec<CarControls>,
     events: VecDeque<SimEventEntry>,
     next_seq: u64,
@@ -147,6 +165,8 @@ impl Sandbox {
             accumulator: 0.0,
             tick: 0,
             raw: vec![CarControls::default(); n],
+            intents: vec![HybridActionIntent::default(); n],
+            motors: build_motors(n, MotorProfileMode::Elite),
             applied: vec![CarControls::default(); n],
             events: VecDeque::with_capacity(EVENT_RING_CAP),
             next_seq: 0,
@@ -282,7 +302,13 @@ impl Sandbox {
 
     fn kickoff(&mut self) {
         self.world.setup_kickoff(self.kickoff_shift());
+        self.tick = 0;
+        let n = self.world.cars.len();
         self.raw.iter_mut().for_each(|c| *c = CarControls::default());
+        self.intents
+            .iter_mut()
+            .for_each(|i| *i = HybridActionIntent::default());
+        self.motors = build_motors(n, self.motor_profile);
         self.applied.iter_mut().for_each(|c| *c = CarControls::default());
         if let Some(b) = self.brain.as_mut() {
             b.reset();
@@ -307,6 +333,8 @@ impl Sandbox {
         self.world.unlimited_boost = unlimited;
         let n = self.world.cars.len();
         self.raw = vec![CarControls::default(); n];
+        self.intents = vec![HybridActionIntent::default(); n];
+        self.motors = build_motors(n, self.motor_profile);
         self.applied = vec![CarControls::default(); n];
         self.reset_match();
     }
@@ -387,7 +415,10 @@ impl Sandbox {
                 self.log(SimEventKind::Control, format!("kickoff variant {n}/{KICKOFF_VARIANTS}"));
             }
             UiIntent::SetMotorProfile(m) => {
-                self.motor_profile = m;
+                if self.motor_profile != m {
+                    self.motor_profile = m;
+                    self.motors = build_motors(self.world.cars.len(), m);
+                }
                 self.log(SimEventKind::Control, format!("motor profile {}", m.label()));
             }
             UiIntent::SelectMind(i) => self.selected_mind = i,
@@ -600,46 +631,70 @@ impl Sandbox {
     pub fn step_once(&mut self) {
         let n = self.world.cars.len();
         self.raw.resize(n, CarControls::default());
+        self.intents.resize(n, HybridActionIntent::default());
         self.applied.resize(n, CarControls::default());
+        if self.motors.len() != n {
+            self.motors = build_motors(n, self.motor_profile);
+        }
 
+        let now = self.world.time;
         match self.policy {
-            ControlPolicy::Idle => self.raw.iter_mut().for_each(|c| *c = CarControls::default()),
+            ControlPolicy::Idle => {
+                for i in 0..n {
+                    self.raw[i] = CarControls::default();
+                    self.intents[i] = HybridActionIntent::default();
+                    self.motors[i].set_intent(now, self.intents[i], TimingMode::Anticipated);
+                }
+            }
             ControlPolicy::Chase => {
                 for i in 0..n {
-                    self.raw[i] = chase_controls(&self.world, i);
+                    let c = chase_controls(&self.world, i);
+                    self.raw[i] = c;
+                    self.intents[i] = controls_to_intent(c);
+                    self.motors[i].set_intent(now, self.intents[i], TimingMode::Anticipated);
                 }
             }
             ControlPolicy::Brain => {
                 if self.tick.is_multiple_of(BRAIN_DECISION_STRIDE)
-                    && let Some(brain) = self.brain.as_mut()
-                    && let Err(err) = brain.decide(&self.world, &mut self.raw)
+                    && self.brain.is_some()
                 {
-                    self.brain = None;
-                    self.policy = ControlPolicy::Chase;
-                    self.log(
-                        SimEventKind::Control,
-                        format!("brain inference failed ({err:#}): switched to chase"),
+                    let splines: Vec<[f32; 11]> = self
+                        .motors
+                        .iter()
+                        .map(MotorController::prev_motor_spline_features)
+                        .collect();
+                    let res = self.brain.as_mut().unwrap().decide_with_context(
+                        &self.world,
+                        self.motor_profile,
+                        &splines,
+                        &mut self.intents,
                     );
+                    match res {
+                        Ok(()) => {
+                            for i in 0..n {
+                                self.raw[i] = self.intents[i].to_car_controls();
+                                self.motors[i].set_intent(
+                                    now,
+                                    self.intents[i],
+                                    TimingMode::Anticipated,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.brain = None;
+                            self.policy = ControlPolicy::Chase;
+                            self.log(
+                                SimEventKind::Control,
+                                format!("brain inference failed ({err:#}): switched to chase"),
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        match self.motor_profile {
-            MotorProfileMode::Machine => self.applied.copy_from_slice(&self.raw),
-            MotorProfileMode::Elite => {
-                let a = (1.0 - (-SIM_DT / ELITE_TAU_S).exp()) as f32;
-                for (out, raw) in self.applied.iter_mut().zip(&self.raw) {
-                    let lerp = |o: f32, r: f32| o + (r - o) * a;
-                    out.throttle = lerp(out.throttle, raw.throttle);
-                    out.steer = lerp(out.steer, raw.steer);
-                    out.pitch = lerp(out.pitch, raw.pitch);
-                    out.yaw = lerp(out.yaw, raw.yaw);
-                    out.roll = lerp(out.roll, raw.roll);
-                    out.jump = raw.jump;
-                    out.boost = raw.boost;
-                    out.handbrake = raw.handbrake;
-                }
-            }
+        for i in 0..n {
+            self.applied[i] = self.motors[i].sample_controls(now, SIM_DT, &self.world.cars[i]);
         }
 
         self.world.step_fixed_parity_120hz(&self.applied);
@@ -790,6 +845,33 @@ impl Sandbox {
             intents_applied: self.intents_applied,
         };
     }
+}
+
+fn controls_to_intent(c: CarControls) -> HybridActionIntent {
+    HybridActionIntent {
+        throttle: c.throttle,
+        steer: c.steer,
+        pitch: c.pitch,
+        yaw: c.yaw,
+        roll: c.roll,
+        jump: c.jump,
+        boost: c.boost,
+        handbrake: c.handbrake,
+        ..HybridActionIntent::default()
+    }
+}
+
+fn build_motors(n: usize, mode: MotorProfileMode) -> Vec<MotorController> {
+    (0..n)
+        .map(|i| match mode {
+            MotorProfileMode::Machine => MotorController::machine(),
+            MotorProfileMode::Elite => {
+                let mut m = MotorController::elite(0xE117_A070_u64 ^ ((i as u64 + 1) * 0x9E37_79B9));
+                m.set_session_minutes(4.0);
+                m
+            }
+        })
+        .collect()
 }
 
 pub const fn cars_per_team(f: TeamFormat) -> usize {
@@ -1051,5 +1133,49 @@ mod tests {
         assert!(snap.sandbox.auto_follow_latest);
         assert!(snap.system.checkpoint_verified);
         assert_eq!(snap.system.checkpoint_sha256, "sha_1_i0400.thrv");
+    }
+
+    #[test]
+    fn elite_sandbox_runs_at_15hz_and_hits_dodge_deadzone_within_one_step() {
+        struct DodgeBrain {
+            calls: usize,
+        }
+        impl BrainPolicy for DodgeBrain {
+            fn decide(&mut self, _: &EventSimWorld, _: &mut [CarControls]) -> anyhow::Result<()> {
+                unreachable!("decide_with_context should be invoked")
+            }
+            fn decide_with_context(
+                &mut self,
+                _: &EventSimWorld,
+                _: MotorProfileMode,
+                splines: &[[f32; 11]],
+                out: &mut [HybridActionIntent],
+            ) -> anyhow::Result<()> {
+                assert_eq!(splines.len(), out.len());
+                self.calls += 1;
+                let intent = match self.calls {
+                    1 => HybridActionIntent { jump: true, ..Default::default() },
+                    2 => HybridActionIntent { jump: false, pitch: 1.0, ..Default::default() },
+                    _ => HybridActionIntent { jump: true, pitch: 1.0, ..Default::default() },
+                };
+                out[0] = intent;
+                Ok(())
+            }
+            fn reset(&mut self) {}
+        }
+
+        assert_eq!(BRAIN_DECISION_STRIDE, 8, "sandbox must match 15 Hz training cadence");
+        let mut sb = Sandbox::new(Some(Box::new(DodgeBrain { calls: 0 })), None);
+        assert_eq!(sb.motor_profile, MotorProfileMode::Elite);
+        // Run 32 physics ticks (4 decisions at 15 Hz = 267 ms): car must jump and execute a real dodge.
+        for _ in 0..32 {
+            sb.step_once();
+        }
+        assert!(
+            sb.world.cars[0].has_flipped,
+            "elite sandbox failed to execute forward dodge (has_double_jumped={}, pitch={:.3})",
+            sb.world.cars[0].has_double_jumped,
+            sb.applied[0].pitch
+        );
     }
 }

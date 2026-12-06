@@ -505,29 +505,8 @@ pub fn decode_actor_output(
     let mut log_prob = 0.0_f64;
     let mut entropy = 0.0_f64;
 
-    for i in 0..ACTOR_CONT {
-        let a = (softplus_f32(actor_17[2 * i]) + 1.0) as f64;
-        let b = (softplus_f32(actor_17[2 * i + 1]) + 1.0) as f64;
-        let mean_u = a / (a + b);
-        let u = if stochastic {
-            let ga = sample_gamma_ge1(a, rng);
-            let gb = sample_gamma_ge1(b, rng);
-            (ga / (ga + gb)).clamp(1e-5, 1.0 - 1e-5)
-        } else {
-            mean_u.clamp(1e-5, 1.0 - 1e-5)
-        };
-        let ln_b = lgamma_f64(a) + lgamma_f64(b) - lgamma_f64(a + b);
-        log_prob += (a - 1.0) * u.ln() + (b - 1.0) * (1.0 - u).ln() - ln_b;
-        entropy += ln_b
-            - (a - 1.0) * digamma_f64(a)
-            - (b - 1.0) * digamma_f64(b)
-            + (a + b - 2.0) * digamma_f64(a + b);
-
-        cont_raw_u01[i] = u as f32;
-        cont_mean[i] = (2.24 * mean_u - 1.12).clamp(-1.0, 1.0) as f32;
-        cont_val[i] = (2.24 * u - 1.12).clamp(-1.0, 1.0) as f32;
-    }
-
+    // Sample legal binary buttons first so grounded cars mask pitch/yaw/roll unless jumping
+    // (`!on_ground || jump`) and airborne cars mask steer, matching `vm_sample_actor_to_motor` 1:1.
     let mut bin_probs = [0.5_f32; ACTOR_BIN];
     let mut bin_taken = [0.0_f32; ACTOR_BIN];
     let mut bin_bool = [false; ACTOR_BIN];
@@ -555,6 +534,44 @@ pub fn decode_actor_output(
             log_prob += if take { pf.ln() } else { (1.0 - pf).ln() };
             entropy += -(pf * pf.ln() + (1.0 - pf) * (1.0 - pf).ln());
         }
+    }
+
+    let cont_allowed = if let Some(c) = car {
+        let air_or_jump = !c.on_ground || bin_bool[0];
+        [true, c.on_ground, air_or_jump, air_or_jump, air_or_jump, true]
+    } else {
+        [true; ACTOR_CONT]
+    };
+
+    for i in 0..ACTOR_CONT {
+        let a = (softplus_f32(actor_17[2 * i]) + 1.0) as f64;
+        let b = (softplus_f32(actor_17[2 * i + 1]) + 1.0) as f64;
+        let mean_u = a / (a + b);
+        let u = if !cont_allowed[i] {
+            0.5
+        } else if stochastic {
+            let ga = sample_gamma_ge1(a, rng);
+            let gb = sample_gamma_ge1(b, rng);
+            (ga / (ga + gb)).clamp(1e-5, 1.0 - 1e-5)
+        } else {
+            mean_u.clamp(1e-5, 1.0 - 1e-5)
+        };
+        if cont_allowed[i] {
+            let ln_b = lgamma_f64(a) + lgamma_f64(b) - lgamma_f64(a + b);
+            log_prob += (a - 1.0) * u.ln() + (b - 1.0) * (1.0 - u).ln() - ln_b;
+            entropy += ln_b
+                - (a - 1.0) * digamma_f64(a)
+                - (b - 1.0) * digamma_f64(b)
+                + (a + b - 2.0) * digamma_f64(a + b);
+        }
+
+        cont_raw_u01[i] = u as f32;
+        cont_mean[i] = (2.24 * mean_u - 1.12).clamp(-1.0, 1.0) as f32;
+        cont_val[i] = if cont_allowed[i] {
+            (2.24 * u - 1.12).clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        };
     }
 
     let mut intent = HybridActionIntent {

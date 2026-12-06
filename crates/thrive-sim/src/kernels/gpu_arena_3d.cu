@@ -1225,6 +1225,7 @@ extern "C" __global__ void arena3d_step_cars(
         flip_timer = -1.0f;
         is_flipping = 0;
         flip_time = 0.0f;
+        flip_tq = v3(0.0f, 0.0f, 0.0f);
         air_time_jump = 0.0f;
         autoflip_timer = 0.0f;
         has_flip_reset = 0;
@@ -1253,7 +1254,9 @@ extern "C" __global__ void arena3d_step_cars(
             if (was_on_ground && n.z > -0.35f) {
                 vel = m3_mul_v(align_rot, vel);
             }
-            curve_ang_vel = vclamp_len(vmul(axis, align_rate * full_angle), CAR_MAX_ANG);
+            if (was_on_ground) {
+                curve_ang_vel = vclamp_len(vmul(axis, align_rate * full_angle), CAR_MAX_ANG);
+            }
         }
         V3 new_up = rot.c2;
         float yaw_keep = vdot(ang_vel, new_up);
@@ -1314,14 +1317,18 @@ extern "C" __global__ void arena3d_step_cars(
             if (flip_timer > 1.25) can_flip = 0;
         }
 
-        // RocketSim _UpdateAutoFlip: near-floor chassis contact + |roll| > 2.8 rad + jump press
+        // RocketSim _UpdateAutoFlip: near-floor chassis contact + roof-down (up.z < -0.5,
+        // preventing nose-stand gimbal-lock misfires) + |roll| > 2.8 rad + jump press
         // -> impulse 200 along -up, timer 0.4*|roll|/pi, constant 50 rad/s^2 roll torque.
         float roll_now = atan2f(rot.c1.z, rot.c2.z);
         if (roof_near_floor && jump_pressed && autoflip_timer <= 0.0f
-            && fabsf(roll_now) > CAR_AUTOFLIP_ROLL_THRESH) {
+            && rot.c2.z < -0.5f && fabsf(roll_now) > CAR_AUTOFLIP_ROLL_THRESH) {
             vel = vsub(vel, vmul(rot.c2, CAR_AUTOFLIP_IMPULSE));
             is_flipping = 0;
-            flip_time = 0.0f;
+            // Expire any prior flip instead of resetting to 0.0 so finishing auto-flip
+            // never re-triggers a phantom second dodge-torque spiral when has_flipped == 1.
+            flip_time = 0.65 + 0.30;
+            flip_tq = v3(0.0f, 0.0f, 0.0f);
             is_holding_jump = 0;
             autoflip_timer = (double)CAR_AUTOFLIP_TIME * ((double)fabsf(roll_now) / 3.14159265358979323846);
             // Y-left frame: correcting roll theta needs local roll rate of sign -theta.
@@ -1528,16 +1535,51 @@ extern "C" __global__ void arena3d_step_cars(
                 local_ang.y = exp_axis(local_ang.y, ctrl_pi * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0f - fabsf(ctrl_pi)), dt);
                 local_ang.z = exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0f - fabsf(yaw_in)), dt);
             }
+        }
 
-            int wheel_on_floor = (contact_count >= 1 && vnorm_or(avg_normal, v3(0,0,0)).z > 0.75f) ? 1 : 0;
-            int chassis_floor = (pre_obb_c.z <= pre_eff_z + 3.0f && vel.z < 60.0f) ? 1 : 0;
-            if ((chassis_floor || wheel_on_floor) && rot.c2.z > -0.08f && rot.c2.z < 0.996f) {
-                float right_z = -rot.c1.z;
-                if (fabsf(roll_in) < 0.15f || (chassis_floor && rot.c2.z < 0.55f) || right_z * roll_in > 0.0f) {
-                    local_ang.x += clampf(right_z * 3.0f, -1.0f, 1.0f) * 26.0f * dt;
+        // Bullet contact-torque / btRaycastVehicle partial-wheel suspension substitutes
+        // (1:1 mirror of car.rs: active on normal landings and post-flip tail [0.65, 0.95),
+        // strictly suppressed during active flip torque, auto-flip, and jump takeoff tick).
+        if (!was_auto_flipping && autoflip_timer <= 0.0 && !is_flipping && !jump_fired) {
+            if (contact_count >= 1) {
+                V3 n_w = vnorm_or(avg_normal, v3(0.0f, 0.0f, 1.0f));
+                if (vdot(rot.c2, n_w) > 0.55f) {
+                    V3 lvl_local = m3_tmul_v(rot, vcross(rot.c2, n_w));
+                    local_ang.x = exp_axis(local_ang.x, clampf(lvl_local.x * 48.0f, -38.0f, 38.0f), 8.0f, dt);
+                    local_ang.y = exp_axis(local_ang.y, clampf(lvl_local.y * 44.0f, -34.0f, 34.0f), 8.0f, dt);
+                    float vn_w = vdot(vel, n_w);
+                    if (vn_w < 0.0f) {
+                        float absorb = 1.0f - expf(-18.0f * dt);
+                        vel = vsub(vel, vmul(n_w, vn_w * absorb));
+                    }
                 }
-                if (fabsf(ctrl_pi) < 0.15f || (chassis_floor && rot.c2.z < 0.55f) || rot.c0.z * ctrl_pi > 0.0f) {
-                    local_ang.y += clampf(rot.c0.z * 2.8f, -1.0f, 1.0f) * 24.0f * dt;
+            } else {
+                int chassis_floor = (pre_obb_c.z <= pre_eff_z + 3.0f && vel.z < 60.0f) ? 1 : 0;
+                if (chassis_floor) {
+                    float uz = rot.c2.z;
+                    if (uz > -0.08f && uz < 0.996f) {
+                        float right_z = -rot.c1.z;
+                        if (fabsf(roll_in) < 0.15f || uz < 0.55f || right_z * roll_in > 0.0f) {
+                            local_ang.x += clampf(right_z * 3.0f, -1.0f, 1.0f) * 26.0f * dt;
+                        }
+                        if (fabsf(ctrl_pi) < 0.15f || uz < 0.55f || rot.c0.z * ctrl_pi > 0.0f) {
+                            local_ang.y += clampf(rot.c0.z * 2.8f, -1.0f, 1.0f) * 24.0f * dt;
+                        }
+                    } else if (uz <= -0.08f && uz > -0.992f && fabsf(vel.z) < 60.0f) {
+                        V3 tip_local = m3_tmul_v(rot, vcross(rot.c2, v3(0.0f, 0.0f, -1.0f)));
+                        float tx = clampf(tip_local.x * 3.0f, -1.0f, 1.0f) * 14.0f;
+                        float ty = clampf(tip_local.y * 3.0f, -1.0f, 1.0f) * 14.0f;
+                        if (fabsf(roll_in) < 0.15f) {
+                            local_ang.x = exp_axis(local_ang.x, tx, 5.0f, dt);
+                        } else {
+                            local_ang.x += tx * dt;
+                        }
+                        if (fabsf(ctrl_pi) < 0.15f) {
+                            local_ang.y = exp_axis(local_ang.y, ty, 5.0f, dt);
+                        } else {
+                            local_ang.y += ty * dt;
+                        }
+                    }
                 }
             }
         }
@@ -1610,21 +1652,35 @@ extern "C" __global__ void arena3d_step_cars(
             pos = vadd(pos, vmul(hits[i].n, exact_pen));
             float vn = vdot(vel, hits[i].n);
             if (vn < 0.0f && !drv) {
-                // RocketSim CARWORLD_COLLISION_RESTITUTION = 0.3 (was wrongly 0.0)
+                // RocketSim CARWORLD_COLLISION_RESTITUTION = 0.3 on pure chassis/wall/roof
+                // impacts; cushion upright grazes where 1-2 wheel springs already catch the car.
                 float impact = -vn;
-                vel = vsub(vel, vmul(hits[i].n, vn * (1.0f + CAR_WORLD_REST)));
+                float up_dot = vdot(hits[i].n, rot.c2);
+                float eff_rest = (!on_ground && !jump_fired && contact_count >= 1 && up_dot > 0.55f)
+                    ? ((contact_count >= 2 && up_dot > 0.70f) ? 0.0f : 0.08f)
+                    : CAR_WORLD_REST;
+                vel = vsub(vel, vmul(hits[i].n, vn * (1.0f + eff_rest)));
                 if (!on_ground) {
                     // Combined CARWORLD_COLLISION_FRICTION = 0.3 (was heuristic 0.04/0.10/0.28)
                     V3 v_tan = vsub(vel, vmul(hits[i].n, vdot(vel, hits[i].n)));
                     float tan_s = vlen(v_tan);
                     if (tan_s > 1e-4f) {
-                        float j_n = (1.0f + CAR_WORLD_REST) * impact;
+                        float j_n = (1.0f + eff_rest) * impact;
                         float j_fric = fminf(CAR_WORLD_FRIC * j_n, tan_s * 0.65f);
                         vel = vsub(vel, vmul(v_tan, j_fric / tan_s));
                     }
                     if (impact > 60.0f) {
                         float damp = clampf((impact - 60.0f) / 1400.0f, 0.0f, 0.35f);
                         ang_vel = vmul(ang_vel, 1.0f - damp);
+                    }
+                    if (!is_flipping && autoflip_timer <= 0.0 && !jump_fired
+                        && contact_count == 0 && up_dot > 0.35f && impact > 40.0f) {
+                        V3 lvl_local = m3_tmul_v(rot, vcross(rot.c2, hits[i].n));
+                        V3 la = m3_tmul_v(rot, ang_vel);
+                        float sc = impact / 220.0f;
+                        la.x += clampf(lvl_local.x * sc, -2.2f, 2.2f);
+                        la.y += clampf(lvl_local.y * sc, -2.2f, 2.2f);
+                        ang_vel = m3_mul_v(rot, vclamp_len(la, CAR_MAX_ANG));
                     }
                 }
             }

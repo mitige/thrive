@@ -30,6 +30,9 @@ pub const MIRROR_SCALAR_DIM: usize = 12;
 /// Total compact mirror feature dimension (`24 + 12 = 36`).
 pub const MIRROR_FEAT_DIM: usize = MIRROR_JL_DIM + MIRROR_SCALAR_DIM;
 
+/// Hidden width of the detached supervised nonlinear residual probe (`36 -> 64 -> 4`).
+pub const MIRROR_MLP_DIM: usize = 64;
+
 /// Four Rocket League behavioral categories predicted by [`NeuralSelfMirror`] (`Spec 03 §I2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -343,8 +346,14 @@ pub struct NeuralSelfMirror {
     pub huber_delta: f32,
     pub craving_gain: f32,
     // Supervised prediction heads over 36-d non-leaking features (ZERO reward gradient!)
-    w_cls: Vec<f32>, // [4 * 36]
+    w_cls: Vec<f32>, // [4 * 36] linear skip
     b_cls: [f32; BehaviorClass::COUNT],
+    #[serde(default)]
+    w_cls_h1: Vec<f32>, // [MIRROR_MLP_DIM * 36] detached nonlinear hidden layer
+    #[serde(default)]
+    b_cls_h1: Vec<f32>, // [MIRROR_MLP_DIM]
+    #[serde(default)]
+    w_cls_h2: Vec<f32>, // [4 * MIRROR_MLP_DIM] detached nonlinear residual readout
     w_drv: Vec<f32>, // [6 * 36]
     b_drv: [f32; 6],
     w_val: Vec<f32>, // [2 * 36] -> [V_proxy, V_canon]
@@ -358,6 +367,15 @@ pub struct NeuralSelfMirror {
 
 impl NeuralSelfMirror {
     pub fn new(seed: u64, lr: f32) -> Self {
+        let mut rng = SplitMix64::new(seed ^ 0x4D4C_5036_7F4A_7C15);
+        let s1 = (1.0f32 / MIRROR_FEAT_DIM as f32).sqrt();
+        let s2 = 0.04f32;
+        let w_cls_h1 = (0..MIRROR_MLP_DIM * MIRROR_FEAT_DIM)
+            .map(|_| rng.next_normal_f32() * s1)
+            .collect();
+        let w_cls_h2 = (0..BehaviorClass::COUNT * MIRROR_MLP_DIM)
+            .map(|_| rng.next_normal_f32() * s2)
+            .collect();
         Self {
             projection: FixedJlProjection::default_512_to_24(seed),
             lr: lr.max(1e-5),
@@ -366,6 +384,9 @@ impl NeuralSelfMirror {
             craving_gain: 3.5,
             w_cls: vec![0.0; BehaviorClass::COUNT * MIRROR_FEAT_DIM],
             b_cls: [0.0; BehaviorClass::COUNT],
+            w_cls_h1,
+            b_cls_h1: vec![0.0; MIRROR_MLP_DIM],
+            w_cls_h2,
             w_drv: vec![0.0; 6 * MIRROR_FEAT_DIM],
             b_drv: [0.0; 6],
             w_val: vec![0.0; 2 * MIRROR_FEAT_DIM],
@@ -410,14 +431,49 @@ impl NeuralSelfMirror {
         feat
     }
 
+    #[inline]
+    fn has_mlp(&self) -> bool {
+        let h = self.b_cls_h1.len();
+        h > 0
+            && self.w_cls_h1.len() == h * MIRROR_FEAT_DIM
+            && self.w_cls_h2.len() == BehaviorClass::COUNT * h
+    }
+
+    fn mlp_hidden(&self, feat: &[f32; MIRROR_FEAT_DIM]) -> [f32; 64] {
+        let mut hidden = [0.0f32; 64];
+        let h = self.b_cls_h1.len().min(hidden.len());
+        for i in 0..h {
+            let mut s = self.b_cls_h1[i];
+            let base = i * MIRROR_FEAT_DIM;
+            for j in 0..MIRROR_FEAT_DIM {
+                s += self.w_cls_h1[base + j] * feat[j];
+            }
+            hidden[i] = s.tanh();
+        }
+        hidden
+    }
+
     /// Read-only antecedent prediction directly from a `36-d` feature vector (zero weight updates).
     pub fn predict_from_feat(&self, feat: &[f32; MIRROR_FEAT_DIM]) -> MirrorPrediction {
+        let use_mlp = self.has_mlp();
+        let hidden = if use_mlp {
+            self.mlp_hidden(feat)
+        } else {
+            [0.0f32; 64]
+        };
+        let h_dim = self.b_cls_h1.len().min(hidden.len());
         let mut logits = [0.0f32; BehaviorClass::COUNT];
         for c in 0..BehaviorClass::COUNT {
             let mut s = self.b_cls[c];
             let base = c * MIRROR_FEAT_DIM;
             for j in 0..MIRROR_FEAT_DIM {
                 s += self.w_cls[base + j] * feat[j];
+            }
+            if use_mlp {
+                let hbase = c * self.b_cls_h1.len();
+                for i in 0..h_dim {
+                    s += self.w_cls_h2[hbase + i] * hidden[i];
+                }
             }
             logits[c] = s;
         }
@@ -505,6 +561,16 @@ impl NeuralSelfMirror {
         };
         self.ema_class_acc = (1.0 - alpha) * self.ema_class_acc + alpha * hit;
 
+        let use_mlp = self.has_mlp();
+        let hidden = if use_mlp {
+            self.mlp_hidden(&feat)
+        } else {
+            [0.0f32; 64]
+        };
+        let h_dim = self.b_cls_h1.len().min(hidden.len());
+        let mut d_hidden = [0.0f32; 64];
+        let mlp_lr = self.lr * 0.35;
+        let mlp_decay = 1.0 - self.weight_decay * 0.5;
         for c in 0..BehaviorClass::COUNT {
             let y = if c == cls_idx { 1.0f32 } else { 0.0 };
             let grad = pred.class_probs[c] - y;
@@ -512,6 +578,26 @@ impl NeuralSelfMirror {
             let base = c * MIRROR_FEAT_DIM;
             for j in 0..MIRROR_FEAT_DIM {
                 self.w_cls[base + j] = self.w_cls[base + j] * decay - self.lr * grad * feat[j];
+            }
+            if use_mlp {
+                let hbase = c * self.b_cls_h1.len();
+                for i in 0..h_dim {
+                    let w_old = self.w_cls_h2[hbase + i];
+                    d_hidden[i] += grad * w_old;
+                    self.w_cls_h2[hbase + i] = w_old * mlp_decay - mlp_lr * grad * hidden[i];
+                }
+            }
+        }
+        if use_mlp {
+            for i in 0..h_dim {
+                let hi = hidden[i];
+                let d_pre = d_hidden[i] * (1.0 - hi * hi);
+                self.b_cls_h1[i] -= mlp_lr * d_pre;
+                let base = i * MIRROR_FEAT_DIM;
+                for j in 0..MIRROR_FEAT_DIM {
+                    self.w_cls_h1[base + j] =
+                        self.w_cls_h1[base + j] * mlp_decay - mlp_lr * d_pre * feat[j];
+                }
             }
         }
 

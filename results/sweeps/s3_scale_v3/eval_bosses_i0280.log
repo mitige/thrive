@@ -1,0 +1,6 @@
+=== eval-vs checkpoints/runs/s3_scale_v3/rolling_s3_i0280.thrv (stage=S3, sha=84285c4b338eea90.., ev=150933440) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs pluto-v1-1s         :  17.2% (11W-0D-53L, goals 75:194, 95%CI [9.9%,28.2%]) | jmp=2.7% bst=10.8%(bavg=13,avl=22%) hb=19.2% |str|=0.30 |pit|=0.15 car_cam=8.6% tog=4.4/m | 14.0s
+  vs wolvot-31           :   9.4% (6W-0D-58L, goals 50:207, 95%CI [4.4%,19.0%]) | jmp=2.7% bst=11.1%(bavg=15,avl=22%) hb=19.4% |str|=0.31 |pit|=0.15 car_cam=9.2% tog=4.0/m | 16.7s
+  vs kairo-pp            :   0.0% (0W-0D-64L, goals 23:278, 95%CI [0.0%,5.7%]) | jmp=2.5% bst=10.8%(bavg=15,avl=20%) hb=21.7% |str|=0.34 |pit|=0.13 car_cam=10.0% tog=6.6/m | 13.1s
+  vs nyx-399             :   0.0% (0W-0D-64L, goals 22:270, 95%CI [0.0%,5.7%]) | jmp=2.4% bst=10.9%(bavg=15,avl=20%) hb=20.8% |str|=0.33 |pit|=0.13 car_cam=9.8% tog=6.2/m | 12.9s
+  vs glaze-2s-147b       :   0.8% (0W-1D-63L, goals 41:271, 95%CI [0.1%,7.1%]) | jmp=2.5% bst=10.6%(bavg=15,avl=19%) hb=21.1% |str|=0.33 |pit|=0.14 car_cam=11.4% tog=3.7/m | 20.5s

@@ -7,7 +7,7 @@
 
 use crate::jobs::{JobRunner, scan_checkpoints, scan_gate_reports, scan_research_files};
 use crate::paths::{checkpoints_dir, results_dir};
-use crate::sandbox::{BrainPolicy, LoadedCheckpointInfo, Sandbox};
+use crate::sandbox::{BRAIN_DECISION_DT, BrainPolicy, LoadedCheckpointInfo, Sandbox};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -23,12 +23,14 @@ use thrive_brain::{
 use thrive_cuda::CudaEnv;
 use thrive_kernels::KernelBank;
 use thrive_math::SplitMix64;
+use thrive_motor::HybridActionIntent;
 use thrive_obs::{ObsContext, build_canonical_observation};
 use thrive_sim::{CarControls, EventSimWorld};
 use thrive_ui::{
-    BoundedLatestSlot, CheckpointEntry, GateReport, JobOptionsHandle, JobPhase, SimEventKind,
-    UiIntent, UiIntentQueue, UiSnapshot, run_desktop_ui_with_job_options,
+    BoundedLatestSlot, CheckpointEntry, GateReport, JobOptionsHandle, JobPhase, MotorProfileMode,
+    SimEventKind, UiIntent, UiIntentQueue, UiSnapshot, run_desktop_ui_with_job_options,
 };
+use thrive_vision::{ActiveVisionInput, VisionSystem};
 
 /// Host loop period (sim stepping + intent draining).
 const HOST_TICK: Duration = Duration::from_millis(8);
@@ -57,11 +59,19 @@ struct GpuBrainPolicy {
     merged: MergedLoopWeights,
     scratch: InferScratch,
     z: Vec<f32>,
+    visions: Vec<VisionSystem>,
+    cam_inputs: Vec<ActiveVisionInput>,
     rng: SplitMix64,
     info: LoadedCheckpointInfo,
 }
 
 impl GpuBrainPolicy {
+    fn build_visions(n: usize) -> Vec<VisionSystem> {
+        (0..n)
+            .map(|i| VisionSystem::elite(0xE117_91A7_u64 ^ ((i as u64 + 1) * 0x9E37_79B9)))
+            .collect()
+    }
+
     fn load(checkpoint: &Path) -> Result<Self> {
         let env = CudaEnv::new_required(0).context("cuda device unavailable")?;
         let kernels = KernelBank::new(&env).context("kernel bank")?;
@@ -85,6 +95,8 @@ impl GpuBrainPolicy {
             merged,
             scratch,
             z: Vec::new(),
+            visions: Vec::new(),
+            cam_inputs: Vec::new(),
             rng: SplitMix64::new(0x0000_0077),
             info,
         })
@@ -93,18 +105,53 @@ impl GpuBrainPolicy {
 
 impl BrainPolicy for GpuBrainPolicy {
     fn decide(&mut self, world: &EventSimWorld, out: &mut [CarControls]) -> Result<()> {
-        let n = world.cars.len().min(BRAIN_MAX_CARS);
+        let mut intents = vec![HybridActionIntent::default(); out.len()];
+        self.decide_with_context(world, MotorProfileMode::Elite, &[], &mut intents)?;
+        for (dst, it) in out.iter_mut().zip(intents) {
+            *dst = it.to_car_controls();
+        }
+        Ok(())
+    }
+
+    fn decide_with_context(
+        &mut self,
+        world: &EventSimWorld,
+        motor_profile: MotorProfileMode,
+        motor_splines: &[[f32; 11]],
+        out: &mut [HybridActionIntent],
+    ) -> Result<()> {
+        let n = world.cars.len().min(BRAIN_MAX_CARS).min(out.len());
         if n == 0 {
             return Ok(());
         }
         if self.z.len() != n * D_MODEL {
             self.z = vec![0.0; n * D_MODEL];
         }
-        let obs: Vec<_> = world.cars[..n]
-            .iter()
-            .map(|c| build_canonical_observation(world, c.id, None, &ObsContext::default()))
+        if self.visions.len() != n {
+            self.visions = Self::build_visions(n);
+            self.cam_inputs = vec![ActiveVisionInput::default(); n];
+        }
+        let dt_s = BRAIN_DECISION_DT;
+        let dt_f = dt_s as f32;
+        let use_elite_vis = motor_profile == MotorProfileMode::Elite;
+        let obs: Vec<_> = (0..n)
+            .map(|i| {
+                let c = &world.cars[i];
+                let mut ctx = ObsContext {
+                    dt_event_secs: dt_f,
+                    prev_motor_spline: motor_splines.get(i).copied().unwrap_or([0.0; 11]),
+                    ..ObsContext::default()
+                };
+                if use_elite_vis {
+                    let pv = self.visions[i].observe(world, c.id, self.cam_inputs[i], dt_s);
+                    ctx.camera_triplet = pv.camera_triplet;
+                    build_canonical_observation(world, c.id, Some(&pv), &ctx)
+                } else {
+                    build_canonical_observation(world, c.id, None, &ctx)
+                }
+            })
             .collect();
-        let dts = vec![1.0 / 30.0_f32; n];
+        let dts = vec![dt_f; n];
         let batch = BrainInputBatch::from_observations(&self.env, &obs, &self.z, &dts)?;
         self.brain.forward_infer_merged(
             &self.env,
@@ -126,13 +173,23 @@ impl BrainPolicy for GpuBrainPolicy {
                 false,
                 &mut self.rng,
             );
-            out[i] = dec.intent.to_car_controls();
+            self.cam_inputs[i] = ActiveVisionInput {
+                ball_cam_toggle: dec.intent.ball_cam_toggle,
+                swivel_x: dec.intent.swivel_x,
+                look_back: dec.intent.look_back,
+            };
+            out[i] = dec.intent;
         }
         Ok(())
     }
 
     fn reset(&mut self) {
         self.z.iter_mut().for_each(|v| *v = 0.0);
+        let n = self.visions.len();
+        self.visions = Self::build_visions(n);
+        self.cam_inputs
+            .iter_mut()
+            .for_each(|c| *c = ActiveVisionInput::default());
     }
 
     fn info(&self) -> Option<LoadedCheckpointInfo> {

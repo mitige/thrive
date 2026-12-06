@@ -224,4 +224,208 @@ mod tests {
         assert!(big.vram_mib() < 16.0);
         assert!(car_ticks_per_s > 2_000_000.0);
     }
+
+    #[test]
+    fn jump_flip_landing_and_autoflip_recovery_parity() {
+        let arena = Arena::soccar();
+        let curves = PhysicsCurves::default();
+
+        // 1. Post-flip AutoFlip MUST NOT re-trigger a phantom second flip when auto_flip_timer ends!
+        let mut af_car = CarState::new(1, Team::Blue, HitboxPreset::Octane);
+        af_car.rot = thrive_math::Mat3::from_axis_angle(Vec3::X, 3.05); // ~175 deg upside down
+        let eff_z = af_car.rot.col(0).z.abs() * af_car.hitbox.half_extents().x
+            + af_car.rot.col(1).z.abs() * af_car.hitbox.half_extents().y
+            + af_car.rot.col(2).z.abs() * af_car.hitbox.half_extents().z;
+        let off_z = af_car.rot.mul_vec3(af_car.hitbox.hitbox_offset()).z;
+        af_car.pos = Vec3::new(0.0, 0.0, eff_z - off_z);
+        af_car.vel = Vec3::ZERO;
+        af_car.on_ground = false;
+        af_car.has_jumped = true;
+        af_car.has_flipped = true;
+        af_car.can_flip = false;
+        af_car.flip_time = CAR_DODGE_TORQUE_TIME + CAR_FLIP_PITCHLOCK_EXTRA_TIME + 0.2;
+        af_car.flip_torque_local = Vec3::new(0.0, 1.0, 0.0); // prior front flip!
+
+        let mut phantom_flip = false;
+        let mut af_landed = false;
+        for k in 0..240usize {
+            let ctrl = CarControls { jump: k == 1, ..Default::default() };
+            af_car.step_continuous(ctrl, &arena, &curves, GRAVITY_Z, false, false, PARITY_DT);
+            if af_car.is_flipping {
+                phantom_flip = true;
+            }
+            if k > 20 && af_car.on_ground && af_car.up().z > 0.95 {
+                af_landed = true;
+                break;
+            }
+        }
+        assert!(!phantom_flip, "AutoFlip re-triggered phantom dodge torque from stale has_flipped!");
+        assert!(af_landed, "AutoFlip failed to recover upright: up.z={:.3}", af_car.up().z);
+        assert_eq!(af_car.flip_torque_local, Vec3::ZERO, "stale flip_torque_local not cleared on landing");
+
+        // 2. Vertical 95 deg nose-stand MUST NOT trigger horizontal AutoFlip misfire.
+        let mut nose_car = CarState::new(2, Team::Blue, HitboxPreset::Octane);
+        nose_car.rot = thrive_math::Mat3::from_axis_angle(Vec3::Y, 95.0_f32.to_radians());
+        let neff = nose_car.rot.col(0).z.abs() * nose_car.hitbox.half_extents().x
+            + nose_car.rot.col(1).z.abs() * nose_car.hitbox.half_extents().y
+            + nose_car.rot.col(2).z.abs() * nose_car.hitbox.half_extents().z;
+        let noff = nose_car.rot.mul_vec3(nose_car.hitbox.hitbox_offset()).z;
+        nose_car.pos = Vec3::new(0.0, 0.0, neff - noff);
+        nose_car.on_ground = false;
+        nose_car.has_jumped = true;
+        nose_car.can_flip = false;
+        nose_car.step_continuous(
+            CarControls { jump: true, ..Default::default() },
+            &arena,
+            &curves,
+            GRAVITY_Z,
+            false,
+            false,
+            PARITY_DT,
+        );
+        assert_eq!(nose_car.auto_flip_timer, 0.0, "95-deg nose-stand falsely triggered AutoFlip!");
+
+        // 3. Side-flip lands cleanly without pogo-bouncing back up into the air.
+        let mut sf_car = CarState::new(3, Team::Blue, HitboxPreset::Octane);
+        sf_car.spawn_at(Vec3::new(0.0, -500.0, 17.01), 0.0, 50.0, 0.0);
+        let mut sf_landed_tick = None;
+        let mut max_rebound_vz = 0.0_f32;
+        for k in 0..300usize {
+            let ctrl = CarControls {
+                throttle: 1.0,
+                jump: (1..=12).contains(&k) || k == 20,
+                roll: if k == 20 { 1.0 } else { 0.0 },
+                ..Default::default()
+            };
+            sf_car.step_continuous(ctrl, &arena, &curves, GRAVITY_Z, false, false, PARITY_DT);
+            if k > 80 && sf_car.pos.z < 50.0 && sf_car.vel.z > max_rebound_vz {
+                max_rebound_vz = sf_car.vel.z;
+            }
+            if k > 40 && sf_car.on_ground && sf_landed_tick.is_none() {
+                sf_landed_tick = Some(k);
+            }
+        }
+        assert!(sf_landed_tick.is_some_and(|t| t <= 195), "side-flip slow landing: {sf_landed_tick:?}");
+        assert!(max_rebound_vz < 40.0, "side-flip pogo-bounced: max_rebound_vz={max_rebound_vz:.1}");
+
+        // 4. Roof-edge 130 deg drop settles onto roof under gravity and recovers via AutoFlip.
+        let mut edge_car = CarState::new(4, Team::Blue, HitboxPreset::Octane);
+        edge_car.rot = thrive_math::Mat3::from_axis_angle(Vec3::X, 130.0_f32.to_radians());
+        edge_car.pos = Vec3::new(0.0, 0.0, 140.0);
+        edge_car.on_ground = false;
+        edge_car.has_jumped = true;
+        edge_car.can_flip = false;
+        let mut edge_landed = false;
+        for k in 0..420usize {
+            let roll_now = edge_car.left().z.atan2(edge_car.up().z);
+            let want_j = edge_car.up().z < -0.5 && roll_now.abs() > CAR_AUTOFLIP_ROLL_THRESH && k % 16 == 0;
+            edge_car.step_continuous(
+                CarControls { jump: want_j, ..Default::default() },
+                &arena,
+                &curves,
+                GRAVITY_Z,
+                false,
+                false,
+                PARITY_DT,
+            );
+            if k > 30 && edge_car.on_ground && edge_car.up().z > 0.95 {
+                edge_landed = true;
+                break;
+            }
+        }
+        assert!(edge_landed, "130-deg roof-edge car got stuck: up.z={:.3}", edge_car.up().z);
+
+        // 5. Instant jump on a tilted first-landing tick must NOT inherit fake 5.5 rad/s snap spin.
+        let mut hop_car = CarState::new(5, Team::Blue, HitboxPreset::Octane);
+        hop_car.rot = thrive_math::Mat3::from_axis_angle(Vec3::Y, 8.0_f32.to_radians());
+        hop_car.pos = Vec3::new(0.0, 0.0, 15.0);
+        hop_car.vel = Vec3::new(0.0, 0.0, -120.0);
+        hop_car.on_ground = false;
+        hop_car.has_jumped = true;
+        hop_car.step_continuous(
+            CarControls { jump: true, ..Default::default() },
+            &arena,
+            &curves,
+            GRAVITY_Z,
+            false,
+            false,
+            PARITY_DT,
+        );
+        assert!(
+            hop_car.ang_vel.length() < 1.0,
+            "instant jump on landing inherited bogus snap spin: {:.2} rad/s",
+            hop_car.ang_vel.length()
+        );
+
+        // 6. Exact CPU<->GPU parity across side-flip, angled drop, roof-edge settle, and post-flip AutoFlip.
+        let env = Arc::new(CudaEnv::new_required(0).expect("CUDA init"));
+        let mut gpu = GpuArenaBatch::new(
+            env.clone(),
+            &[2u32],
+            &[ArenaRunMode::ParityFixed],
+            300.0,
+            0.0,
+            77,
+        )
+        .expect("GpuArenaBatch init");
+        gpu.symmetric_tiebreak = false;
+        let mut cpu = EventSimWorld::new_standard_match(2);
+        cpu.cars[0].spawn_at(Vec3::new(-900.0, -1200.0, 17.01), 0.2, 100.0, 0.0);
+        // Car 1: 25 deg angled pitch drop
+        cpu.cars[1].pos = Vec3::new(900.0, -1200.0, 160.0);
+        cpu.cars[1].rot = thrive_math::Mat3::from_axis_angle(Vec3::Y, 25.0_f32.to_radians());
+        cpu.cars[1].on_ground = false;
+        cpu.cars[1].has_jumped = true;
+        cpu.cars[1].can_flip = false;
+        // Car 2: 130 deg roof-edge drop + AutoFlip
+        cpu.cars[2].pos = Vec3::new(-900.0, 1200.0, 120.0);
+        cpu.cars[2].rot = thrive_math::Mat3::from_axis_angle(Vec3::X, 130.0_f32.to_radians());
+        cpu.cars[2].on_ground = false;
+        cpu.cars[2].has_jumped = true;
+        cpu.cars[2].can_flip = false;
+        // Car 3: post-flip upside-down AutoFlip
+        cpu.cars[3].rot = thrive_math::Mat3::from_axis_angle(Vec3::X, 3.05);
+        cpu.cars[3].pos = Vec3::new(900.0, 1200.0, eff_z - off_z);
+        cpu.cars[3].on_ground = false;
+        cpu.cars[3].has_jumped = true;
+        cpu.cars[3].has_flipped = true;
+        cpu.cars[3].can_flip = false;
+        cpu.cars[3].flip_time = 1.1;
+        cpu.cars[3].flip_torque_local = Vec3::new(0.0, 1.0, 0.0);
+        gpu.upload_world_to_arena0(&cpu).expect("upload");
+
+        let mut max_pe = 0.0_f32;
+        let mut max_re = 0.0_f32;
+        for k in 0..260usize {
+            let c0 = CarControls {
+                throttle: 1.0,
+                jump: (2..=12).contains(&k) || k == 20,
+                roll: if k == 20 { 1.0 } else { 0.0 },
+                ..Default::default()
+            };
+            let c1 = CarControls::default();
+            let c2 = CarControls { jump: k % 16 == 8, ..Default::default() };
+            let c3 = CarControls { jump: k == 2, ..Default::default() };
+            cpu.step_fixed_parity_120hz(&[c0, c1, c2, c3]);
+            gpu.upload_controls_arena0(&[(0, c0), (1, c1), (3, c2), (4, c3)]).unwrap();
+            gpu.step_ticks(1).unwrap();
+            env.sync().unwrap();
+
+            let cp = env.stream.clone_dtoh(&gpu.car_pos).unwrap();
+            let cr = env.stream.clone_dtoh(&gpu.car_rot).unwrap();
+            for (ci, slot) in [(0usize, 0usize), (1, 1), (2, 3), (3, 4)] {
+                let gp = Vec3::new(cp[slot * 3], cp[slot * 3 + 1], cp[slot * 3 + 2]);
+                max_pe = max_pe.max((gp - cpu.cars[ci].pos).length());
+                let gr = thrive_math::Mat3::from_cols(
+                    Vec3::new(cr[slot * 9], cr[slot * 9 + 1], cr[slot * 9 + 2]),
+                    Vec3::new(cr[slot * 9 + 3], cr[slot * 9 + 4], cr[slot * 9 + 5]),
+                    Vec3::new(cr[slot * 9 + 6], cr[slot * 9 + 7], cr[slot * 9 + 8]),
+                );
+                max_re = max_re.max(gr.angular_distance_rad(&cpu.cars[ci].rot).to_degrees());
+            }
+        }
+        println!("[Jump/Landing/AutoFlip CPU<->GPU 260t] max_pos_err={max_pe:.4}uu max_rot_err={max_re:.4}deg");
+        assert!(max_pe < 0.5, "CPU<->GPU jump recovery pos err {max_pe:.4} >= 0.5 uu");
+        assert!(max_re < 0.5, "CPU<->GPU jump recovery rot err {max_re:.4} >= 0.5 deg");
+    }
 }

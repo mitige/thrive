@@ -461,6 +461,10 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     float dir_cos = (pxy > 200.0f && cxy > 200.0f) ? ((pvx*cvx + pvy*cvy) / (pxy*cxy)) : 0.0f;
                     if (lat_v < 150.0f && dir_cos > 0.985f) {
                         canon_r -= 0.008f;
+                    } else if (lat_v < 450.0f && cspd > 350.0f) {
+                        // Gentle drag guard against lazy wide-arc handbrake sliding (leaves sharp
+                        // powerslide cuts lat_v >= 450, slow pivots, and wavedashes penalty-free!).
+                        canon_r -= 0.005f;
                     }
                 }
 
@@ -469,13 +473,15 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     canon_r -= 0.005f;
                 }
 
-                // 6. Gentle pickup-ONLY bounded boost-pad credit (0.14 -> counters 2v2 boost starvation
-                //    against SSL bosses, paired with active first-man boost spend above, zero burn penalty!)
+                // 6. Pickup-ONLY bounded concave boost-pad credit (0.30 = 3.0% of +-10 goal for a
+                //    full 0->100 big pad; zero burn penalty, 0.0 in S4/S5 & T4). Calibrated against
+                //    verified opponent baselines (thrive bavg=14-15/bst=11% vs pluto 26/25%,
+                //    wolvot 25/39%, glaze-2s-147b 39/35%).
                 float pre_boost = prev_car_pvb[cidx * 7 + 6];
                 float d_bpot = sqrtf(clampf(cboost / 100.0f, 0.0f, 1.0f))
                              - sqrtf(clampf(pre_boost / 100.0f, 0.0f, 1.0f));
                 if (d_bpot > 0.0f) {
-                    canon_r += 0.14f * d_bpot;
+                    canon_r += 0.30f * d_bpot;
                 }
             }
         }
@@ -1321,6 +1327,9 @@ extern "C" __global__ void ro_align_caps_prev_mu(
             pm[2] = cm[2];
             pm[3] = cm[3];
             pm[4] = cm[4];
+        } else if (!prev_on_gnd && curr_on_gnd) {
+            // Steer axis [1] was masked while airborne: zero landing transition penalty!
+            pm[1] = cm[1];
         }
     }
 }
@@ -1596,8 +1605,8 @@ extern "C" __global__ void ro_actor_reg_and_tether(
         }
         if (bin_mask[b * ACTOR_BIN + 0] != 0u) {
             double zj = (double)ag[12 + 0];
-            if (zj < -2.9) {
-                dg[12 + 0] += (float)((double)grad_scale_g * 0.005 * es * (zj + 2.9));
+            if (zj < -3.0) {
+                dg[12 + 0] += (float)((double)grad_scale_g * 0.005 * es * (zj + 3.0));
             }
         }
         for (int j = 3; j < 5; ++j) {

@@ -413,10 +413,15 @@ impl MotorController {
                 _ => d[axis].abs(),
             };
 
-            let in_active_flick = self.flicks[axis]
-                .is_some_and(|fl| now < fl.start_time + fl.duration);
+            let active_flick = self.flicks[axis].filter(|fl| now < fl.start_time + fl.duration);
+            let in_active_flick = active_flick.is_some();
+            // Match GPU `vm_sample_actor_to_motor`: preempt a stale flick on large reversal
+            // (e.g. flip-cancel pitch +1 -> -1 or sudden air-recovery correction) with a fresh
+            // C2 minimum-jerk spline from current physical stick `stick_base[axis]`.
+            let preempt_flick = active_flick
+                .is_some_and(|fl| (targets[axis] - (fl.start_val + fl.delta)).abs() > 0.5);
 
-            if !in_active_flick && axis_norm > thresh && d[axis].abs() > 0.05 {
+            if (!in_active_flick || preempt_flick) && axis_norm > thresh && d[axis].abs() > 0.05 {
                 let dur = fitts_flick_duration(&self.live_profile, axis_norm);
                 self.flicks[axis] = Some(AxisFlick {
                     start_time: now,
@@ -426,7 +431,11 @@ impl MotorController {
                 });
                 self.target_glide[axis].snap(now, targets[axis]);
                 self.flick_count += 1;
-            } else if !in_active_flick {
+            } else if !in_active_flick || preempt_flick {
+                if preempt_flick {
+                    self.flicks[axis] = None;
+                    self.target_glide[axis].snap(now, self.stick_base[axis]);
+                }
                 self.target_glide[axis].set(now, targets[axis], self.live_profile.target_glide_secs);
             }
         }

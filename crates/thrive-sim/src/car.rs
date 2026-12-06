@@ -467,6 +467,7 @@ impl CarState {
             self.flip_timer = -1.0;
             self.is_flipping = false;
             self.flip_time = 0.0;
+            self.flip_torque_local = Vec3::ZERO;
             self.air_time_since_jump = 0.0;
             self.auto_flip_timer = 0.0;
             self.has_flip_reset = false;
@@ -505,7 +506,10 @@ impl CarState {
                 if was_on_ground && n.z > -0.35 {
                     self.vel = align_rot.mul_vec3(self.vel);
                 }
-                curve_ang_vel = (axis * (align_rate * full_angle)).clamp_length(CAR_MAX_ANG_VEL);
+                if was_on_ground {
+                    curve_ang_vel =
+                        (axis * (align_rate * full_angle)).clamp_length(CAR_MAX_ANG_VEL);
+                }
             }
             let new_up = self.up();
             let yaw_keep = self.ang_vel.dot(new_up);
@@ -538,12 +542,14 @@ impl CarState {
                 || self.air_time_since_jump > 0.25
                 || self.up().z < -0.35);
 
+        let mut jump_fired = false;
         if self.on_ground {
             if jump_pressed {
                 self.vel += self.up() * CAR_JUMP_IMMEDIATE_VEL;
                 self.vel += self.up() * (CAR_JUMP_ACCEL * CAR_JUMP_PRE_MIN_ACCEL_SCALE * dt);
                 self.on_ground = false;
                 self.wheels_on_surface = 0;
+                jump_fired = true;
                 self.has_jumped = true;
                 self.is_holding_jump = true;
                 self.jump_time = dt_f64;
@@ -584,17 +590,22 @@ impl CarState {
             }
 
             // RocketSim `Car::_UpdateAutoFlip`: chassis world contact (near-floor proxy) +
-            // nearly upside-down (|roll| > 2.8 rad) + jump press → impulse 200 along -up,
-            // timer 0.4 * |roll| / π, constant 50 rad/s^2 roll torque back toward upright.
+            // genuinely roof-down (`up.z < -0.5`, preventing gimbal-lock nose-stand misfires
+            // where `atan2(0, -0.09) = π`) + `|roll| > 2.8 rad` + jump press → impulse 200 along
+            // `-up`, timer `0.4 * |roll| / π`, constant 50 rad/s^2 roll torque back toward upright.
             let roll_now = self.left().z.atan2(self.up().z);
             if roof_or_side_near_floor
                 && jump_pressed
                 && self.auto_flip_timer <= 0.0
+                && self.up().z < -0.5
                 && roll_now.abs() > CAR_AUTOFLIP_ROLL_THRESH
             {
                 self.vel -= self.up() * CAR_AUTOFLIP_IMPULSE;
                 self.is_flipping = false;
-                self.flip_time = 0.0;
+                // Expire any prior flip instead of resetting to 0.0 so finishing auto-flip
+                // never re-triggers a phantom second dodge-torque spiral when `has_flipped`.
+                self.flip_time = CAR_DODGE_TORQUE_TIME + CAR_FLIP_PITCHLOCK_EXTRA_TIME;
+                self.flip_torque_local = Vec3::ZERO;
                 self.is_holding_jump = false;
                 self.auto_flip_timer =
                     CAR_AUTOFLIP_TIME * (roll_now.abs() as f64 / core::f64::consts::PI);
@@ -878,16 +889,65 @@ impl CarState {
                     local_ang.y = Self::exp_axis(local_ang.y, ctrl.pitch * AIR_ACCEL_PITCH, AIR_DAMP_PITCH * (1.0 - ctrl.pitch.abs()), dt);
                     local_ang.z = Self::exp_axis(local_ang.z, -yaw_in * AIR_ACCEL_YAW, AIR_DAMP_YAW * (1.0 - yaw_in.abs()), dt);
                 }
+            }
 
-                let wheel_on_floor = contact_count >= 1 && avg_normal.normalized_or(Vec3::ZERO).z > 0.75;
-                let chassis_touching_floor = pre_obb.center.z <= pre_eff_z + 3.0 && self.vel.z < 60.0;
-                if (chassis_touching_floor || wheel_on_floor) && self.up().z > -0.08 && self.up().z < 0.996 {
-                    let right_z = self.right().z;
-                    if roll_in.abs() < 0.15 || (chassis_touching_floor && self.up().z < 0.55) || right_z * roll_in > 0.0 {
-                        local_ang.x += (right_z * 3.0).clamp(-1.0, 1.0) * 26.0 * dt;
+            // Bullet contact-torque / `btRaycastVehicle` partial-wheel suspension substitutes
+            // (active during both normal landings and the post-flip pitchlock tail `[0.65, 0.95)`,
+            // strictly suppressed during active flip torque, auto-flip, and the jump takeoff tick).
+            if !was_auto_flipping && self.auto_flip_timer <= 0.0 && !self.is_flipping && !jump_fired {
+                if contact_count >= 1 {
+                    let n_w = avg_normal.normalized_or(Vec3::Z);
+                    if self.up().dot(n_w) > 0.55 {
+                        let lvl_local = self.rot.transpose_mul_vec3(self.up().cross(n_w));
+                        local_ang.x = Self::exp_axis(
+                            local_ang.x,
+                            (lvl_local.x * 48.0).clamp(-38.0, 38.0),
+                            8.0,
+                            dt,
+                        );
+                        local_ang.y = Self::exp_axis(
+                            local_ang.y,
+                            (lvl_local.y * 44.0).clamp(-34.0, 34.0),
+                            8.0,
+                            dt,
+                        );
+                        let vn_w = self.vel.dot(n_w);
+                        if vn_w < 0.0 {
+                            let absorb = 1.0 - (-18.0 * dt).exp();
+                            self.vel -= n_w * (vn_w * absorb);
+                        }
                     }
-                    if ctrl.pitch.abs() < 0.15 || (chassis_touching_floor && self.up().z < 0.55) || self.forward().z * ctrl.pitch > 0.0 {
-                        local_ang.y += (self.forward().z * 2.8).clamp(-1.0, 1.0) * 24.0 * dt;
+                } else {
+                    let chassis_touching_floor =
+                        pre_obb.center.z <= pre_eff_z + 3.0 && self.vel.z < 60.0;
+                    if chassis_touching_floor {
+                        let uz = self.up().z;
+                        if uz > -0.08 && uz < 0.996 {
+                            let right_z = self.right().z;
+                            if roll_in.abs() < 0.15 || uz < 0.55 || right_z * roll_in > 0.0 {
+                                local_ang.x += (right_z * 3.0).clamp(-1.0, 1.0) * 26.0 * dt;
+                            }
+                            if ctrl.pitch.abs() < 0.15 || uz < 0.55 || self.forward().z * ctrl.pitch > 0.0 {
+                                local_ang.y += (self.forward().z * 2.8).clamp(-1.0, 1.0) * 24.0 * dt;
+                            }
+                        } else if uz <= -0.08 && uz > -0.992 && self.vel.z.abs() < 60.0 {
+                            // Gravity tipping torque settles a car perched on a 95°–173° roof/side
+                            // edge flat onto its roof (`|roll| > 2.8`) so authentic AutoFlip works;
+                            // weak enough (14 rad/s^2) that active air-roll (38.3 rad/s^2) dominates.
+                            let tip_local = self.rot.transpose_mul_vec3(self.up().cross(-Vec3::Z));
+                            let tx = (tip_local.x * 3.0).clamp(-1.0, 1.0) * 14.0;
+                            let ty = (tip_local.y * 3.0).clamp(-1.0, 1.0) * 14.0;
+                            if roll_in.abs() < 0.15 {
+                                local_ang.x = Self::exp_axis(local_ang.x, tx, 5.0, dt);
+                            } else {
+                                local_ang.x += tx * dt;
+                            }
+                            if ctrl.pitch.abs() < 0.15 {
+                                local_ang.y = Self::exp_axis(local_ang.y, ty, 5.0, dt);
+                            } else {
+                                local_ang.y += ty * dt;
+                            }
+                        }
                     }
                 }
             }
@@ -953,7 +1013,7 @@ impl CarState {
             self.pos += self.vel * dt;
         }
 
-        // OBB vs Arena collision (zero restitution)
+        // OBB vs Arena collision (RocketSim e=0.3 on chassis hits; wheel-cushioned on upright landing)
         let obb = self.obb();
         let probe_r = obb.half_extents.length();
         let hits = arena.collide_sphere(obb.center, probe_r);
@@ -970,10 +1030,16 @@ impl CarState {
                 self.pos += hit.normal * exact_pen;
                 let vn = self.vel.dot(hit.normal);
                 if vn < 0.0 && !driving_surface {
-                    // RocketSim `CARWORLD_COLLISION_RESTITUTION = 0.3` (was wrongly 0.0):
-                    // cars bounce slightly off walls/roof/floor on hard airborne impacts.
+                    // RocketSim `CARWORLD_COLLISION_RESTITUTION = 0.3` on pure chassis/wall/roof
+                    // impacts; cushion upright grazes where 1-2 wheel springs already catch the car.
                     let impact = -vn;
-                    self.vel -= hit.normal * (vn * (1.0 + CAR_WORLD_RESTITUTION));
+                    let up_dot = hit.normal.dot(self.up());
+                    let eff_rest = if !self.on_ground && !jump_fired && contact_count >= 1 && up_dot > 0.55 {
+                        if contact_count >= 2 && up_dot > 0.70 { 0.0 } else { 0.08 }
+                    } else {
+                        CAR_WORLD_RESTITUTION
+                    };
+                    self.vel -= hit.normal * (vn * (1.0 + eff_rest));
                     if !self.on_ground {
                         // Coulomb sliding friction with combined `CARWORLD_COLLISION_FRICTION = 0.3`
                         // (was heuristic 0.04 / 0.10 / 0.28). The 0.65 tangential cap and the
@@ -981,13 +1047,28 @@ impl CarState {
                         let v_tan = self.vel - hit.normal * self.vel.dot(hit.normal);
                         let tan_spd = v_tan.length();
                         if tan_spd > 1e-4 {
-                            let j_n = (1.0 + CAR_WORLD_RESTITUTION) * impact;
+                            let j_n = (1.0 + eff_rest) * impact;
                             let j_fric = (CAR_WORLD_FRICTION * j_n).min(tan_spd * 0.65);
                             self.vel -= (v_tan / tan_spd) * j_fric;
                         }
                         if impact > 60.0 {
                             let damp = ((impact - 60.0) / 1400.0).clamp(0.0, 0.35);
                             self.ang_vel *= 1.0 - damp;
+                        }
+                        if !self.is_flipping
+                            && self.auto_flip_timer <= 0.0
+                            && !jump_fired
+                            && contact_count == 0
+                            && up_dot > 0.35
+                            && impact > 40.0
+                        {
+                            // Off-center bumper/skirt contact torque slapping high wheels down.
+                            let lvl_local = self.rot.transpose_mul_vec3(self.up().cross(hit.normal));
+                            let mut la = self.rot.transpose_mul_vec3(self.ang_vel);
+                            let sc = impact / 220.0;
+                            la.x += (lvl_local.x * sc).clamp(-2.2, 2.2);
+                            la.y += (lvl_local.y * sc).clamp(-2.2, 2.2);
+                            self.ang_vel = self.rot.mul_vec3(la.clamp_length(CAR_MAX_ANG_VEL));
                         }
                     }
                 }
