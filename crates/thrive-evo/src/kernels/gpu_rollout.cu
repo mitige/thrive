@@ -312,10 +312,9 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
             float tox = -cbx, toy = sign * FIELD_HALF_L - cby, toz = 321.0f - cbz;
             float d_opp = fmaxf(sqrtf(tox*tox + toy*toy + toz*toz), 1.0f);
 
-            // Identify 1st-man vs 2nd-man role for spacing, closing speed, and back-rotation orb checks
+            // Identify 1st-man vs 2nd-man role for spacing & closing speed
             int is_first_man = 1;
             int has_teammate = 0;
-            int tm_behind_ball = 0;
             int tm_start = is_orange ? 3 : 0;
             float my_d2 = (cbx - cpx)*(cbx - cpx) + (cby - cpy)*(cby - cpy) + (cbz - cpz)*(cbz - cpz);
             for (int ts = tm_start; ts < tm_start + 3; ++ts) {
@@ -323,10 +322,6 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 int tc = a * MAX_CARS + ts;
                 if ((car_flags[tc] & CF_ACTIVE) == 0u) continue;
                 has_teammate = 1;
-                if ((car_flags[tc] & CF_IS_DEMOLISHED) == 0u
-                    && (car_pos[tc*3+1] - cby) * sign < 0.0f) {
-                    tm_behind_ball = 1;
-                }
                 float tdx = cbx - car_pos[tc*3+0], tdy = cby - car_pos[tc*3+1], tdz = cbz - car_pos[tc*3+2];
                 if (tdx*tdx + tdy*tdy + tdz*tdz < my_d2 - 100.0f) {
                     is_first_man = 0;
@@ -465,11 +460,11 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     float cxy = sqrtf(cvx*cvx + cvy*cvy);
                     float dir_cos = (pxy > 200.0f && cxy > 200.0f) ? ((pvx*cvx + pvy*cvy) / (pxy*cxy)) : 0.0f;
                     if (lat_v < 150.0f && dir_cos > 0.985f) {
-                        canon_r -= 0.017f;
+                        canon_r -= 0.013f;
                     } else if (lat_v < 450.0f && cspd > 350.0f) {
                         // Gentle drag guard against lazy wide-arc handbrake sliding (leaves sharp
                         // powerslide cuts lat_v >= 450, slow pivots, and wavedashes penalty-free!).
-                        canon_r -= 0.015f;
+                        canon_r -= 0.011f;
                     }
                 }
 
@@ -505,11 +500,8 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 //    taking max(v_pad) across exact distance ties (e.g. equidistant left/right corner
                 //    orbs on straight-back kickoff). Strictly 0.0 in S4/S5 & ALL T4 trap audits!
                 int orb_flip_edge = (curr_flipping && !prev_flipping && !prev_demo && cspd > 850.0f) ? 1 : 0;
-                int beaten_rot_orb = (has_teammate && tm_behind_ball && ((cpy - cby) * sign) > 450.0f
-                                      && cboost < 45.0f && ball_d > 900.0f) ? 1 : 0;
                 int offball_need_orb = ((on_gnd || orb_flip_edge) && !prev_demo) && (
                     (has_teammate && !is_first_man && cboost < 45.0f && ball_d > 1050.0f) ||
-                    beaten_rot_orb ||
                     (!has_teammate && cboost < 26.0f && ball_d > 1750.0f && (cby * sign) > (cpy * sign))
                 );
                 if (offball_need_orb) {
@@ -540,7 +532,7 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                         if (on_gnd) {
                             float cap_b = has_teammate ? 45.0f : 26.0f;
                             float hunger = 0.25f + 0.75f * clampf((cap_b - cboost) / cap_b, 0.0f, 1.0f);
-                            canon_r += 0.095f * hunger * clampf(best_v, 0.0f, 1.0f);
+                            canon_r += 0.065f * hunger * clampf(best_v, 0.0f, 1.0f);
                         }
                         // Also grant rising-edge speedflip credit when flipping out toward the orb
                         // (without double-counting flips already credited above toward ball/own-goal).
@@ -2469,21 +2461,21 @@ extern "C" __global__ void ro_apply_cam_info_bonus(
         float dt_tog = (last_tog_t < 0.0f) ? 99.0f : (now - last_tog_t);
         if (ball_cam_on) {
             int enter_dribble = (prev_on_gnd && ball_dist < 320.0f && bz < 220.0f && cz < 80.0f) ? 1 : 0;
-            int enter_orb_check = (prev_on_gnd && cboost < 52.0f && ball_dist > 950.0f
+            int enter_orb_check = (prev_on_gnd && cboost < 52.0f && ball_dist > 1450.0f
                                    && ball_age < 0.25f && dt_tog >= 0.80f - 1e-5f
                                    && any_stale_orb_ahead) ? 1 : 0;
             if (enter_dribble) {
-                bonus += 0.016f;
+                bonus += 0.013f;
             } else if (enter_orb_check) {
-                bonus += 0.018f;
+                bonus += 0.010f;
             }
         } else {
-            int ret_dribble = ((ball_dist > 600.0f && ball_dist < 950.0f && dt_tog >= 0.25f - 1e-5f)
+            int ret_dribble = ((ball_dist > 600.0f && ball_dist < 1450.0f && dt_tog >= 0.25f - 1e-5f)
                                || (!prev_on_gnd && ball_dist > 340.0f)) ? 1 : 0;
-            int ret_orb_check = (ball_dist >= 950.0f && dt_tog >= 0.35f - 1e-5f
+            int ret_orb_check = (ball_dist >= 1450.0f && dt_tog >= 0.35f - 1e-5f
                                  && (cboost >= 65.0f || ball_age > 0.55f || any_fresh_orb_ahead)) ? 1 : 0;
             if (ret_dribble || ret_orb_check) {
-                bonus += 0.014f;
+                bonus += 0.011f;
             }
         }
     }

@@ -369,7 +369,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
 
     let stage_episode_secs = match stage {
         Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => 25.0,
-        Stage::SchoolAge => 25.0,
+        Stage::SchoolAge => 40.0,
         Stage::Adolescence | Stage::Adulthood => 50.0,
     };
     // Symmetric both-teams self-play prefix (70% arenas in S2/S3 -> ~82% self-play transitions at exact
