@@ -312,9 +312,10 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
             float tox = -cbx, toy = sign * FIELD_HALF_L - cby, toz = 321.0f - cbz;
             float d_opp = fmaxf(sqrtf(tox*tox + toy*toy + toz*toz), 1.0f);
 
-            // Identify 1st-man vs 2nd-man role for spacing & closing speed
+            // Identify 1st-man vs 2nd-man role for spacing, closing speed, and back-rotation orb checks
             int is_first_man = 1;
             int has_teammate = 0;
+            int tm_behind_ball = 0;
             int tm_start = is_orange ? 3 : 0;
             float my_d2 = (cbx - cpx)*(cbx - cpx) + (cby - cpy)*(cby - cpy) + (cbz - cpz)*(cbz - cpz);
             for (int ts = tm_start; ts < tm_start + 3; ++ts) {
@@ -322,6 +323,10 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 int tc = a * MAX_CARS + ts;
                 if ((car_flags[tc] & CF_ACTIVE) == 0u) continue;
                 has_teammate = 1;
+                if ((car_flags[tc] & CF_IS_DEMOLISHED) == 0u
+                    && (car_pos[tc*3+1] - cby) * sign < 0.0f) {
+                    tm_behind_ball = 1;
+                }
                 float tdx = cbx - car_pos[tc*3+0], tdy = cby - car_pos[tc*3+1], tdz = cbz - car_pos[tc*3+2];
                 if (tdx*tdx + tdy*tdy + tdz*tdz < my_d2 - 100.0f) {
                     is_first_man = 0;
@@ -460,11 +465,11 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     float cxy = sqrtf(cvx*cvx + cvy*cvy);
                     float dir_cos = (pxy > 200.0f && cxy > 200.0f) ? ((pvx*cvx + pvy*cvy) / (pxy*cxy)) : 0.0f;
                     if (lat_v < 150.0f && dir_cos > 0.985f) {
-                        canon_r -= 0.013f;
+                        canon_r -= 0.017f;
                     } else if (lat_v < 450.0f && cspd > 350.0f) {
                         // Gentle drag guard against lazy wide-arc handbrake sliding (leaves sharp
                         // powerslide cuts lat_v >= 450, slow pivots, and wavedashes penalty-free!).
-                        canon_r -= 0.011f;
+                        canon_r -= 0.015f;
                     }
                 }
 
@@ -500,8 +505,11 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 //    taking max(v_pad) across exact distance ties (e.g. equidistant left/right corner
                 //    orbs on straight-back kickoff). Strictly 0.0 in S4/S5 & ALL T4 trap audits!
                 int orb_flip_edge = (curr_flipping && !prev_flipping && !prev_demo && cspd > 850.0f) ? 1 : 0;
+                int beaten_rot_orb = (has_teammate && tm_behind_ball && ((cpy - cby) * sign) > 450.0f
+                                      && cboost < 45.0f && ball_d > 900.0f) ? 1 : 0;
                 int offball_need_orb = ((on_gnd || orb_flip_edge) && !prev_demo) && (
                     (has_teammate && !is_first_man && cboost < 45.0f && ball_d > 1050.0f) ||
+                    beaten_rot_orb ||
                     (!has_teammate && cboost < 26.0f && ball_d > 1750.0f && (cby * sign) > (cpy * sign))
                 );
                 if (offball_need_orb) {
@@ -532,7 +540,7 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                         if (on_gnd) {
                             float cap_b = has_teammate ? 45.0f : 26.0f;
                             float hunger = 0.25f + 0.75f * clampf((cap_b - cboost) / cap_b, 0.0f, 1.0f);
-                            canon_r += 0.065f * hunger * clampf(best_v, 0.0f, 1.0f);
+                            canon_r += 0.095f * hunger * clampf(best_v, 0.0f, 1.0f);
                         }
                         // Also grant rising-edge speedflip credit when flipping out toward the orb
                         // (without double-counting flips already credited above toward ball/own-goal).
@@ -2371,12 +2379,14 @@ extern "C" __global__ void ro_apply_slater_rewards(
 #define CAM_STATE_STRIDE 16
 #define SEEN_BALL_STRIDE 14
 #define SEEN_CAR_STRIDE  26
+#define SEEN_PAD_STRIDE  5
 
 // Bounded active-camera info-gain bonus (strictly stage_id <= 4 && trap_mode == 0; ZERO in S4/S5 & T4!).
 // Invoked right after ro_compute_step_rewards_wm (keeping its 40-arg signature unchanged for S0 callers).
 // Reads pre-toggle cam_state (cs[7]=swivel_yaw_rad, cs[8]=ball_cam, cs[9]=prev_look_back,
 // cs[10]=last_toggle_time, cs[11]=prev_toggle_input) and ObjectPermanenceCache obs ages
-// (seen_ball[12]=ball_age, seen_cars[s*26+23]=car_age). Strictly X-mirror invariant (KS-5).
+// (seen_ball[12]=ball_age, seen_cars[s*26+23]=car_age, seen_pads[p*5+2]=in_fov, [p*5+3]=pad_age).
+// Strictly X-mirror invariant (KS-5).
 extern "C" __global__ void ro_apply_cam_info_bonus(
     int n_agents,
     const int* __restrict__ agent_car_indices,
@@ -2386,6 +2396,8 @@ extern "C" __global__ void ro_apply_cam_info_bonus(
     const float* __restrict__ ball_pos,
     const float* __restrict__ ball_vel,
     const float* __restrict__ car_pos,
+    const float* __restrict__ car_vel,
+    const float* __restrict__ car_scalars,
     const unsigned int* __restrict__ prev_car_flags,
     const unsigned int* __restrict__ car_flags,
     const float* __restrict__ step_done,
@@ -2394,6 +2406,7 @@ extern "C" __global__ void ro_apply_cam_info_bonus(
     const float* __restrict__ cam_state,
     const float* __restrict__ seen_ball,
     const float* __restrict__ seen_cars,
+    const float* __restrict__ seen_pads,
     float* __restrict__ out_rew_h,
     float* __restrict__ out_rew_g
 ) {
@@ -2414,8 +2427,12 @@ extern "C" __global__ void ro_apply_cam_info_bonus(
     float bx = ball_pos[a*3 + 0], by = ball_pos[a*3 + 1], bz = ball_pos[a*3 + 2];
     float bvx = ball_vel[a*3 + 0], bvy = ball_vel[a*3 + 1], bvz = ball_vel[a*3 + 2];
     float cx = car_pos[cidx*3 + 0], cy = car_pos[cidx*3 + 1], cz = car_pos[cidx*3 + 2];
+    float cvx = car_vel[cidx*3 + 0], cvy = car_vel[cidx*3 + 1];
+    float cspd_xy = sqrtf(cvx*cvx + cvy*cvy);
+    float cboost = car_scalars[cidx * CS_STRIDE + CS_BOOST];
     float dx = bx - cx, dy = by - cy, dz = bz - cz;
     float ball_dist = sqrtf(dx*dx + dy*dy + dz*dz);
+    float ball_age = seen_ball[(size_t)cidx * SEEN_BALL_STRIDE + 12];
 
     const float* cs = cam_state + (size_t)cidx * CAM_STATE_STRIDE;
     float cur_swiv_yaw = cs[7];
@@ -2426,13 +2443,48 @@ extern "C" __global__ void ro_apply_cam_info_bonus(
 
     float bonus = 0.0f;
 
-    // 1. Contextual ball_cam_toggle (+0.012 on cooldown-ready rising edge only)
+    // 1. Contextual ball_cam_toggle (close dribble OR off-ball unseen big-orb FOV check + anti-strobe return)
     if (bin_taken[i * ACTOR_BIN + 3] > 0.5f && !prev_tog
         && (last_tog_t < 0.0f || (now - last_tog_t) >= 0.180f - 1e-5f)) {
-        int enter_car_cam = (ball_cam_on && prev_on_gnd && ball_dist < 300.0f && bz < 220.0f && cz < 80.0f) ? 1 : 0;
-        int return_ball_cam = (!ball_cam_on && ball_dist > 700.0f) ? 1 : 0;
-        if (enter_car_cam || return_ball_cam) {
-            bonus += 0.012f;
+        const int big_idx[6] = { 3, 4, 15, 18, 29, 30 };
+        const float big_x[6] = { -3072.0f, 3072.0f, -3584.0f, 3584.0f, -3072.0f, 3072.0f };
+        const float big_y[6] = { -4096.0f, -4096.0f, 0.0f, 0.0f, 4096.0f, 4096.0f };
+        const float* sp_base = seen_pads + (size_t)cidx * 34 * SEEN_PAD_STRIDE;
+        int any_stale_orb_ahead = 0;
+        int any_fresh_orb_ahead = 0;
+        if (cspd_xy > 600.0f) {
+            for (int k = 0; k < 6; ++k) {
+                float pdx = big_x[k] - cx, pdy = big_y[k] - cy;
+                float pd = sqrtf(pdx*pdx + pdy*pdy);
+                if (pd > 260.0f && pd < 3200.0f) {
+                    float align = (pdx * cvx + pdy * cvy) / (pd * cspd_xy);
+                    if (align > 0.62f) {
+                        const float* sd = sp_base + big_idx[k] * SEEN_PAD_STRIDE;
+                        if (sd[2] < 0.5f && sd[3] > 0.45f) any_stale_orb_ahead = 1;
+                        if (sd[2] > 0.5f && sd[3] < 0.10f) any_fresh_orb_ahead = 1;
+                    }
+                }
+            }
+        }
+        float dt_tog = (last_tog_t < 0.0f) ? 99.0f : (now - last_tog_t);
+        if (ball_cam_on) {
+            int enter_dribble = (prev_on_gnd && ball_dist < 320.0f && bz < 220.0f && cz < 80.0f) ? 1 : 0;
+            int enter_orb_check = (prev_on_gnd && cboost < 52.0f && ball_dist > 950.0f
+                                   && ball_age < 0.25f && dt_tog >= 0.80f - 1e-5f
+                                   && any_stale_orb_ahead) ? 1 : 0;
+            if (enter_dribble) {
+                bonus += 0.016f;
+            } else if (enter_orb_check) {
+                bonus += 0.018f;
+            }
+        } else {
+            int ret_dribble = ((ball_dist > 600.0f && ball_dist < 950.0f && dt_tog >= 0.25f - 1e-5f)
+                               || (!prev_on_gnd && ball_dist > 340.0f)) ? 1 : 0;
+            int ret_orb_check = (ball_dist >= 950.0f && dt_tog >= 0.35f - 1e-5f
+                                 && (cboost >= 65.0f || ball_age > 0.55f || any_fresh_orb_ahead)) ? 1 : 0;
+            if (ret_dribble || ret_orb_check) {
+                bonus += 0.014f;
+            }
         }
     }
 
@@ -2444,7 +2496,6 @@ extern "C" __global__ void ro_apply_cam_info_bonus(
         int fresh_lb = (bin_taken[i * ACTOR_BIN + 4] > 0.5f && !prev_lb) ? 1 : 0;
         int fresh_swiv = (fabsf(swiv_cmd) > 0.35f && fabsf(cur_swiv_yaw) < 0.25f) ? 1 : 0;
         if (fresh_lb || fresh_swiv) {
-            float ball_age = seen_ball[(size_t)cidx * SEEN_BALL_STRIDE + 12];
             int stale = (ball_age > 0.40f) ? 1 : 0;
             if (!stale) {
                 const float* sc_base = seen_cars + (size_t)cidx * MAX_CARS * SEEN_CAR_STRIDE;

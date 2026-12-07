@@ -149,6 +149,8 @@ impl GpuRolloutOps {
         ball_pos: &CudaSlice<f32>,
         ball_vel: &CudaSlice<f32>,
         car_pos: &CudaSlice<f32>,
+        car_vel: &CudaSlice<f32>,
+        car_scalars: &CudaSlice<f32>,
         prev_car_flags: &CudaSlice<u32>,
         car_flags: &CudaSlice<u32>,
         step_done: &CudaSlice<f32>,
@@ -157,6 +159,7 @@ impl GpuRolloutOps {
         cam_state: &CudaSlice<f32>,
         seen_ball: &CudaSlice<f32>,
         seen_cars: &CudaSlice<f32>,
+        seen_pads: &CudaSlice<f32>,
         rew_h: &mut CudaSlice<f32>,
         rew_g: &mut CudaSlice<f32>,
     ) -> Result<()> {
@@ -177,6 +180,8 @@ impl GpuRolloutOps {
                 .arg(ball_pos)
                 .arg(ball_vel)
                 .arg(car_pos)
+                .arg(car_vel)
+                .arg(car_scalars)
                 .arg(prev_car_flags)
                 .arg(car_flags)
                 .arg(step_done)
@@ -185,6 +190,7 @@ impl GpuRolloutOps {
                 .arg(cam_state)
                 .arg(seen_ball)
                 .arg(seen_cars)
+                .arg(seen_pads)
                 .arg(rew_h)
                 .arg(rew_g)
                 .launch(cfg)?;

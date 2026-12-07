@@ -1,0 +1,3 @@
+=== Eval T3/T4 on checkpoints/runs/s3_scale_v11/rolling_s3_i0240.thrv (stage=S3, sha=bca5e531deb23858) ===
+T4_PASS=false (RL-P6 relapse=100.0%, Libet r=0.000, DoM obs_t=0.183, KS-5 shuf=0.248)
+T3_PASS=false (status=BLOCKED_NO_HUMAN_REPLAYS verified=false elite AUROC=0.000 KS-9=false, machine AUROC=0.000 rejected=false)

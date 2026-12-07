@@ -772,6 +772,8 @@ impl GpuRlWorkspace {
                     &self.arenas.ball_pos,
                     &self.arenas.ball_vel,
                     &self.arenas.car_pos,
+                    &self.arenas.car_vel,
+                    &self.arenas.car_scalars,
                     &self.prev_car_flags,
                     &self.arenas.car_flags,
                     &self.step_done,
@@ -780,6 +782,7 @@ impl GpuRlWorkspace {
                     &self.vm.cam_state,
                     &self.vm.seen_ball,
                     &self.vm.seen_cars,
+                    &self.vm.seen_pads,
                     &mut self.step_rew_h,
                     &mut self.step_rew_g,
                 )?;
