@@ -12,6 +12,10 @@
 *.thrv
 *.lt
 *.pt
+*.pth
+*.safetensors
 *.onnx
+*.gguf
+*.ckpt
 *.rlr
 .DS_Store

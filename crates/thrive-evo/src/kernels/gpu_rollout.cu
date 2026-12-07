@@ -460,11 +460,11 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     float cxy = sqrtf(cvx*cvx + cvy*cvy);
                     float dir_cos = (pxy > 200.0f && cxy > 200.0f) ? ((pvx*cvx + pvy*cvy) / (pxy*cxy)) : 0.0f;
                     if (lat_v < 150.0f && dir_cos > 0.985f) {
-                        canon_r -= 0.011f;
+                        canon_r -= 0.013f;
                     } else if (lat_v < 450.0f && cspd > 350.0f) {
                         // Gentle drag guard against lazy wide-arc handbrake sliding (leaves sharp
                         // powerslide cuts lat_v >= 450, slow pivots, and wavedashes penalty-free!).
-                        canon_r -= 0.009f;
+                        canon_r -= 0.011f;
                     }
                 }
 
@@ -499,7 +499,8 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 //    ACTIVE big 100-orbs on the defensive side of the ball (`pad_y*sign <= cby*sign + 900`),
                 //    taking max(v_pad) across exact distance ties (e.g. equidistant left/right corner
                 //    orbs on straight-back kickoff). Strictly 0.0 in S4/S5 & ALL T4 trap audits!
-                int offball_need_orb = (on_gnd && !prev_demo) && (
+                int orb_flip_edge = (curr_flipping && !prev_flipping && !prev_demo && cspd > 850.0f) ? 1 : 0;
+                int offball_need_orb = ((on_gnd || orb_flip_edge) && !prev_demo) && (
                     (has_teammate && !is_first_man && cboost < 45.0f && ball_d > 1050.0f) ||
                     (!has_teammate && cboost < 26.0f && ball_d > 1750.0f && (cby * sign) > (cpy * sign))
                 );
@@ -528,9 +529,21 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                                 if (vp > best_v) best_v = vp;
                             }
                         }
-                        float cap_b = has_teammate ? 45.0f : 26.0f;
-                        float hunger = 0.25f + 0.75f * clampf((cap_b - cboost) / cap_b, 0.0f, 1.0f);
-                        canon_r += 0.065f * hunger * clampf(best_v, 0.0f, 1.0f);
+                        if (on_gnd) {
+                            float cap_b = has_teammate ? 45.0f : 26.0f;
+                            float hunger = 0.25f + 0.75f * clampf((cap_b - cboost) / cap_b, 0.0f, 1.0f);
+                            canon_r += 0.065f * hunger * clampf(best_v, 0.0f, 1.0f);
+                        }
+                        // Also grant rising-edge speedflip credit when flipping out toward the orb
+                        // (without double-counting flips already credited above toward ball/own-goal).
+                        if (orb_flip_edge && best_v > 0.50f) {
+                            float ogx2 = -cpx, ogy2 = -sign * FIELD_HALF_L - cpy;
+                            float ogd2 = fmaxf(sqrtf(ogx2*ogx2 + ogy2*ogy2), 1.0f);
+                            float v_def2 = (cvx * ogx2 + cvy * ogy2) / (ogd2 * 2300.0f);
+                            int already_flip = (v_to_b_now > 0.35f && ball_d > 320.0f)
+                                || (v_def2 > 0.50f && (cby * sign) < (cpy * sign));
+                            if (!already_flip) canon_r += 0.08f;
+                        }
                     }
                 }
             }

@@ -683,8 +683,8 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
     int scenario = 0;
     if (use_curriculum) {
         float u = sm64_f32(rng);
-        if (u < 0.38f) scenario = 0;      // Kickoff (38%: sharp kickoffs + 2nd-man corner-orb reps!)
-        else if (u < 0.50f) scenario = 7; // Off-ball big-orb rotation & transition (12%: breaks 0.6B/m deadlock!)
+        if (u < 0.35f) scenario = 0;      // Kickoff (35%: sharp kickoffs + 2nd-man corner-orb reps!)
+        else if (u < 0.50f) scenario = 7; // Off-ball big-orb rotation & transition (15%: close+mid orb pickups!)
         else if (u < 0.62f) scenario = 6; // Fast-break / shot-on-goal finish (12%)
         else if (u < 0.72f) scenario = 1; // Aerial / redirect (10%)
         else if (u < 0.82f) scenario = 2; // Wall / Backboard double-tap (10%)
@@ -879,10 +879,14 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
                 ? (-tsign * (0.20f + 0.65f * sm64_f32(rng)))
                 : ((sm64_f32(rng) - 0.5f) * 1.4f);
             float in_len = fmaxf(sqrtf(in_dx * in_dx + in_dy * in_dy), 1e-4f);
-            float off_d = 500.0f + sm64_f32(rng) * 850.0f;
+            // 50% close approach (250..540 uu, +-0.22 rad) guarantees real 0->100 orb pickups into
+            // full-boost play; 50% mid approach (540..1200 uu, +-0.42 rad) trains active orb steering.
+            int close_orb = (sm64_f32(rng) < 0.50f) ? 1 : 0;
+            float off_d = close_orb ? (250.0f + sm64_f32(rng) * 290.0f) : (540.0f + sm64_f32(rng) * 660.0f);
             cx = clampf(orb_x + (in_dx / in_len) * off_d, -3550.0f, 3550.0f);
             cy = clampf(orb_y + (in_dy / in_len) * off_d, -4600.0f, 4600.0f);
-            float to_orb_yaw = atan2f(orb_y - cy, orb_x - cx) + (sm64_f32(rng) - 0.5f) * 0.70f;
+            float yaw_jit = close_orb ? 0.44f : 0.84f;
+            float to_orb_yaw = atan2f(orb_y - cy, orb_x - cx) + (sm64_f32(rng) - 0.5f) * yaw_jit;
             crot = m3_from_yaw(to_orb_yaw);
             custom_rot = 1;
             float rspd = 550.0f + sm64_f32(rng) * 750.0f;

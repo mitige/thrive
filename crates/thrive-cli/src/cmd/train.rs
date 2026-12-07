@@ -1181,8 +1181,8 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                         false,
                         args.seed ^ 0xD05C,
                     )?;
-                    // Unsaturated H2H probe vs exact pre-Dusk weights so a saturated 100% boss probe
-                    // (e.g. supersonic-tactical) can never miss a genuine policy regression!
+                    // Unsaturated H2H probe vs exact pre-Dusk weights (96x120s cuts binomial SE
+                    // from 7.2% to 5.1% so noisy single-game flips do not slip past KS-1 <= 3.0 pt!).
                     let ev_self = gpu_eval_brain_vs_opponent(
                         env.clone(),
                         &kernels,
@@ -1190,8 +1190,8 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                         &dm,
                         &pre_dusk_opp,
                         2,
-                        48,
-                        90.0,
+                        96,
+                        120.0,
                         8,
                         args.k_rollout,
                         true,
