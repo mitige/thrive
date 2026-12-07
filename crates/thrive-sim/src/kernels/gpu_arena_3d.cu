@@ -683,13 +683,14 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
     int scenario = 0;
     if (use_curriculum) {
         float u = sm64_f32(rng);
-        if (u < 0.42f) scenario = 0;      // Kickoff (42%: sharp kickoffs + 2nd-man corner-orb reps!)
-        else if (u < 0.55f) scenario = 6; // Fast-break / shot-on-goal finish (13%)
-        else if (u < 0.66f) scenario = 1; // Aerial / redirect (11%)
-        else if (u < 0.77f) scenario = 2; // Wall / Backboard double-tap (11%)
-        else if (u < 0.86f) scenario = 4; // Low-boost save / shadow defense (9%)
-        else if (u < 0.93f) scenario = 5; // 2v2 Infield pass / ground dribble / flick (7%)
-        else scenario = 3;                // Ceiling / Flip-reset setup (7%)
+        if (u < 0.38f) scenario = 0;      // Kickoff (38%: sharp kickoffs + 2nd-man corner-orb reps!)
+        else if (u < 0.50f) scenario = 7; // Off-ball big-orb rotation & transition (12%: breaks 0.6B/m deadlock!)
+        else if (u < 0.62f) scenario = 6; // Fast-break / shot-on-goal finish (12%)
+        else if (u < 0.72f) scenario = 1; // Aerial / redirect (10%)
+        else if (u < 0.82f) scenario = 2; // Wall / Backboard double-tap (10%)
+        else if (u < 0.90f) scenario = 4; // Low-boost save / shadow defense (8%)
+        else if (u < 0.95f) scenario = 5; // 2v2 Infield pass / ground dribble / flick (5%)
+        else scenario = 3;                // Ceiling / Flip-reset setup (5%)
     }
 
     if (scenario == 0) {
@@ -768,6 +769,10 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
         // Ground dribble / infield pass / flick
         bp = v3((sm64_f32(rng) - 0.5f) * 2800.0f, (sm64_f32(rng) - 0.5f) * 3200.0f, BALL_R + 40.0f + sm64_f32(rng) * 80.0f);
         bv = v3((sm64_f32(rng) - 0.5f) * 600.0f, side_sign * (350.0f + sm64_f32(rng) * 650.0f), 40.0f);
+    } else if (scenario == 7) {
+        // Off-ball big-orb rotation & transition: ball active in midfield/wing (symmetric via x_sign/side_sign)
+        bp = v3(x_sign * (400.0f + sm64_f32(rng) * 2600.0f), (sm64_f32(rng) - 0.5f) * 5200.0f, BALL_R + sm64_f32(rng) * 320.0f);
+        bv = v3(-x_sign * (150.0f + sm64_f32(rng) * 500.0f), side_sign * (300.0f + sm64_f32(rng) * 700.0f), 40.0f + sm64_f32(rng) * 140.0f);
     } else {
         // Fast-break / shot-on-goal / rebound finish (symmetric side_sign -> zero bias!)
         bp = v3((sm64_f32(rng) - 0.5f) * 2600.0f, side_sign * (1200.0f + sm64_f32(rng) * 2300.0f), BALL_R + sm64_f32(rng) * 320.0f);
@@ -860,6 +865,30 @@ __device__ __forceinline__ void reset_arena_kickoff_or_curriculum(
             }
             cy = -tsign * (-3600.0f - sm64_f32(rng) * 1100.0f); // near own goal
             cboost = sm64_f32(rng) * 28.0f;
+        } else if (scenario == 7 && (local_s >= 1 || (ts == 1 && !is_att))) {
+            // Pure-RL off-ball big-orb transition spawn (zero teacher / zero BC): place low-boost
+            // rotating car 500..1350 uu inward from an active own-corner or midfield 100-orb, moving
+            // roughly toward it so the agent experiences real 0->100 orb pickups -> full-boost play.
+            float orb_y = (sm64_f32(rng) < 0.65f) ? (tsign * 4096.0f) : 0.0f;
+            float orb_x_abs = (fabsf(orb_y) < 1.0f) ? 3584.0f : 3072.0f;
+            float orb_x_sgn = (sm64_f32(rng) < 0.5f) ? 1.0f : -1.0f;
+            float orb_x = orb_x_sgn * orb_x_abs;
+            // Inward direction from orb toward arena center / opposite wing (always clear of walls & bevels)
+            float in_dx = -orb_x_sgn * (0.55f + 0.45f * sm64_f32(rng));
+            float in_dy = (fabsf(orb_y) > 1.0f)
+                ? (-tsign * (0.20f + 0.65f * sm64_f32(rng)))
+                : ((sm64_f32(rng) - 0.5f) * 1.4f);
+            float in_len = fmaxf(sqrtf(in_dx * in_dx + in_dy * in_dy), 1e-4f);
+            float off_d = 500.0f + sm64_f32(rng) * 850.0f;
+            cx = clampf(orb_x + (in_dx / in_len) * off_d, -3550.0f, 3550.0f);
+            cy = clampf(orb_y + (in_dy / in_len) * off_d, -4600.0f, 4600.0f);
+            float to_orb_yaw = atan2f(orb_y - cy, orb_x - cx) + (sm64_f32(rng) - 0.5f) * 0.70f;
+            crot = m3_from_yaw(to_orb_yaw);
+            custom_rot = 1;
+            float rspd = 550.0f + sm64_f32(rng) * 750.0f;
+            cv = v3(cosf(to_orb_yaw) * rspd, sinf(to_orb_yaw) * rspd, 0.0f);
+            grounded = 1;
+            cboost = sm64_f32(rng) * 26.0f;
         } else if (scenario == 6) {
             // Fast-break / shot-finish: attackers lined up behind ball with pace, defenders back-post!
             if (is_att && local_s == 0) {

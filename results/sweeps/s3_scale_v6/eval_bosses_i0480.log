@@ -1,0 +1,13 @@
+=== eval-vs checkpoints/runs/s3_scale_v6/rolling_s3_i0480.thrv (stage=S3, sha=45e4ab4c1e0cbd81.., ev=275518400) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs ckpt:anchor_s3_scale_v5_i0240(227M ev):  64.1% (41W-0D-23L, goals 142:95, 95%CI [51.8%,74.7%]) | 30.3s
+  vs ckpt:rolling_s3_i0080(235M ev)    :  50.8% (32W-1D-31L, goals 136:139, 95%CI [38.8%,62.6%]) | 35.9s
+  vs supersonic-tactical : 100.0% (64W-0D-0L, goals 380:6, 95%CI [94.3%,100.0%]) | jmp=3.2% bst=12.7%(bavg=14,avl=25%,bg=3.1/s[0.7B/9.9S],opp=15/17%,4.3/s[1.7B/8.7S]) hb=22.9% |str|=0.31 |pit|=0.17 car_cam=7.3% tog=5.5/m | 12.7s
+  vs nyxcontinuos-test   : 100.0% (64W-0D-0L, goals 372:23, 95%CI [94.3%,100.0%]) | jmp=3.0% bst=14.7%(bavg=15,avl=27%,bg=3.8/s[1.1B/11.0S],opp=39/10%,2.2/s[0.9B/6.3S]) hb=21.0% |str|=0.31 |pit|=0.15 car_cam=10.9% tog=5.6/m | 13.4s
+  vs pluto-v1-1s         :  27.3% (17W-1D-46L, goals 82:144, 95%CI [17.9%,39.3%]) | jmp=3.2% bst=10.6%(bavg=14,avl=20%,bg=2.9/s[0.7B/9.1S],opp=27/25%,5.0/s[2.4B/7.9S]) hb=25.2% |str|=0.31 |pit|=0.17 car_cam=7.6% tog=4.1/m | 22.6s
+  vs wolvot-31           :  10.9% (7W-0D-57L, goals 65:174, 95%CI [5.4%,20.9%]) | jmp=3.3% bst=10.8%(bavg=13,avl=21%,bg=2.9/s[0.7B/9.2S],opp=24/38%,6.6/s[3.0B/8.9S]) hb=25.2% |str|=0.31 |pit|=0.18 car_cam=8.0% tog=3.9/m | 21.2s
+  vs kairo-pp            :   1.6% (1W-0D-63L, goals 29:280, 95%CI [0.3%,8.3%]) | jmp=2.9% bst=11.5%(bavg=14,avl=21%,bg=2.9/s[0.6B/9.9S],opp=34/52%,8.2/s[4.3B/8.4S]) hb=26.4% |str|=0.34 |pit|=0.15 car_cam=9.1% tog=5.3/m | 17.2s
+  vs nyx-399             :   1.6% (1W-0D-63L, goals 26:257, 95%CI [0.3%,8.3%]) | jmp=2.8% bst=10.7%(bavg=12,avl=20%,bg=2.7/s[0.6B/9.4S],opp=43/49%,9.0/s[5.0B/8.0S]) hb=26.4% |str|=0.34 |pit|=0.16 car_cam=10.1% tog=5.7/m | 16.2s
+  vs glaze-2s-147b       :   0.0% (0W-0D-64L, goals 30:298, 95%CI [0.0%,5.7%]) | jmp=3.0% bst=11.5%(bavg=14,avl=21%,bg=2.8/s[0.6B/9.8S],opp=41/35%,9.3/s[5.0B/8.3S]) hb=25.8% |str|=0.33 |pit|=0.16 car_cam=9.7% tog=6.1/m | 14.1s
+  vs mechanoid-latest    :   1.6% (1W-0D-63L, goals 24:328, 95%CI [0.3%,8.3%]) | jmp=2.9% bst=12.2%(bavg=15,avl=22%,bg=3.0/s[0.7B/10.0S],opp=24/38%,6.2/s[2.8B/9.5S]) hb=25.9% |str|=0.34 |pit|=0.16 car_cam=10.0% tog=7.0/m | 14.1s
+  vs requiem-v6-kx       :   0.0% (0W-0D-64L, goals 24:314, 95%CI [0.0%,5.7%]) | jmp=3.0% bst=12.2%(bavg=14,avl=23%,bg=3.1/s[0.7B/10.1S],opp=32/29%,6.4/s[3.1B/8.9S]) hb=26.2% |str|=0.33 |pit|=0.16 car_cam=9.3% tog=6.3/m | 16.4s
+  vs requv7-apex         :   0.0% (0W-0D-64L, goals 18:357, 95%CI [0.0%,5.7%]) | jmp=3.2% bst=12.5%(bavg=14,avl=22%,bg=3.0/s[0.6B/10.3S],opp=38/28%,7.2/s[3.6B/9.3S]) hb=25.4% |str|=0.32 |pit|=0.17 car_cam=9.7% tog=6.3/m | 15.3s

@@ -397,6 +397,9 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
     let mut total_events = parent_meta.total_events;
     let mut best_eval_score: f64;
     let mut best_snap = brain.params.snapshot_trainable(&env)?;
+    let mut best_events = total_events;
+    let mut best_updates = parent_meta.total_updates;
+    let mut best_sha = brain.params.weights_sha256_bf16(&env)?;
     let mut last_elo_est = 1500.0_f32;
     let total_wall_t0 = Instant::now();
 
@@ -1388,8 +1391,11 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             if eval_metric >= best_eval_score {
                 best_eval_score = eval_metric;
                 best_snap = brain.params.snapshot_trainable(&env)?;
+                best_events = total_events;
+                best_updates = parent_meta.total_updates + optim.step;
                 // Persist best checkpoint immediately so mid-run interrupts never lose the strongest mind!
                 let bsha = brain.params.weights_sha256_bf16(&env)?;
+                best_sha = bsha.clone();
                 let bmeta = LineageMetadata::child(
                     &parent_meta,
                     &args.stage_tag,
@@ -1599,18 +1605,82 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         }
     }
 
-    // Restore best-evaluated weights from this stage and write canonical stage checkpoint!
-    brain.params.restore_snapshot(&env, &best_snap)?;
+    // Keep the final trained weights unless `best_snap` statistically beats them head-to-head
+    // (95% Wilson CI upper bound < 50% on 64x120s), avoiding noisy early 24-game eval spikes
+    // overwriting hundreds of iterations of genuine progress — and record accurate event/update counts.
+    let live_sha = brain.params.weights_sha256_bf16(&env)?;
+    let (saved_events, saved_updates, restored_best) = if live_sha != best_sha && args.eval_every > 0 {
+        let mut live_ml = MergedLoopWeights::new(&env)?;
+        live_ml.refresh_from_brain(&env, &kernels, &brain, args.k_rollout)?;
+        let mut best_ml = MergedLoopWeights::new(&env)?;
+        best_ml.refresh_from_snapshot(
+            &env,
+            &kernels,
+            &brain.params.layout,
+            &best_snap,
+            args.k_rollout,
+        )?;
+        let h2h = gpu_eval_brain_vs_opponent(
+            env.clone(),
+            &kernels,
+            &brain,
+            &live_ml,
+            &GpuBrainOpponent::BrainSnapshot {
+                id: "stage-best".into(),
+                snap: &best_snap,
+                merged: &best_ml,
+                k_passes: args.k_rollout,
+                use_elite: true,
+            },
+            args.uniform_team_size.unwrap_or(2),
+            64,
+            120.0,
+            8,
+            args.k_rollout,
+            true,
+            false,
+            false,
+            args.seed ^ 0xF1FA_1234,
+        )?;
+        let restore = h2h.wilson_ci_high < 0.5;
+        let fmsg = format!(
+            "  [Final Select {}] live({}..) vs best({}..): {:.1}% ({}W-{}D-{}L, 95%CI [{:.1}%,{:.1}%]) -> {}",
+            args.stage_tag,
+            &live_sha[..8.min(live_sha.len())],
+            &best_sha[..8.min(best_sha.len())],
+            h2h.win_rate * 100.0,
+            h2h.wins,
+            h2h.draws,
+            h2h.losses,
+            h2h.wilson_ci_low * 100.0,
+            h2h.wilson_ci_high * 100.0,
+            if restore { "restore best_snap" } else { "keep final live weights" }
+        );
+        println!("{fmsg}");
+        log.log_line(&fmsg);
+        if restore {
+            brain.params.restore_snapshot(&env, &best_snap)?;
+            (best_events, best_updates, true)
+        } else {
+            (total_events, parent_meta.total_updates + optim.step, false)
+        }
+    } else {
+        (total_events, parent_meta.total_updates + optim.step, false)
+    };
     let final_sha = brain.params.weights_sha256_bf16(&env)?;
     let final_meta = LineageMetadata::child(
         &parent_meta,
         &args.stage_tag,
         final_sha,
-        total_events,
-        parent_meta.total_updates + optim.step,
+        saved_events,
+        saved_updates,
         format!(
-            "Stage {} completed | iters={} | best_eval={:.3} | elo_est={:.0}",
-            args.stage_tag, args.iterations, best_eval_score, last_elo_est
+            "Stage {} completed | iters={} | source={} | best_eval={:.3} | elo_est={:.0}",
+            args.stage_tag,
+            args.iterations,
+            if restored_best { "best_snap" } else { "final_live" },
+            best_eval_score,
+            last_elo_est
         ),
     );
     let (bytes, sha) = save_bf16_checkpoint(&env, &brain.params, &final_meta, &args.out_ckpt)?;

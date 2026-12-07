@@ -1,0 +1,6 @@
+=== eval-vs checkpoints/anchor_s3_scale_v5_i0240.thrv (stage=S3, sha=3fb5dfe5076910de.., ev=227103680) | profile=elite | execution=deterministic | 2v2 128x120s K=2 ===
+  vs ckpt:rolling_s3_i0240(251M ev)    :  48.4% (62W-0D-66L, goals 246:258, 95%CI [40.0%,57.0%]) | 47.4s
+  vs ckpt:rolling_s3_i0360(263M ev)    :  39.8% (51W-0D-77L, goals 236:284, 95%CI [31.8%,48.5%]) | 48.9s
+  vs ckpt:rolling_s3_i0400(267M ev)    :  43.0% (55W-0D-73L, goals 237:295, 95%CI [34.7%,51.6%]) | 55.2s
+  vs ckpt:rolling_s3_i0440(271M ev)    :  42.2% (54W-0D-74L, goals 255:285, 95%CI [34.0%,50.8%]) | 52.7s
+  vs ckpt:rolling_s3_i0480(275M ev)    :  40.6% (52W-0D-76L, goals 224:283, 95%CI [32.5%,49.3%]) | 49.8s

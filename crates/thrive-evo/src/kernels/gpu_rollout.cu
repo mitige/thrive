@@ -460,11 +460,11 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     float cxy = sqrtf(cvx*cvx + cvy*cvy);
                     float dir_cos = (pxy > 200.0f && cxy > 200.0f) ? ((pvx*cvx + pvy*cvy) / (pxy*cxy)) : 0.0f;
                     if (lat_v < 150.0f && dir_cos > 0.985f) {
-                        canon_r -= 0.008f;
+                        canon_r -= 0.011f;
                     } else if (lat_v < 450.0f && cspd > 350.0f) {
                         // Gentle drag guard against lazy wide-arc handbrake sliding (leaves sharp
                         // powerslide cuts lat_v >= 450, slow pivots, and wavedashes penalty-free!).
-                        canon_r -= 0.006f;
+                        canon_r -= 0.009f;
                     }
                 }
 
@@ -527,7 +527,7 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                         }
                         float cap_b = has_teammate ? 42.0f : 22.0f;
                         float hunger = 0.25f + 0.75f * clampf((cap_b - cboost) / cap_b, 0.0f, 1.0f);
-                        canon_r += 0.020f * hunger * clampf(best_v, 0.0f, 1.0f);
+                        canon_r += 0.055f * hunger * clampf(best_v, 0.0f, 1.0f);
                     }
                 }
             }
