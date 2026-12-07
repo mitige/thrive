@@ -473,32 +473,35 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                     canon_r -= 0.005f;
                 }
 
-                // 6. Balanced concave + linear pad-pickup-ONLY credit keyed strictly on real pad
-                //    pickups (`!prev_demo && boost_gain > 0.5f`, zero demo-respawn credit, zero burn
-                //    penalty, zero reward at full 100 boost). Pure sqrt over-weighted small pads 2.9x
-                //    per boost unit (`0.6B/9.7S` per min vs SSL bosses' `2.3-5.0B/8.2S`!). Hybrid
-                //    0.55*d_sqrt + 0.55*(gain/100) gives: 0->12 small = +0.257, 12->100 big = +0.843
-                //    (3.3x small), 33->100 kickoff corner big = +0.603, 0->100 big = +1.10.
+                // 6. Big-orb-prioritized pad-pickup-ONLY credit keyed strictly on real pad pickups
+                //    (`!prev_demo && boost_gain > 0.5f`, zero demo-respawn credit, zero burn penalty,
+                //    zero reward at full 100 boost). thrive already beats all SSL bosses on small pads
+                //    (9.5-10.6 vs 7.9-9.3 S/min) while trailing 3.5-8x on big 100-orbs (0.6-0.8 vs
+                //    2.4-5.0 B/min): keep small pads gentle (0.18*d_sqrt, +0.062 at 0->12) and reward
+                //    genuine big orbs (`boost_gain > 12.5`) strongly (0.40*d_sqrt + 1.40*gain/100:
+                //    33->100 kickoff corner orb = +1.11, 0->100 = +1.80, still <18% of +-10 goal).
                 //    Strictly 0.0 in S4/S5 & ALL T4 trap audits!
                 if (!prev_demo && boost_gain > 0.5f) {
                     float post_b = clampf(cboost, 0.0f, 100.0f);
                     float pre_pad = clampf(post_b - boost_gain, 0.0f, 100.0f);
-                    float d_bpot = sqrtf(post_b / 100.0f) - sqrtf(pre_pad / 100.0f);
+                    float d_bpot = fmaxf(sqrtf(post_b / 100.0f) - sqrtf(pre_pad / 100.0f), 0.0f);
                     float lin_gain = clampf(boost_gain / 100.0f, 0.0f, 1.0f);
-                    if (d_bpot > 0.0f || lin_gain > 0.0f) {
-                        canon_r += 0.55f * fmaxf(d_bpot, 0.0f) + 0.55f * lin_gain;
+                    if (boost_gain > 12.5f) {
+                        canon_r += 0.40f * d_bpot + 1.40f * lin_gain;
+                    } else if (d_bpot > 0.0f) {
+                        canon_r += 0.18f * d_bpot;
                     }
                 }
 
                 // 7. Exact KS-5 symmetric off-ball low-boost active big-orb routing bridge (breaks the
-                //    0.6B/m vs SSL bosses' 2.3-5.0B/m exploration deadlock without touching 1st-man
+                //    0.6B/m vs SSL bosses' 2.4-5.0B/m exploration deadlock without touching 1st-man
                 //    ball challenges or inducing full-boost pad-orbiting!). Targets only currently
                 //    ACTIVE big 100-orbs on the defensive side of the ball (`pad_y*sign <= cby*sign + 900`),
                 //    taking max(v_pad) across exact distance ties (e.g. equidistant left/right corner
                 //    orbs on straight-back kickoff). Strictly 0.0 in S4/S5 & ALL T4 trap audits!
                 int offball_need_orb = (on_gnd && !prev_demo) && (
-                    (has_teammate && !is_first_man && cboost < 42.0f && ball_d > 1050.0f) ||
-                    (!has_teammate && cboost < 22.0f && ball_d > 1800.0f && (cby * sign) > (cpy * sign))
+                    (has_teammate && !is_first_man && cboost < 45.0f && ball_d > 1050.0f) ||
+                    (!has_teammate && cboost < 26.0f && ball_d > 1750.0f && (cby * sign) > (cpy * sign))
                 );
                 if (offball_need_orb) {
                     const int big_idx[6] = { 3, 4, 15, 18, 29, 30 };
@@ -525,9 +528,9 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                                 if (vp > best_v) best_v = vp;
                             }
                         }
-                        float cap_b = has_teammate ? 42.0f : 22.0f;
+                        float cap_b = has_teammate ? 45.0f : 26.0f;
                         float hunger = 0.25f + 0.75f * clampf((cap_b - cboost) / cap_b, 0.0f, 1.0f);
-                        canon_r += 0.055f * hunger * clampf(best_v, 0.0f, 1.0f);
+                        canon_r += 0.065f * hunger * clampf(best_v, 0.0f, 1.0f);
                     }
                 }
             }

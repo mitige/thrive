@@ -1,0 +1,6 @@
+=== eval-vs checkpoints/runs/s3_scale_v7/rolling_s3_i0440.thrv (stage=S3, sha=11e1dc415bab6131.., ev=319898560) | profile=elite | execution=deterministic | 2v2 64x120s K=2 ===
+  vs supersonic-tactical : 100.0% (64W-0D-0L, goals 404:3, 95%CI [94.3%,100.0%]) | jmp=3.0% bst=14.0%(bavg=11,avl=30%,bg=3.4/s[0.9B/10.3S],opp=16/18%,4.4/s[1.7B/8.8S]) hb=17.5% |str|=0.35 |pit|=0.16 car_cam=5.4% tog=2.6/m | 12.9s
+  vs nyxcontinuos-test   : 100.0% (64W-0D-0L, goals 542:17, 95%CI [94.3%,100.0%]) | jmp=2.6% bst=17.2%(bavg=13,avl=32%,bg=4.0/s[0.9B/13.1S],opp=37/11%,2.3/s[0.8B/7.1S]) hb=13.2% |str|=0.33 |pit|=0.13 car_cam=3.4% tog=1.5/m | 13.4s
+  vs nyx-399             :   3.1% (2W-0D-62L, goals 32:240, 95%CI [0.9%,10.7%]) | jmp=2.7% bst=11.1%(bavg=10,avl=25%,bg=2.8/s[0.6B/9.4S],opp=43/48%,9.1/s[5.2B/7.7S]) hb=23.9% |str|=0.36 |pit|=0.15 car_cam=5.8% tog=2.7/m | 14.8s
+  vs mechanoid-latest    :   0.0% (0W-0D-64L, goals 17:327, 95%CI [0.0%,5.7%]) | jmp=2.8% bst=12.2%(bavg=11,avl=25%,bg=2.9/s[0.6B/10.0S],opp=24/38%,6.0/s[2.7B/9.3S]) hb=24.5% |str|=0.35 |pit|=0.16 car_cam=5.7% tog=3.3/m | 14.0s
+  vs requiem-v6-kx       :   1.6% (1W-0D-63L, goals 36:308, 95%CI [0.3%,8.3%]) | jmp=2.8% bst=12.6%(bavg=12,avl=26%,bg=3.1/s[0.7B/10.0S],opp=32/28%,6.3/s[3.0B/9.1S]) hb=23.2% |str|=0.35 |pit|=0.15 car_cam=4.3% tog=1.9/m | 17.3s
