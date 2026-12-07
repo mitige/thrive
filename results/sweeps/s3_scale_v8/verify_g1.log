@@ -1,0 +1,10 @@
+  [S0 Mirror G1] val_arenas=49 tr=1400/cls va=400/cls | heldout_acc=0.8313 | ks5_data_shuf=0.2524 ks5_synth_shuf=0.2365 pass=true
+# Gate G1 Verification Audit
+
+- **Checkpoint:** `checkpoints/runs/s3_scale_v8/stage_final.thrv` (`stage=S3`, `sha=6a846fccb6fda81f36b1b41d6494383b7250a9fb42b8d96b8a3a2f005b134801`, `total_events=366193600`)
+- **Wall-Clock:** `47.1 s` | **Peak NVML VRAM:** `5032.9 MiB` | **Energy:** `3569.8 J`
+- **World Model Held-Out Cosine:** `0.9426` (`>= 0.94`: PASS) | **Pred Std Min:** `0.0682` (`> 0.03`: PASS)
+- **Zero-Leakage NeuralSelfMirror Held-Out Acc:** `0.831` (`>= 0.85`: FAIL) | **KS-5 Shuffled Acc:** `0.252` (`0.22..=0.28`: PASS)
+- **Full 300-s 2v2 vs SupersonicTacticalBot (`Profile::elite()`):** `100.0%` (`40W-0D-0L`, goals `560:4`, 95% CI `[91.2%, 100.0%]`, car-cam `6.4%`, toggles `3.4/min`)
+- **Gate G1 Status:** **FAIL**
+

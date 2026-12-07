@@ -419,8 +419,10 @@ impl NeuralSelfMirror {
         let mut feat = [0.0f32; MIRROR_FEAT_DIM];
         feat[..MIRROR_JL_DIM].copy_from_slice(proj_24);
 
-        feat[24] = clean_f32(input.entropy_h).clamp(0.0, 4.0) / 4.0;
-        feat[25] = clean_f32(input.entropy_g).clamp(0.0, 4.0) / 4.0;
+        // Preserve signed continuous Beta differential entropy (negative for sharp S2/S3 policies,
+        // e.g. -3..0) alongside positive discrete entropy instead of zero-clamping sharp states.
+        feat[24] = (clean_f32(input.entropy_h) / 4.0).clamp(-1.5, 1.5);
+        feat[25] = (clean_f32(input.entropy_g) / 4.0).clamp(-1.5, 1.5);
         feat[26] = clean_f32(input.pass_kl).clamp(0.0, 2.0);
         feat[27] = (clean_f32(input.k_used) / 12.0).clamp(0.0, 2.0);
         feat[28] = (clean_f32(input.event_rate_hz) / 60.0).clamp(0.0, 2.0);

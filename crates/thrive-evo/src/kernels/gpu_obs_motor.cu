@@ -755,6 +755,13 @@ __device__ __forceinline__ M3 sym_rot(M3 r, bool inv_t, bool mir_x) {
     return m3_from_cols(c0, c1, c2);
 }
 
+__device__ __forceinline__ float norm_obs_age(float age) {
+    // Matches thrive_obs::tokenizer::norm_obs_age bit-for-bit: prevents unseen entity tokens
+    // (20..300 s rallies) from flooding per-type RMSNorm and crushing [-1, 1] geometry.
+    float a = logf(1.0f + fmaxf(age, 0.0f)) / 3.4339871f;
+    return czero(clampf(a, 0.0f, 1.5f));
+}
+
 __device__ __forceinline__ void write_fourier_age(float age, float* out8) {
     float a = logf(1.0f + fmaxf(age, 0.0f));
     #pragma unroll
@@ -1741,7 +1748,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         t[24] = czero(vdot(e2b, lat_ax) / FIELD_HALF_W);
         t[25] = czero(vlen(e2b) / (FIELD_HALF_L * 2.0f));
         t[26] = ball_in_fov ? 1.0f : 0.0f;
-        t[27] = czero(ball_age);
+        t[27] = norm_obs_age(ball_age);
         for (int k = 0; k < 8; ++k) { t[28 + k] = b_four[k]; t[60 + k] = b_four[k]; }
         t[36] = 1.0f;
         mk_base[1] = 1u;
@@ -1784,7 +1791,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         t[18] = czero(vlen(vsub(sp, own_goal)) / (FIELD_HALF_L * 2.0f));
         t[19] = czero(vlen(vsub(sp, opp_goal)) / (FIELD_HALF_L * 2.0f));
         t[26] = ball_in_fov ? 1.0f : 0.0f;
-        t[27] = czero(ball_age);
+        t[27] = norm_obs_age(ball_age);
         for (int k = 0; k < 8; ++k) { t[28 + k] = b_four[k]; t[60 + k] = b_four[k]; }
         t[37 + s_idx] = 1.0f;
         mk_base[tok] = 1u;
@@ -1975,7 +1982,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
             t[29] = czero(vlen(vsub(rec.pos, ego_pos)) / (FIELD_HALF_L * 2.0f));
             t[30] = czero(rec.steadiness);
             t[31] = rec.in_fov ? 1.0f : 0.0f;
-            t[32] = czero(rec.obs_age);
+            t[32] = norm_obs_age(rec.obs_age);
             for (int k = 0; k < 8; ++k) { t[33 + k] = f_age[k]; t[60 + k] = f_age[k]; }
             mk_base[tok] = 1u;
         }
@@ -2046,7 +2053,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         t[8] = pad.is_active ? 1.0f : 0.0f;
         t[9] = czero(clampf(pad.cooldown / 10.0f, 0.0f, 1.0f));
         t[10] = pad.in_fov ? 1.0f : 0.0f;
-        t[11] = czero(pad.obs_age);
+        t[11] = norm_obs_age(pad.obs_age);
         for (int k = 0; k < 8; ++k) { t[12 + k] = f_age[k]; t[60 + k] = f_age[k]; }
         mk_base[tok] = 1u;
     }
@@ -2090,7 +2097,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
             t[10] = czero(near_d / (FIELD_HALF_L * 2.0f));
             t[11] = 1.0f;
         }
-        t[12] = czero(m_age);
+        t[12] = norm_obs_age(m_age);
         for (int k = 0; k < 8; ++k) { t[13 + k] = f_age[k]; t[60 + k] = f_age[k]; }
         mk_base[tok] = 1u;
     }
@@ -2154,7 +2161,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         float f_age[8]; write_fourier_age(w[2], f_age);
         t[0] = (w[1] > 0.5f) ? 1.0f : 0.0f;
         t[1] = czero(w[3]);
-        t[2] = czero(w[2]);
+        t[2] = norm_obs_age(w[2]);
         t[3] = 1.0f;
         for (int k = 0; k < 8; ++k) { t[4 + k] = f_age[k]; t[60 + k] = f_age[k]; }
         for (int k = 0; k < 48; ++k) t[12 + k] = czero(w[4 + k]);

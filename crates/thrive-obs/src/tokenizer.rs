@@ -51,6 +51,19 @@ pub enum EntityType {
     WorkingMemory = 7,
 }
 
+/// Log-warped bounded scalar staleness matching [`fourier_staleness_encode`] so unseen entity
+/// tokens (`obs_age_secs` reaching `20..300 s` during long rallies) never flood per-type
+/// `RMSNorm` and crush normalized `[-1, 1]` geometry (`BigPad`, `SmallPadZone`, `Teammate`,
+/// `Opponent`, `Ball`, `WorkingMemory`). Maps `0 s -> 0.0`, `1 s -> 0.202`, `3 s -> 0.404`,
+/// `10 s -> 0.698`, `30 s -> 1.000`, `120 s -> 1.397` (clamped to `[0.0, 1.5]`).
+/// Raw seconds remain untouched in `obs.obs_ages` and inside `fourier_staleness_encode`.
+#[inline]
+pub fn norm_obs_age(obs_age_secs: f32) -> f32 {
+    const LN_31: f32 = 3.433_987_1;
+    let a = (1.0_f32 + obs_age_secs.max(0.0)).ln() / LN_31;
+    canonical_zero(a.clamp(0.0, 1.5))
+}
+
 /// Continuous Fourier staleness encoding `phi(obs_age_secs)` for 110° FOV memory age (`Spec 02 §2.2`).
 ///
 /// Uses log-warped time `a = ln(1 + max(obs_age_secs, 0))` across 4 octave frequencies
@@ -523,7 +536,7 @@ pub fn build_canonical_observation(
         t[24] = canonical_zero((ego_pos - ball_pos).dot(lateral_axis) / FIELD_HALF_WIDTH);
         t[25] = canonical_zero(ego_pos.distance(ball_pos) / (FIELD_HALF_LENGTH * 2.0));
         t[26] = if ball_in_fov { 1.0 } else { 0.0 };
-        t[27] = canonical_zero(ball_age);
+        t[27] = norm_obs_age(ball_age);
         t[28..36].copy_from_slice(&ball_fourier);
         // Slice selector one-hot: current ball = slot 0
         t[36] = 1.0;
@@ -558,7 +571,7 @@ pub fn build_canonical_observation(
         t[18] = canonical_zero(slice.pos.distance(own_goal) / (FIELD_HALF_LENGTH * 2.0));
         t[19] = canonical_zero(slice.pos.distance(opp_goal) / (FIELD_HALF_LENGTH * 2.0));
         t[26] = if ball_in_fov { 1.0 } else { 0.0 };
-        t[27] = canonical_zero(ball_age);
+        t[27] = norm_obs_age(ball_age);
         t[28..36].copy_from_slice(&ball_fourier);
         t[37 + s_idx] = 1.0;
 
@@ -701,7 +714,7 @@ pub fn build_canonical_observation(
         t[29] = canonical_zero(rec.pos.distance(ego_pos) / (FIELD_HALF_LENGTH * 2.0));
         t[30] = canonical_zero(rec.steadiness);
         t[31] = if rec.in_fov { 1.0 } else { 0.0 };
-        t[32] = canonical_zero(rec.obs_age_secs);
+        t[32] = norm_obs_age(rec.obs_age_secs);
         t[33..41].copy_from_slice(&f_age);
 
         obs.valid_mask[tok_idx] = 1.0;
@@ -772,7 +785,7 @@ pub fn build_canonical_observation(
         t[8] = if pad.is_active { 1.0 } else { 0.0 };
         t[9] = canonical_zero((pad.cooldown / 10.0).clamp(0.0, 1.0));
         t[10] = if pad.in_fov { 1.0 } else { 0.0 };
-        t[11] = canonical_zero(pad.obs_age_secs);
+        t[11] = norm_obs_age(pad.obs_age_secs);
         t[12..20].copy_from_slice(&f_age);
 
         obs.valid_mask[tok_idx] = 1.0;
@@ -854,7 +867,7 @@ pub fn build_canonical_observation(
             t[10] = canonical_zero(nearest_dist / (FIELD_HALF_LENGTH * 2.0));
             t[11] = 1.0;
         }
-        t[12] = canonical_zero(mean_age);
+        t[12] = norm_obs_age(mean_age);
         t[13..21].copy_from_slice(&f_age);
 
         obs.valid_mask[tok_idx] = 1.0;
@@ -952,7 +965,7 @@ pub fn build_canonical_observation(
         let t = &mut obs.tokens[tok_idx];
         t[0] = if wm.is_intention_cue { 1.0 } else { 0.0 };
         t[1] = canonical_zero(wm.confidence);
-        t[2] = canonical_zero(wm.age_secs);
+        t[2] = norm_obs_age(wm.age_secs);
         t[3] = 1.0; // slot valid
         t[4..12].copy_from_slice(&f_age);
         for k in 0..48 {
