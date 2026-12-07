@@ -379,7 +379,9 @@ impl NeuralSelfMirror {
         Self {
             projection: FixedJlProjection::default_512_to_24(seed),
             lr: lr.max(1e-5),
-            weight_decay: 5e-4,
+            // Applied per sample in `observe_and_update` (`w *= 1 - wd`): 5e-4 erased 93.9% of
+            // weights per 5,600-sample pass (`0.9995^5600 = 0.061`); 2e-5 gives ~10.6%/pass L2.
+            weight_decay: 2e-5,
             huber_delta: 0.5,
             craving_gain: 3.5,
             w_cls: vec![0.0; BehaviorClass::COUNT * MIRROR_FEAT_DIM],

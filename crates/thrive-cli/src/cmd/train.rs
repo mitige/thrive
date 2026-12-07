@@ -268,7 +268,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 g = g.mutated(&priors, stage, &mut rng);
             }
             let lr_m = if m == 0 { 1.0 } else { 0.70 + 0.65 * rng.next_f32() };
-            let ent_m = if m == 0 { 1.0 } else { 0.60 + 0.85 * rng.next_f32() };
+            let ent_m = if m == 0 { 1.0 } else { 0.85 + 0.55 * rng.next_f32() };
             let caps_m = if m == 0 { 1.0 } else { 0.70 + 0.65 * rng.next_f32() };
             pbt_minds.push(PbtMind {
                 id: m,
@@ -1526,7 +1526,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                     pbt_minds[next_mind].weights_bf16 = leader_w;
                     pbt_minds[next_mind].genome = child_g;
                     pbt_minds[next_mind].lr_mult = jitter(&mut rng, l_lr, 0.72, 1.22);
-                    pbt_minds[next_mind].ent_mult = jitter(&mut rng, l_ent, 0.65, 1.25);
+                    pbt_minds[next_mind].ent_mult = jitter(&mut rng, l_ent, 0.88, 1.40);
                     pbt_minds[next_mind].caps_mult = jitter(&mut rng, l_caps, 0.75, 1.30);
                 }
                 active_mind = next_mind;

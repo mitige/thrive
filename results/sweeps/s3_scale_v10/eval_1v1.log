@@ -1,0 +1,3 @@
+=== eval-vs checkpoints/runs/s3_scale_v10/stage_final.thrv (stage=S3, sha=b5be2880e3859261.., ev=444683200) | profile=elite | execution=deterministic | 1v1 64x120s K=2 ===
+  vs pluto-v1-1s         :   6.2% (4W-0D-60L, goals 103:301, 95%CI [2.5%,15.0%]) | jmp=2.9% bst=16.4%(bavg=8,avl=42%,bg=4.1/s[0.8B/14.1S],opp=28/31%,6.7/s[3.1B/10.5S]) hb=14.8% |str|=0.36 |pit|=0.17 car_cam=2.7% tog=1.8/m | 10.8s
+  vs wolvot-31           :   3.1% (2W-0D-62L, goals 47:252, 95%CI [0.9%,10.7%]) | jmp=3.0% bst=13.8%(bavg=8,avl=39%,bg=3.5/s[0.7B/12.0S],opp=35/38%,8.6/s[4.1B/10.5S]) hb=15.5% |str|=0.37 |pit|=0.17 car_cam=3.7% tog=3.2/m | 10.4s

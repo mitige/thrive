@@ -1,0 +1,2 @@
+=== eval-vs checkpoints/anchor_s3_scale_v9_i0360.thrv (stage=S3, sha=517b011ae4a375ff.., ev=399832000) | profile=elite | execution=deterministic | 2v2 128x120s K=2 ===
+  vs ckpt:stage_final(444M ev)         :  43.0% (54W-2D-72L, goals 217:250, 95%CI [34.7%,51.6%]) | 50.6s
