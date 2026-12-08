@@ -411,7 +411,9 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             Stage::Gestation | Stage::Birth | Stage::Infancy | Stage::Childhood => {
                 vec!["supersonic-tactical", "pluto-v1-1s"]
             }
-            Stage::SchoolAge => vec!["supersonic-tactical", "pluto-v1-1s", "kairo-pp"],
+            Stage::SchoolAge => {
+                vec!["supersonic-tactical", "pluto-v1-1s", "wolvot-31", "kairo-pp"]
+            }
             Stage::Adolescence | Stage::Adulthood => vec!["glaze-2s-147b", "requv7-apex"],
         };
         for pid in init_probes {
@@ -579,6 +581,7 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         let pick_pfsp_boss = |rng: &mut SplitMix64, pfsp: &HashMap<String, f64>| -> String {
             let sup_wr = pfsp.get("supersonic-tactical").copied().unwrap_or(0.50);
             let pluto_wr = pfsp.get("pluto-v1-1s").copied().unwrap_or(0.05);
+            let wolvot_wr = pfsp.get("wolvot-31").copied().unwrap_or(0.05);
             let kairo_wr = pfsp.get("kairo-pp").copied().unwrap_or(0.05);
             let weights: Vec<f64> = boss_ids
                 .iter()
@@ -600,45 +603,16 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                                 _ => 0.15,
                             };
                         }
-                    } else if matches!(stage, Stage::SchoolAge) {
-                        if sup_wr < 0.72 {
-                            return match id.as_str() {
-                                "supersonic-tactical" => 5.0,
-                                "nyxcontinuos-test" => 1.5,
-                                "pluto-v1-1s" => 0.5,
-                                _ => 0.0,
-                            };
-                        } else if pluto_wr < 0.15 {
-                            // Once supersonic/nyxc are solved (>=85%), challenge with pluto/wolvot/kairo
-                            // while 70% of arenas run balanced 50/50 self-play + rolling hist!
-                            return match id.as_str() {
-                                "pluto-v1-1s" => 4.5,
-                                "wolvot-31" => 3.5,
-                                "kairo-pp" => 1.2,
-                                "nyx-399" => 0.3,
-                                "nyxcontinuos-test" => 0.2,
-                                "supersonic-tactical" => 0.2,
-                                _ => 0.0,
-                            };
-                        } else if pluto_wr < 0.72 {
-                            return match id.as_str() {
-                                "pluto-v1-1s" => 4.5,
-                                "wolvot-31" => 3.5,
-                                "kairo-pp" => 1.6,
-                                "nyx-399" => 0.4,
-                                "glaze-2s-147b" => 0.2,
-                                "nyxcontinuos-test" => 0.2,
-                                _ => 0.0,
-                            };
-                        } else if kairo_wr < 0.72 {
-                            return match id.as_str() {
-                                "kairo-pp" => 3.8,
-                                "nyx-399" => 3.4,
-                                "pluto-v1-1s" | "wolvot-31" => 1.2,
-                                "mechanoid-latest" => 1.2,
-                                _ => 0.05,
-                            };
-                        }
+                    } else if matches!(stage, Stage::SchoolAge)
+                        && let Some(w) = school_age_pfsp_weight(
+                            id.as_str(),
+                            sup_wr,
+                            pluto_wr,
+                            wolvot_wr,
+                            kairo_wr,
+                        )
+                    {
+                        return w;
                     }
                     let w = 1.0 - pfsp.get(id).copied().unwrap_or(0.25);
                     let apex_boost = if id == REQUV7_APEX_ID { 1.8 } else { 1.0 };
@@ -1711,6 +1685,75 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
     Ok(())
 }
 
+/// Progressive frontier PFSP boss sampling weights for `Stage::SchoolAge` (`S2`/`S3`).
+///
+/// Includes a `wolvot_wr < 0.72` bridge once `pluto_wr >= 0.72` so `wolvot-31` and
+/// `glaze-2s-147b` stay well-sampled instead of being starved when pushing into `kairo`/`nyx`
+/// (verified by `s3_scale_v18`, where dropping `wolvot` to `1.2` and `glaze` to `0.05` cost
+/// `-133` GD vs `wolvot` while lifting `kairo` in-run wins `2.75x`).
+pub(crate) fn school_age_pfsp_weight(
+    id: &str,
+    sup_wr: f64,
+    pluto_wr: f64,
+    wolvot_wr: f64,
+    kairo_wr: f64,
+) -> Option<f64> {
+    if sup_wr < 0.72 {
+        Some(match id {
+            "supersonic-tactical" => 5.0,
+            "nyxcontinuos-test" => 1.5,
+            "pluto-v1-1s" => 0.5,
+            _ => 0.0,
+        })
+    } else if pluto_wr < 0.15 {
+        Some(match id {
+            "pluto-v1-1s" => 4.5,
+            "wolvot-31" => 3.5,
+            "kairo-pp" => 1.2,
+            "nyx-399" => 0.3,
+            "nyxcontinuos-test" => 0.2,
+            "supersonic-tactical" => 0.2,
+            _ => 0.0,
+        })
+    } else if pluto_wr < 0.72 {
+        Some(match id {
+            "pluto-v1-1s" => 4.0,
+            "wolvot-31" => 3.5,
+            "kairo-pp" => 1.8,
+            "nyx-399" => 0.6,
+            "glaze-2s-147b" => 0.6,
+            "nyxcontinuos-test" => 0.1,
+            _ => 0.0,
+        })
+    } else if wolvot_wr < 0.72 {
+        Some(match id {
+            "wolvot-31" => 3.2,
+            "kairo-pp" => 2.4,
+            "pluto-v1-1s" => 2.2,
+            "nyx-399" => 1.8,
+            "glaze-2s-147b" => 1.8,
+            "mechanoid-latest" => 0.6,
+            "requiem-v6-kx" => 0.25,
+            "requv7-apex" => 0.15,
+            _ => 0.0,
+        })
+    } else if kairo_wr < 0.72 {
+        Some(match id {
+            "kairo-pp" => 3.2,
+            "nyx-399" => 3.0,
+            "glaze-2s-147b" => 2.4,
+            "mechanoid-latest" => 1.4,
+            "wolvot-31" => 1.0,
+            "pluto-v1-1s" => 0.6,
+            "requiem-v6-kx" => 0.6,
+            "requv7-apex" => 0.4,
+            _ => 0.0,
+        })
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GpuTrainArgs, GpuTrainConfig};
@@ -1785,5 +1828,23 @@ mod tests {
     fn gpu_train_config_rejects_unknown_and_run_specific_keys() {
         assert!(serde_json::from_str::<GpuTrainConfig>(r#"{"n_arena": 256}"#).is_err());
         assert!(serde_json::from_str::<GpuTrainConfig>(r#"{"resume": "x.thrv"}"#).is_err());
+    }
+
+    #[test]
+    fn school_age_pfsp_bridge_keeps_wolvot_and_glaze_active() {
+        use super::school_age_pfsp_weight as w;
+        assert_eq!(w("supersonic-tactical", 0.50, 0.0, 0.0, 0.0), Some(5.0));
+        assert_eq!(w("pluto-v1-1s", 1.0, 0.10, 0.0, 0.0), Some(4.5));
+        assert_eq!(w("glaze-2s-147b", 1.0, 0.60, 0.40, 0.05), Some(0.6));
+        // Frontier bridge: pluto solved (>= 0.72), wolvot still climbing (< 0.72)
+        assert_eq!(w("wolvot-31", 1.0, 0.76, 0.55, 0.08), Some(3.2));
+        assert_eq!(w("glaze-2s-147b", 1.0, 0.76, 0.55, 0.08), Some(1.8));
+        assert_eq!(w("kairo-pp", 1.0, 0.76, 0.55, 0.08), Some(2.4));
+        assert_eq!(w("supersonic-tactical", 1.0, 0.76, 0.55, 0.08), Some(0.0));
+        // Upper Tier-3/4 band once both pluto and wolvot >= 0.72
+        assert_eq!(w("kairo-pp", 1.0, 0.85, 0.75, 0.20), Some(3.2));
+        assert_eq!(w("glaze-2s-147b", 1.0, 0.85, 0.75, 0.20), Some(2.4));
+        // Full quadratic PFSP once kairo >= 0.72
+        assert_eq!(w("requv7-apex", 1.0, 0.90, 0.85, 0.75), None);
     }
 }
