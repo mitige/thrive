@@ -566,3 +566,13 @@ Limitations: replicated inputs are quantized and update at only ~5–14 Hz, so i
     - **`i0500` (`832.30M` ev, kept):** `82.5/512 (475:1,711, GD -1,236)`, `car_cam 4.9–7.6% (2.3–4.5 tog/m)`, `hb 15.0–23.6%`, `supersonic 1.5 B/m`.
     - `i0450` (pruned): `66.0/512 (456:1,741, GD -1,285)`.
 - **Next (`s3_scale_v21` — pushing straight toward `900M` ev / `7.2B` ticks!):** resume **`anchor_s3_scale_v20_i0600.thrv`** (`841.27M → ~895.1M` ev / `7.16B` ticks), `0836733` balanced PFSP bridge, `600` iters, `B=512 T=64 mb=384 ep=2`, `lr=8.5e-5`, `kl_lr_max=1.35`, `ent_coef=0.00155`, `sp_frac=0.44`, `--seed 2026120807`.
+
+### Scaled S3 Block 21 (`s3_scale_v21`, `0836733`, IN PROGRESS — `i0278/600`, `866.20M` ev / `6.930B` ticks — **`nyx 16.7%` (`4W-20L`!), `kairo 5.0%` (`5/5` blocks, `15:63` low GA!), `1.2–1.4 B/m` every block, `1,607` GA!**)
+- Config: `0836733` balanced PFSP bridge resuming `anchor_s3_scale_v20_i0600.thrv` (`841.27M` ev, SHA `62ff60f80d504592…`), `600` iters (`→ ~895.1M` ev / `7.16B` ticks), `B=512 T=64 mb=384 ep=2`, `lr=8.5e-5`, `kl_lr_max=1.35`, `ent_coef=0.00155`, `sp_frac=0.44`, `--seed 2026120807`. **Uninterrupted `attempt 1/40`, zero `KS-2` trips (`4,958` consecutive `B=512` iters across `v13–v21` with `0` aborts!), `5,405.0 s` to `i0278`, VRAM `6,616–7,991 MiB` (`7,603 MiB` live, `64.4°C`, `145.2 W`), `EV=+0.78`, `wm=0.0086`, `ent=-1.57`, `kl=0.0076`, `clp=0.06`, `lrm=0.77`, `gn=0.84`, `ks=0.000`.** `checkpoints/` at `1,241,088,910 B` (`1.16 GiB`, projected peak `1.24 GiB << 1.50 GiB`).
+- **Pre-run `16×60 s` baseline:** `supersonic 100.0% (51:0)`, `pluto 43.8% (13:15)`, `wolvot 37.5% (11:15)`, **`kairo 6.2% (1-15, 9:38 — >2× prior GF!)`**.
+- **In-run `600`-game midpoint (`5` blocks `i0050..i0250`, `120g`/boss — `+26 GD`, `-59 GA`, `+1.50 pp` vs `v20` `600g` midpoint!):**
+  - **`kairo-pp`: `5.0%` (`6W-114L`, `5/5` blocks with a win!, `57:401 = 3.34 GA/g, GD -344`; `i0050` **`8.3% 15:63` all-time low GA!**)**.
+  - **`nyx-399`: `6.7%` (`8W-112L, 60:384, GD -324`; `i0100` **`16.7% 4W-20L, 18:77` new `24g` record!**, `i0200 12.5%` `5/5` SSL sweep!)**.
+  - `pluto-v1-1s`: `56.2% (67-1-52, 236:171 = 1.42 GA/g, +65 GD vs v20 +43)` | `wolvot-31`: `40.4% (48-1-71, 174:213, -39 GD; i0050 58.3% 48:36)` | `glaze-2s-147b`: `3.3% (4-116, 65:438; i0050 8.3%)` | `hist-S3`: `39.2% (193:232)`.
+  - **5-SSL `600g` total:** **`22.33%` (`133W-2D-465L`, `592:`**`1,607 GA = 2.68 GA/g`**`, GD -1,015 vs v20 -1,041`)**.
+  - **Big orbs locked at `1.2–1.4 B/m` on EVERY block** (`1.3B / 1.4B / 1.2B / 1.2B / 1.4B`), **`hb 19.7–23.9%`**, and **`car_cam 8.0% / 5.1 tog/m`** at `i0250`! Flag `i0050`, `i0100`, `i0200`, `i0250` for post-run playoff!
