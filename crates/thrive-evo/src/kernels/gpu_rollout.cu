@@ -500,9 +500,9 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                 //    taking max(v_pad) across exact distance ties (e.g. equidistant left/right corner
                 //    orbs on straight-back kickoff). Strictly 0.0 in S4/S5 & ALL T4 trap audits!
                 int orb_flip_edge = (curr_flipping && !prev_flipping && !prev_demo && cspd > 850.0f) ? 1 : 0;
-                int offball_need_orb = ((on_gnd || orb_flip_edge) && !prev_demo) && (
+                int offball_need_orb = ((on_gnd || curr_flipping) && !prev_demo) && (
                     (has_teammate && !is_first_man && cboost < 45.0f && ball_d > 1050.0f) ||
-                    (!has_teammate && cboost < 26.0f && ball_d > 1750.0f && (cby * sign) > (cpy * sign))
+                    (!has_teammate && cboost < 26.0f && ball_d > 1750.0f)
                 );
                 if (offball_need_orb) {
                     const int big_idx[6] = { 3, 4, 15, 18, 29, 30 };
@@ -529,7 +529,7 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
                                 if (vp > best_v) best_v = vp;
                             }
                         }
-                        if (on_gnd) {
+                        if (on_gnd || curr_flipping) {
                             float cap_b = has_teammate ? 45.0f : 26.0f;
                             float hunger = 0.25f + 0.75f * clampf((cap_b - cboost) / cap_b, 0.0f, 1.0f);
                             canon_r += 0.065f * hunger * clampf(best_v, 0.0f, 1.0f);
@@ -1601,7 +1601,20 @@ extern "C" __global__ void ro_actor_reg_and_tether(
     // Paired with a soft hard-ceiling on alpha + beta <= max_conc (30.0) to prevent digamma blowup.
     // Strictly skipped on masked axes (cont_mask == 0u) so ground frames never touch air axes!
     if (conc_k > 0.0f && max_conc > 2.0f) {
-        const double h_max_tbl[6] = { 5.0, 5.0, 4.0, 4.0, 4.0, 8.0 };
+        // S1/S2 (`max_conc <= 40`): broader exploration caps `{5, 5, 4, 4, 4, 8}`.
+        // S3+ (`max_conc > 40`, e.g. 64): sharper continuous control so rollout stops triggering
+        // synthetic Profile::elite() flick preemption (`std(steer)=0.224` vs `0.338`), accidental
+        // flips on straight fast aerials (`std(pitch/yaw/roll)=0.244` vs `0.373`), and wild
+        // right-stick camera whipping (`std(swivel_x)=0.175` inside the 0.12 deadzone).
+        const bool mature_stage = (max_conc > 40.0f);
+        const double h_max_tbl[6] = {
+            mature_stage ? 12.0 : 5.0,
+            mature_stage ? 12.0 : 5.0,
+            mature_stage ? 10.0 : 4.0,
+            mature_stage ? 10.0 : 4.0,
+            mature_stage ? 10.0 : 4.0,
+            mature_stage ? 20.0 : 8.0,
+        };
         double mc_hard = (double)max_conc;
         for (int i = 0; i < ACTOR_CONT; ++i) {
             if (cont_mask[b * ACTOR_CONT + i] == 0u) continue;
@@ -1662,9 +1675,12 @@ extern "C" __global__ void ro_actor_reg_and_tether(
             dg[12 + j] += (float)((double)grad_scale_g * bk * zg * pg * (1.0 - pg));
         }
         if (bin_mask[b * ACTOR_BIN + 0] != 0u) {
+            // S1/S2 keep `-3.0` (`4.7%/step`) to escape ground saddle; S3+ relax to `-3.9`
+            // (`2.0%/step`) so rollouts avoid forcing random ground jumps every ~1.4 s.
+            double j_floor = (max_conc > 40.0f) ? -3.9 : -3.0;
             double zj = (double)ag[12 + 0];
-            if (zj < -3.0) {
-                dg[12 + 0] += (float)((double)grad_scale_g * 0.005 * es * (zj + 3.0));
+            if (zj < j_floor) {
+                dg[12 + 0] += (float)((double)grad_scale_g * 0.005 * es * (zj - j_floor));
             }
         }
         for (int j = 3; j < 5; ++j) {

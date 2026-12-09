@@ -1327,8 +1327,9 @@ impl GpuRlWorkspace {
                     )?;
 
                     // Mean-preserving Harmonic Beta concentration ceiling (active axes ONLY via cont_mask!)
-                    // + hard cap max_conc=30 + binary entropy floor gated proportionally on ent_coef.
-                    let max_conc = 30.0;
+                    // + hard cap (`30.0` in S1/S2, `64.0` in S3+ for sharper aerial/orb precision)
+                    // + binary entropy floor gated proportionally on ent_coef.
+                    let max_conc = if stage_id >= 4 { 64.0 } else { 30.0 };
                     let conc_k = if stage_id <= 4 { 0.003 } else { 0.0015 };
                     let ent_scale = (cfg.ent_coef / 0.005_f32).clamp(0.0, 1.0);
                     let tether_k = if is_trap { 0.0 } else { 0.008 };

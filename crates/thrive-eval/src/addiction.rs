@@ -218,7 +218,8 @@ fn hl_gauss_variance(logits: &[f32]) -> f32 {
 
 fn build_act_dt(dec: &DecodedAction, dt_e: f32) -> [f32; WORLD_AUX_DIM] {
     let mut out = [0.0_f32; WORLD_AUX_DIM];
-    out[..ACTOR_CONT].copy_from_slice(&dec.cont_raw_u01);
+    // Match gpu_rollout.cu world-model auxiliary input scale: canonical continuous means in [-1, 1].
+    out[..ACTOR_CONT].copy_from_slice(&dec.cont_mean);
     out[ACTOR_CONT..ACTOR_CONT + ACTOR_BIN].copy_from_slice(&dec.bin_taken);
     out[ACTOR_CONT + ACTOR_BIN] = dt_e;
     out

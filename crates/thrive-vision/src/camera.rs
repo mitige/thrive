@@ -14,6 +14,22 @@ pub const BALL_CAM_TOGGLE_COOLDOWN_SECS: f64 = 0.180;
 /// Maximum horizontal right-stick swivel angle in radians (`Spec 05 §2.1`).
 pub const MAX_SWIVEL_YAW_RAD: f32 = 1.45;
 
+/// Physical controller right-stick deadzone for camera swivel (prevents BF16 Beta residuals
+/// from permanently disengaging Ball-Cam vertical pitch tracking).
+pub const SWIVEL_DEADZONE: f32 = 0.12;
+
+/// Antisymmetric right-stick swivel deadzone remapping `[-1, 1] -> [-1, 1]` (preserves KS-5 symmetry).
+#[inline]
+pub fn apply_swivel_deadzone(raw: f32) -> f32 {
+    let a = raw.abs();
+    if a <= SWIVEL_DEADZONE {
+        0.0
+    } else {
+        let mag = clamp((a - SWIVEL_DEADZONE) / (1.0 - SWIVEL_DEADZONE), 0.0, 1.0);
+        if raw < 0.0 { -mag } else { mag }
+    }
+}
+
 /// Default 16:9 viewport aspect ratio for Rocket League 110° horizontal FOV projection.
 pub const DEFAULT_ASPECT_RATIO: f32 = 16.0 / 9.0;
 
@@ -261,13 +277,16 @@ impl CameraController {
         self.ball_cam_blend = lerp(self.ball_cam_blend, target_blend, blend_rate);
         self.in_saccade_transition = (self.ball_cam_blend - target_blend).abs() > 0.05;
 
-        // Swivel smoothing (±1.45 rad right-stick horizontal look)
-        let desired_swivel = input.swivel_x * MAX_SWIVEL_YAW_RAD;
+        // Swivel smoothing (±1.45 rad right-stick horizontal look) with controller deadzone & snap-to-zero.
+        let desired_swivel = apply_swivel_deadzone(input.swivel_x) * MAX_SWIVEL_YAW_RAD;
         self.swivel_yaw_rad = lerp(
             self.swivel_yaw_rad,
             desired_swivel,
             clamp(self.settings.swivel_speed * 2.5 * dt, 0.0, 1.0),
         );
+        if desired_swivel == 0.0 && self.swivel_yaw_rad.abs() < 1e-3 {
+            self.swivel_yaw_rad = 0.0;
+        }
 
         let (car_eye, car_target) = self.compute_car_cam(car);
         let (ball_eye, ball_target) = self.compute_ball_cam(car, &world.ball);
@@ -366,11 +385,16 @@ impl CameraController {
         let ball_elev = clamp((ball.pos.z - car.pos.z) / 1400.0, 0.0, 1.0);
         let height = lerp(self.settings.height, self.settings.height * 0.42, ball_elev);
         let eye = car.pos - dir * dist + Vec3::new(0.0, 0.0, height.max(30.0));
-        let target = if self.swivel_yaw_rad.abs() > 1e-3 {
+        let ball_lock_target = ball.pos.lerp(car.pos + Vec3::new(0.0, 0.0, 60.0), 0.14);
+        let swiv_abs = self.swivel_yaw_rad.abs();
+        let target = if swiv_abs > 0.05 {
             let pitch_rad = self.settings.angle_deg.to_radians();
-            car.pos + dir * 240.0 + Vec3::new(0.0, 0.0, height + 240.0 * pitch_rad.tan())
+            let swiv_target =
+                car.pos + dir * 240.0 + Vec3::new(0.0, 0.0, height + 240.0 * pitch_rad.tan());
+            let swiv_blend = clamp((swiv_abs - 0.05) / 0.40, 0.0, 1.0);
+            ball_lock_target.lerp(swiv_target, swiv_blend)
         } else {
-            ball.pos.lerp(car.pos + Vec3::new(0.0, 0.0, 60.0), 0.14)
+            ball_lock_target
         };
         (eye, target)
     }
@@ -425,5 +449,81 @@ impl CameraController {
             self.swivel_yaw_rad,
             if self.look_back { 1.0 } else { 0.0 },
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frustum::is_entity_visible_with_vp;
+
+    #[test]
+    fn ball_cam_deadzone_keeps_high_aerial_ball_visible() {
+        let mut world = EventSimWorld::new_standard_match(1);
+        world.cars[0].pos = Vec3::new(0.0, 0.0, 17.0);
+        world.cars[0].vel = Vec3::ZERO;
+        world.ball.pos = Vec3::new(0.0, 700.0, 1400.0);
+        world.ball.vel = Vec3::ZERO;
+
+        let mut cam = CameraController::default();
+        cam.snap_to_car(&world, Some(world.cars[0].id));
+        // Previously any tiny BF16 Beta residual (> 0.0007) dropped BallCam vertical pitch to -1.88 deg,
+        // hiding every high aerial ball above the top of the 110 deg frustum.
+        let dt = 8.0 / 120.0;
+        for _ in 0..8 {
+            world.time += dt as f64;
+            cam.update_match(
+                &world,
+                Some(world.cars[0].id),
+                ActiveVisionInput {
+                    ball_cam_toggle: false,
+                    swivel_x: 0.04,
+                    look_back: false,
+                },
+                dt,
+            );
+        }
+        assert_eq!(cam.swivel_yaw_rad, 0.0);
+        let (_, _, vp, _) = cam.matrices(DEFAULT_ASPECT_RATIO);
+        let vis = is_entity_visible_with_vp(
+            cam.eye_sim,
+            &vp,
+            &world.arena,
+            world.ball.pos,
+            world.ball.radius + 8.0,
+        );
+        assert!(vis.in_fov, "high aerial ball must stay visible in BallCam inside deadzone");
+    }
+
+    #[test]
+    fn swivel_deadzone_is_antisymmetric_and_snaps_back() {
+        assert_eq!(apply_swivel_deadzone(0.0), 0.0);
+        assert_eq!(apply_swivel_deadzone(SWIVEL_DEADZONE), 0.0);
+        assert_eq!(apply_swivel_deadzone(-SWIVEL_DEADZONE), 0.0);
+        let p = apply_swivel_deadzone(0.56);
+        let n = apply_swivel_deadzone(-0.56);
+        assert!((p + n).abs() < 1e-6 && (p - 0.5).abs() < 1e-6);
+        assert!((apply_swivel_deadzone(1.0) - 1.0).abs() < 1e-6);
+
+        let mut world = EventSimWorld::new_standard_match(1);
+        let mut cam = CameraController::default();
+        cam.snap_to_car(&world, Some(world.cars[0].id));
+        let dt = 8.0 / 120.0;
+        cam.update_match(
+            &world,
+            Some(world.cars[0].id),
+            ActiveVisionInput {
+                ball_cam_toggle: false,
+                swivel_x: 0.9,
+                look_back: false,
+            },
+            dt,
+        );
+        assert!(cam.swivel_yaw_rad > 0.5);
+        for _ in 0..10 {
+            world.time += dt as f64;
+            cam.update_match(&world, Some(world.cars[0].id), ActiveVisionInput::default(), dt);
+        }
+        assert_eq!(cam.swivel_yaw_rad, 0.0);
     }
 }

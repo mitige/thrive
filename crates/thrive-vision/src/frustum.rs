@@ -319,13 +319,18 @@ impl ObjectPermanenceCache {
             } else if visible {
                 self.cars.push(SeenCar::from_live(car, now, true));
             } else {
-                // Never seen yet: create a masked placeholder without leaking exact live kinematics
+                // Never seen yet: create a masked placeholder without leaking exact live kinematics.
+                // Facing midfield `(0, -sign_y, 0)` with right-handed columns is invariant under both
+                // 180-deg Blue<->Orange team inversion and KS-5 post-inversion X-mirror symmetry.
+                let sy = car.team.sign_y();
                 self.cars.push(SeenCar {
                     id: car.id,
                     team: car.team,
-                    pos: Vec3::new(0.0, car.team.sign_y() * 3000.0, 18.0),
+                    pos: Vec3::new(0.0, sy * 3000.0, 18.0),
                     vel: Vec3::ZERO,
-                    rot: Mat3::IDENTITY,
+                    rot: Mat3 {
+                        cols: [[0.0, -sy, 0.0], [sy, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                    },
                     ang_vel: Vec3::ZERO,
                     boost: 33.333,
                     on_ground: true,
@@ -346,6 +351,7 @@ impl ObjectPermanenceCache {
             *self = Self::new(&world.arena, now);
             return self.update_from_world(world, ego_car_id, camera, fov_mask);
         }
+        let ego_pos_opt = world.cars.iter().find(|c| c.id == ego_car_id).map(|c| c.pos);
         for (i, live_pad) in world.arena.boost_pads.iter().enumerate() {
             let visible = if !fov_mask {
                 true
@@ -359,13 +365,21 @@ impl ObjectPermanenceCache {
                 )
                 .in_fov
             };
+            // Proprioceptive pad awareness: driving directly over a pad reveals its state even off-FOV
+            // without falsely marking `in_fov = true`.
+            let ego_on_pad = ego_pos_opt.is_some_and(|ep| {
+                let rad = if live_pad.is_big { 215.0_f32 } else { 150.0_f32 };
+                let dx = ep.x - live_pad.pos.x;
+                let dy = ep.y - live_pad.pos.y;
+                (dx * dx + dy * dy) <= rad * rad && (ep.z - live_pad.pos.z).abs() <= 120.0
+            });
             let slot = &mut self.boost_pads[i];
             slot.pos = live_pad.pos;
             slot.is_big = live_pad.is_big;
-            if visible {
+            if visible || ego_on_pad {
                 slot.is_active = live_pad.is_active;
                 slot.respawn_at = live_pad.respawn_at;
-                slot.in_fov = true;
+                slot.in_fov = visible;
                 slot.obs_age_secs = 0.0;
                 slot.last_seen_time = now;
             } else {

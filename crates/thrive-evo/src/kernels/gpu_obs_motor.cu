@@ -1460,9 +1460,14 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         bool in_saccade = fabsf(lcs[6] - tgt_blend) > 0.05f;
         lcs[12] = in_saccade ? 1.0f : 0.0f;
 
-        float des_swiv = av_swivel * 1.45f;
+        float swiv_abs_in = fabsf(av_swivel);
+        float swiv_cmd = (swiv_abs_in <= 0.12f)
+            ? 0.0f
+            : ((av_swivel < 0.0f ? -1.0f : 1.0f) * clampf((swiv_abs_in - 0.12f) / 0.88f, 0.0f, 1.0f));
+        float des_swiv = swiv_cmd * 1.45f;
         float s_rate = clampf(5.0f * 2.5f * dt_event_secs, 0.0f, 1.0f);
         lcs[7] = lcs[7] + (des_swiv - lcs[7]) * s_rate;
+        if (des_swiv == 0.0f && fabsf(lcs[7]) < 1e-3f) lcs[7] = 0.0f;
 
         // CarCam pose
         V3 hvel = v3(ego_live_vel.x, ego_live_vel.y, 0.0f);
@@ -1492,9 +1497,14 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
         float b_elev = clampf((live_bp.z - ego_live_pos.z) / 1400.0f, 0.0f, 1.0f);
         float bc_h = fmaxf(100.0f + (42.0f - 100.0f) * b_elev, 30.0f);
         V3 ball_eye = vadd(vsub(ego_live_pos, vmul(bc_dir, bc_dist)), v3(0, 0, bc_h));
-        V3 ball_tgt = (fabsf(lcs[7]) > 1e-3f)
-            ? vadd(ego_live_pos, vadd(vmul(bc_dir, 240.0f), v3(0, 0, bc_h + 240.0f * tan_ang)))
-            : vlerp(live_bp, vadd(ego_live_pos, v3(0, 0, 60.0f)), 0.14f);
+        V3 ball_lock_tgt = vlerp(live_bp, vadd(ego_live_pos, v3(0, 0, 60.0f)), 0.14f);
+        float swiv_abs = fabsf(lcs[7]);
+        V3 ball_tgt = ball_lock_tgt;
+        if (swiv_abs > 0.05f) {
+            V3 swiv_tgt = vadd(ego_live_pos, vadd(vmul(bc_dir, 240.0f), v3(0, 0, bc_h + 240.0f * tan_ang)));
+            float swiv_blend = clampf((swiv_abs - 0.05f) / 0.40f, 0.0f, 1.0f);
+            ball_tgt = vlerp(ball_lock_tgt, swiv_tgt, swiv_blend);
+        }
 
         V3 des_eye = vlerp(car_eye, ball_eye, lcs[6]);
         V3 des_tgt = vlerp(car_tgt, ball_tgt, lcs[6]);
@@ -1820,7 +1830,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
             M3 orot = load_rot(car_rot + oc * 9);
             V3 probe = vadd(op, vmul(orot.c2, 24.0f));
             bool vis = is_visible_with_vp(cur_eye, vp, probe, 55.0f);
-            float steady = ring_car_steadiness(r_t, r_c, s, rhead, rlen, now, d_vis);
+            float steady = 1.0f;
 
             V3 sp_w, sv_w, sa_w;
             M3 srot_w;
@@ -1828,6 +1838,7 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
             unsigned int sfl;
             bool seen_flag;
             if (vis) {
+                steady = ring_car_steadiness(r_t, r_c, s, rhead, rlen, now, d_vis);
                 V3 dp = op, dv = v3(car_vel[oc*3+0], car_vel[oc*3+1], car_vel[oc*3+2]);
                 if (ring_estimate_car(r_t, r_c, s, rhead, rlen, now, d_vis, dp, dv)) {
                     dp = vadd(dp, vmul(dv, d_vis * steady));
@@ -1856,6 +1867,8 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
                     d[25]=1.0f;
                 }
             } else if (d[25] >= 0.5f) {
+                // Keep cached last-seen steadiness (`d[21]`): never leak live off-FOV reversals.
+                steady = d[21];
                 sp_w = v3(d[0], d[1], d[2]);
                 sv_w = v3(d[3], d[4], d[5]);
                 srot_w = load_rot(d + 6);
@@ -1866,24 +1879,25 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
                 sage = fmaxf(now - d[24], 0.0f);
                 seen_flag = true;
                 if (read_only == 0) {
-                    d[21] = steady;
                     d[22] = 0.0f;
                     d[23] = sage;
                 }
             } else {
-                // Never seen since kickoff/curriculum reset: masked placeholder matching frustum.rs:323-340
+                // Never seen since kickoff/curriculum reset: masked placeholder matching frustum.rs.
+                // Facing midfield `(0, -o_sign, 0)` with right-handed columns preserves KS-5 X-mirror
+                // and Blue<->Orange 180-deg symmetry.
                 float o_sign = (s < 3) ? -1.0f : 1.0f;
                 sp_w = v3(0.0f, o_sign * 3000.0f, 18.0f);
                 sv_w = v3(0.0f, 0.0f, 0.0f);
-                srot_w = m3_from_cols(v3(1.0f, 0.0f, 0.0f), v3(0.0f, 1.0f, 0.0f), v3(0.0f, 0.0f, 1.0f));
+                srot_w = m3_from_cols(v3(0.0f, -o_sign, 0.0f), v3(o_sign, 0.0f, 0.0f), v3(0.0f, 0.0f, 1.0f));
                 sa_w = v3(0.0f, 0.0f, 0.0f);
                 sboost = 100.0f / 3.0f;
                 sfl = CF_ON_GROUND | CF_ACTIVE;
                 sresp = 0.0f;
-                sage = fmaxf(now - d[24], 0.0f);
+                sage = fmaxf(now - d[24], 1.0f);
                 seen_flag = false;
                 if (read_only == 0) {
-                    d[21] = steady;
+                    d[21] = 1.0f;
                     d[22] = 0.0f;
                     d[23] = sage;
                 }
@@ -2002,15 +2016,19 @@ extern "C" __global__ void vm_vision_and_canonical_obs(
             float* d = sp_base + raw_idx * SPAD_STRIDE;
             V3 pp = v3(PAD_X[raw_idx], PAD_Y[raw_idx], PAD_Z[raw_idx]);
             bool vis = is_visible_with_vp(cur_eye, vp, pp, 48.0f);
+            float prad = (PAD_BIG[raw_idx] != 0) ? 215.0f : 150.0f;
+            float pdx = ego_live_pos.x - pp.x;
+            float pdy = ego_live_pos.y - pp.y;
+            bool ego_on_pad = (pdx * pdx + pdy * pdy <= prad * prad) && (fabsf(ego_live_pos.z - pp.z) <= 120.0f);
             float p_act_f, p_resp, p_age;
-            if (vis) {
+            if (vis || ego_on_pad) {
                 p_resp = pad_respawn_at[a * NUM_PADS + raw_idx];
                 p_act_f = (p_resp <= now) ? 1.0f : 0.0f;
                 p_age = 0.0f;
                 if (read_only == 0) {
                     d[0] = p_act_f;
                     d[1] = p_resp;
-                    d[2] = 1.0f;
+                    d[2] = vis ? 1.0f : 0.0f;
                     d[3] = 0.0f;
                     d[4] = now;
                 }
