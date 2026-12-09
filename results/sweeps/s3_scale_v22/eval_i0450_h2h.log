@@ -1,0 +1,6 @@
+=== eval-vs checkpoints/runs/s3_scale_v22/rolling_s3_i0450.thrv (stage=S3, sha=90b5b1212fd3fe7e.., ev=935416000) | profile=elite | execution=deterministic | 2v2 128x120s K=2 ===
+  vs ckpt:stage_final(948M ev)         :  47.3% (60W-1D-67L, goals 214:216, 95%CI [38.8%,55.9%]) | 50.6s
+  vs ckpt:anchor_s3_scale_v21_i0600(895M ev):  63.7% (81W-1D-46L, goals 240:156, 95%CI [55.1%,71.5%]) | 50.6s
+  vs ckpt:anchor_s3_scale_v17_i0500(733M ev):  66.0% (84W-1D-43L, goals 271:186, 95%CI [57.5%,73.6%]) | 52.0s
+=== eval-vs checkpoints/runs/s3_scale_v22/stage_final.thrv (stage=S3, sha=f03f6e7a48dae6fa.., ev=948865600) | profile=elite | execution=deterministic | 2v2 128x120s K=2 ===
+  vs ckpt:rolling_s3_i0450(935M ev)    :  53.1% (68W-0D-60L, goals 239:220, 95%CI [44.5%,61.6%]) | 58.6s
