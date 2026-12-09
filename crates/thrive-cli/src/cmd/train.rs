@@ -372,10 +372,13 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
         Stage::SchoolAge => 40.0,
         Stage::Adolescence | Stage::Adulthood => 50.0,
     };
-    // Symmetric both-teams self-play prefix (70% arenas in S2/S3 -> ~82% self-play transitions at exact
-    // 50/50 Elo parity, plus 15% rolling historical snapshots & 15% frontier boss anchoring!).
-    let sp_both_arenas = if args.train_exploiters || matches!(stage, Stage::Adolescence | Stage::Adulthood) {
+    // Symmetric both-teams self-play prefix: trains BOTH teams in Slice 0 (`LiveSelfPlay`).
+    // Must stay `0` when `--train-exploiters` is enabled (exploiter updates run all `0..n_arenas`
+    // against `frozen-main`, where only Blue is the exploiter).
+    let sp_both_arenas = if args.train_exploiters {
         0usize
+    } else if matches!(stage, Stage::Adolescence | Stage::Adulthood) {
+        (args.n_arenas * 35) / 100
     } else if matches!(stage, Stage::SchoolAge) {
         sp_mix_bounds(args.n_arenas, args.sp_frac).0
     } else {
@@ -414,7 +417,15 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
             Stage::SchoolAge => {
                 vec!["supersonic-tactical", "pluto-v1-1s", "wolvot-31", "kairo-pp"]
             }
-            Stage::Adolescence | Stage::Adulthood => vec!["glaze-2s-147b", "requv7-apex"],
+            Stage::Adolescence | Stage::Adulthood => vec![
+                "wolvot-31",
+                "kairo-pp",
+                "nyx-399",
+                "glaze-2s-147b",
+                "mechanoid-latest",
+                "requiem-v6-kx",
+                "requv7-apex",
+            ],
         };
         for pid in init_probes {
             let opp = if pid == "supersonic-tactical" {
@@ -470,7 +481,15 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                 &["supersonic-tactical", "nyxcontinuos-test", "pluto-v1-1s", "wolvot-31", "kairo-pp"]
             }
             Stage::SchoolAge => &["pluto-v1-1s", "wolvot-31", "kairo-pp", "nyx-399", "glaze-2s-147b"],
-            Stage::Adolescence | Stage::Adulthood => &["glaze-2s-147b", "requiem-v6-kx", "requv7-apex"],
+            Stage::Adolescence | Stage::Adulthood => &[
+                "wolvot-31",
+                "kairo-pp",
+                "nyx-399",
+                "glaze-2s-147b",
+                "mechanoid-latest",
+                "requiem-v6-kx",
+                "requv7-apex",
+            ],
         };
         let mut b_sum = 0.50 * 1.25;
         let mut b_w = 1.25_f64;
@@ -613,6 +632,13 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                         )
                     {
                         return w;
+                    } else if matches!(stage, Stage::Adolescence | Stage::Adulthood) {
+                        let wr = pfsp.get(id).copied().unwrap_or(if id == "pluto-v1-1s" {
+                            0.80
+                        } else {
+                            0.15
+                        });
+                        return league_pfsp_weight(id.as_str(), wr);
                     }
                     let w = 1.0 - pfsp.get(id).copied().unwrap_or(0.25);
                     let apex_boost = if id == REQUV7_APEX_ID { 1.8 } else { 1.0 };
@@ -1213,7 +1239,15 @@ pub fn run_gpu_train_cmd(args: &GpuTrainArgs) -> Result<()> {
                     vec!["pluto-v1-1s", "wolvot-31", "kairo-pp", "nyx-399", "glaze-2s-147b"]
                 }
                 Stage::Adolescence | Stage::Adulthood => {
-                    vec!["glaze-2s-147b", "requiem-v6-kx", "requv7-apex"]
+                    vec![
+                        "wolvot-31",
+                        "kairo-pp",
+                        "nyx-399",
+                        "glaze-2s-147b",
+                        "mechanoid-latest",
+                        "requiem-v6-kx",
+                        "requv7-apex",
+                    ]
                 }
             };
 
@@ -1754,6 +1788,35 @@ pub(crate) fn school_age_pfsp_weight(
     }
 }
 
+/// Adaptive PFSP boss-sampling weight for Stage `S4`/`S5` league play.
+/// Keeps solved Tier-1/2 bots at minimal regression weight while concentrating boss arenas on
+/// Tier-3/4 SSL guardians (`kairo-pp`, `nyx-399`, `glaze-2s-147b`, `mechanoid-latest`,
+/// `requiem-v6-kx`) and `#1` apex boss `requv7-apex`.
+pub(crate) fn league_pfsp_weight(id: &str, wr: f64) -> f64 {
+    let w = (1.0 - wr.clamp(0.0, 1.0)).max(0.0);
+    match id {
+        "supersonic-tactical" | "nyxcontinuos-test" => 0.01,
+        "pluto-v1-1s" => {
+            if wr >= 0.78 {
+                0.25
+            } else {
+                w * w + 0.35
+            }
+        }
+        "wolvot-31" => {
+            if wr >= 0.80 {
+                0.45
+            } else {
+                w * w + 0.55
+            }
+        }
+        "kairo-pp" | "nyx-399" | "glaze-2s-147b" => (w * w + 0.15) * 1.25,
+        "mechanoid-latest" | "requiem-v6-kx" => (w * w + 0.12) * 1.10,
+        id if id == REQUV7_APEX_ID => (w * w + 0.10) * 1.35,
+        _ => w * w + 0.05,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GpuTrainArgs, GpuTrainConfig};
@@ -1846,5 +1909,17 @@ mod tests {
         assert_eq!(w("glaze-2s-147b", 1.0, 0.85, 0.75, 0.20), Some(2.4));
         // Full quadratic PFSP once kairo >= 0.72
         assert_eq!(w("requv7-apex", 1.0, 0.90, 0.85, 0.75), None);
+    }
+
+    #[test]
+    fn league_pfsp_focuses_on_tier3_tier4_and_apex() {
+        use super::league_pfsp_weight as lw;
+        assert_eq!(lw("supersonic-tactical", 1.0), 0.01);
+        assert_eq!(lw("pluto-v1-1s", 0.81), 0.25);
+        assert!(lw("pluto-v1-1s", 0.60) > 0.50);
+        assert!(lw("glaze-2s-147b", 0.12) > 1.0);
+        assert!(lw("kairo-pp", 0.12) > lw("wolvot-31", 0.65));
+        assert!(lw("requv7-apex", 0.02) > lw("mechanoid-latest", 0.06));
+        assert!(lw("requv7-apex", 0.80) < lw("requv7-apex", 0.10));
     }
 }

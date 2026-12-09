@@ -240,7 +240,10 @@ extern "C" __global__ void ro_compute_step_rewards_wm(
     if (!reset_happened) {
         float xg0 = compute_xg_gpu(pbx, pby, pbz, pbvx, pbvy, pbvz, is_orange);
         float xg1 = compute_xg_gpu(cbx, cby, cbz, cbvx, cbvy, cbvz, is_orange);
-        float gamma_pot = expf(-0.08f * dt_secs);
+        // Match Ng-1999 PBRS discount to each stage's Sovereign continuous-time discount rho_g:
+        // S1..S3 (<=4): 0.08, S4 (5): 0.03, S5 (>=6): 0.015.
+        float rho_pot = (stage_id == 5) ? 0.03f : ((stage_id >= 6) ? 0.015f : 0.08f);
+        float gamma_pot = expf(-rho_pot * dt_secs);
         d_xg = gamma_pot * xg1 - xg0;
     }
 

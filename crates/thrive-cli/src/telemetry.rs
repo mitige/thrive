@@ -2,7 +2,7 @@
 
 use crate::paths::live_telemetry_path;
 use std::fs;
-use thrive_ui::{LeagueBotEntry, UiSnapshot};
+use thrive_ui::{LeagueBotEntry, MindSummary, UiSnapshot};
 
 /// Atomically publish a [`UiSnapshot`] to `$THRIVE_RESULTS_DIR/live_telemetry.json` (default `results/live_telemetry.json`).
 pub fn publish_live_telemetry(snap: &UiSnapshot) {
@@ -28,7 +28,10 @@ pub(crate) fn build_telemetry_snapshot(
     ckpt_sha: &str,
     boss_wrs: &[(String, f32, f64)],
 ) -> UiSnapshot {
-    let mut snap = UiSnapshot::training();
+    // Seed from `UiSnapshot::empty()` (never `UiSnapshot::training()`) so unpopulated fields never
+    // leak synthetic demo values (fake PID 4242, sample Elo/CCS curves, or demo minds).
+    let mut snap = UiSnapshot::empty();
+    snap.training_active = true;
     snap.system.stage = stage_label.to_lowercase();
     snap.system.vram_mib = vram_mib.round().max(0.0) as u32;
     snap.system.events_per_sec = events_per_sec;
@@ -43,14 +46,21 @@ pub(crate) fn build_telemetry_snapshot(
             ks9.tripped = false;
         }
     }
-    if let Some(m0) = snap.population.minds.first_mut() {
-        m0.elo = elo_est;
-        m0.turing = if t3_auroc > 0.0 && t3_auroc.is_finite() {
-            (1.0 - (t3_auroc - 0.5).abs() * 2.0).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-    }
+    let turing = if t3_auroc > 0.0 && t3_auroc.is_finite() {
+        (1.0 - (t3_auroc - 0.5).abs() * 2.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    snap.population.minds = vec![MindSummary {
+        id: 0,
+        cohort: "live".into(),
+        elo: elo_est,
+        turing,
+        ccs: 0.0,
+        k_bar: 2.0,
+        archetype: stage_label.to_lowercase(),
+        pareto_front: true,
+    }];
     if !boss_wrs.is_empty() {
         snap.league.bots = boss_wrs
             .iter()
@@ -65,10 +75,28 @@ pub(crate) fn build_telemetry_snapshot(
                 },
                 elo: *elo,
                 winrate: *wr as f32,
-                games: 100,
+                games: 0,
                 historical: false,
             })
             .collect();
     }
     snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_telemetry_snapshot;
+
+    #[test]
+    fn telemetry_snapshot_contains_no_synthetic_training_demo_fields() {
+        let snap = build_telemetry_snapshot("S4", 1850.0, 42_000.0, 7600.0, 0.0, "deadbeef", &[]);
+        assert!(snap.training_active);
+        assert_eq!(snap.system.stage, "s4");
+        assert_eq!(snap.system.vram_mib, 7600);
+        assert_eq!(snap.population.minds.len(), 1);
+        assert_eq!(snap.population.minds[0].elo, 1850.0);
+        assert_eq!(snap.choice.ccs_current, 0.0);
+        assert!(snap.choice.ccs_history.is_empty());
+        assert!(!snap.jobs.live);
+    }
 }
