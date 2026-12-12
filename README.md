@@ -235,7 +235,7 @@ All paths are portable and overridable via environment variables:
 ## Team
 
 - **Evan ([`@mitige`](https://github.com/mitige))** — **Machine Learning & Research:** cognitive architecture, continuous-time RL & evolutionary optimization (CT-PPO/RePPO, EGGROLL ES, MO-MF-PBT, Dusk consolidation), human sensorimotor & active-vision modeling, anti-addiction sovereignty (`T4`), training & evaluation.
-- **Yanis ([`@Expected333`](https://github.com/Expected333))** — **Development & Refactoring:** software engineering, workspace modularization, systems refactoring, and codebase maintainability (see [`REFACTORING.md`](REFACTORING.md)).
+- **Yanis (retired) ([`@Expected333`](https://github.com/Expected333))** — **Development & Refactoring:** software engineering, workspace modularization, systems refactoring, and codebase maintainability (see [`REFACTORING.md`](REFACTORING.md)).
 
 ---
 
